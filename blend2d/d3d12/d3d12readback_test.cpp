@@ -135,7 +135,9 @@ UNIT(d3d12_readback, BL_TEST_GROUP_RENDERING_CONTEXT) {
   {
     BLD3D12RenderTarget target;
     EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 0, 8, BL_FORMAT_PRGB32), bl_make_error(BL_ERROR_INVALID_VALUE));
-    EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_A8), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_NONE), bl_make_error(BL_ERROR_INVALID_VALUE));
+    // A8 is a valid format the backend doesn't draw into (Task 6.13).
+    EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_A8), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
     EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 16385, 8, BL_FORMAT_PRGB32), bl_make_error(BL_ERROR_INVALID_VALUE));
 
     EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_PRGB32));

@@ -6,7 +6,7 @@
 #include <blend2d/core/api-build_test_p.h>
 #if defined(BL_TEST) && defined(BL_BUILD_OPT_GPU_D3D12)
 
-#include <blend2d/d3d12/d3d12flatten_p.h>
+#include <blend2d/d3d12/d3d12merge_test_p.h>
 
 #include <algorithm>
 #include <math.h>
@@ -14,8 +14,6 @@
 
 namespace bl {
 namespace Tests {
-
-using Microsoft::WRL::ComPtr;
 
 struct Segment {
   float a[2];
@@ -40,99 +38,46 @@ static uint64_t g_keys_b[kMaxCapacity];
 // bl::Tests - D3D12 Flatten - Harness
 // ===================================
 
+// What the flatten step was given: the path's record count, the segment capacity, and the host's segment bound of the
+// records (Task 6.9c, `BLD3D12FlattenBounds`).
+struct FlattenResult {
+  uint32_t record_count;
+  uint32_t capacity;
+  uint64_t segment_bound;
+};
+
+// The flatten step of the merged passes (Task 6.9b-3, the only path): one draw per group, its segments read back.
 struct FlattenHarness {
-  BLD3D12Device device;
-  BLD3D12TransientMemory mem;
-  BLD3D12FlattenPipeline pipeline;
-  ComPtr<ID3D12Resource> readback;
-  ComPtr<ID3D12CommandAllocator> allocator;
-  ComPtr<ID3D12GraphicsCommandList> list;
+  // Every test path lies inside the target, so its box covers all of them.
+  static constexpr uint32_t kTargetSize = 512;
+  // Bin entries reserved per draw, never exceeded by the test paths.
+  static constexpr uint32_t kEntryBound = 1u << 22;
 
-  // Layout of the read-back buffer: counter at 0, segments at 256.
-  static constexpr uint64_t kSegmentsOffset = 256;
+  MergeTestHarness m;
 
-  bool init() noexcept {
-    // The device is created by the caller.
-    if (bl_d3d12_transient_init(&mem, &device, 16u * 1024u * 1024u, 16u * 1024u * 1024u) != BL_SUCCESS)
-      return false;
-    if (bl_d3d12_flatten_pipeline_init(&pipeline, &device) != BL_SUCCESS)
-      return false;
+  BLResult init() noexcept { return m.init(kTargetSize, kTargetSize); }
 
-    D3D12_HEAP_PROPERTIES heap {};
-    heap.Type = D3D12_HEAP_TYPE_READBACK;
-    D3D12_RESOURCE_DESC desc {};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = kSegmentsOffset + uint64_t(kMaxCapacity) * sizeof(Segment);
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (FAILED(device.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
-      return false;
-    if (FAILED(device.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
-      return false;
-    if (FAILED(device.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))))
-      return false;
-    return SUCCEEDED(list->Close());
-  }
-
-  static D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
-    D3D12_RESOURCE_BARRIER b {};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = r;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = before;
-    b.Transition.StateAfter = after;
-    return b;
-  }
-
-  // Flattens `view`, waits for the GPU and reads back `g_segments`. `stored` receives min(counter, capacity).
-  BLResult run(const BLPathView& view, float tolerance, uint32_t capacity, BLD3D12FlattenOutput* out, uint32_t* counter, uint32_t* stored) noexcept {
+  // Flattens `view` with `capacity` segments, waits for the GPU and reads back `g_segments`. `stored` receives
+  // min(counter, capacity). Returns `BL_ERROR_OUT_OF_MEMORY` (and the data) when the capacity overflowed.
+  BLResult run(const BLPathView& view, float tolerance, uint32_t capacity, FlattenResult* out, uint32_t* counter, uint32_t* stored) noexcept {
+    *out = FlattenResult{};
     *counter = 0;
     *stored = 0;
 
-    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr)))
-      return bl_make_error(BL_ERROR_INVALID_STATE);
-
-    BLResult result = bl_d3d12_flatten_path(&pipeline, &mem, list.Get(), &view, tolerance, capacity, out);
-    const bool recorded = result == BL_SUCCESS && out->record_count != 0;
-
-    if (recorded) {
-      ID3D12Resource* scratch = mem.scratch.resource.Get();
-      D3D12_RESOURCE_BARRIER to_copy = transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      list->ResourceBarrier(1, &to_copy);
-      list->CopyBufferRegion(readback.Get(), 0, scratch, out->counter.offset, sizeof(uint32_t));
-      list->CopyBufferRegion(readback.Get(), kSegmentsOffset, scratch, out->segments.offset, uint64_t(capacity) * sizeof(Segment));
-      D3D12_RESOURCE_BARRIER to_uav = transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      list->ResourceBarrier(1, &to_uav);
-    }
-
-    if (FAILED(list->Close()))
-      return bl_make_error(BL_ERROR_INVALID_STATE);
-    if (!recorded && result != BL_SUCCESS)
+    const BLD3D12RasterParams params { BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu };
+    const MergeTestDraw draw { &view, tolerance, capacity, kEntryBound, m.full_box(), &params };
+    const BLResult result = m.run(draw);
+    if (!m.mapped)
       return result;
 
-    ID3D12CommandList* lists[] = { list.Get() };
-    device.command_queue->ExecuteCommandLists(1, lists);
-    BL_PROPAGATE(bl_d3d12_transient_end_frame(&mem, nullptr));
-    BL_PROPAGATE(bl_d3d12_device_wait_idle(&device));
-
-    if (!recorded)
-      return BL_SUCCESS;
-
-    void* mapped = nullptr;
-    D3D12_RANGE range { 0, size_t(kSegmentsOffset + uint64_t(capacity) * sizeof(Segment)) };
-    if (FAILED(readback->Map(0, &range, &mapped)))
-      return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
-
-    memcpy(counter, mapped, sizeof(uint32_t));
-    *stored = *counter < capacity ? *counter : capacity;
-    memcpy(g_segments, static_cast<const uint8_t*>(mapped) + kSegmentsOffset, size_t(*stored) * sizeof(Segment));
-
-    D3D12_RANGE no_write { 0, 0 };
-    readback->Unmap(0, &no_write);
-    return BL_SUCCESS;
+    out->record_count = m.out.record_count;
+    out->capacity = m.out.segment_capacity;
+    out->segment_bound = m.bounds.segments;
+    *counter = m.segment_counter();
+    *stored = m.stored_segments();
+    for (uint32_t i = 0; i < *stored; i++)
+      m.segment(i, &g_segments[i]);
+    return result;
   }
 };
 
@@ -314,15 +259,14 @@ static uint64_t segments_signature(uint32_t stored) noexcept {
 
 UNIT(d3d12_flatten, BL_TEST_GROUP_RENDERING_CONTEXT) {
   FlattenHarness h;
-  BLResult dr = bl_d3d12_device_create(&h.device);
+  BLResult dr = h.init();
   if (dr != BL_SUCCESS) {
     INFO("Skipped, no usable D3D12 hardware adapter (error 0x%08X)", unsigned(dr));
     return;
   }
-  EXPECT_TRUE(h.init());
 
   const float tol = float(kTolerance);
-  BLD3D12FlattenOutput out;
+  FlattenResult out;
   uint32_t counter, stored;
 
   INFO("Lines are emitted one to one, open subpaths are closed, degenerate lines are dropped");
@@ -400,7 +344,27 @@ UNIT(d3d12_flatten, BL_TEST_GROUP_RENDERING_CONTEXT) {
     }
   }
 
-  INFO("Overflow keeps counting but never stores past the capacity");
+  // The context reserves exactly the bound as the segment capacity, so it must never be below what the GPU emits. It
+  // is Wang's count of the shader plus one per curve, so it is also at most the real count plus two per record.
+  INFO("The host segment bound (Task 6.9c) is never below the GPU's count and stays tight, at many tolerances");
+  {
+    static const float tolerances[] = { 0.001f, 0.005f, 0.01f, 0.05f, 0.1f, 0.25f, 0.5f, 1.0f, 3.0f, 10.0f };
+    uint32_t seed = 31;
+    for (float t : tolerances) {
+      for (uint32_t k = 0; k < 4; k++) {
+        BLPath path;
+        build_random_path(path, 200, seed++);
+        path.add_circle(BLCircle(100 + k * 30, 100, 3 + k * 40));
+        EXPECT_SUCCESS(h.run(path.view(), t, kMaxCapacity, &out, &counter, &stored));
+        if (!(uint64_t(counter) <= out.segment_bound) || !(out.segment_bound <= uint64_t(counter) + 2u * out.record_count))
+          INFO("tolerance %g, path %u: %u segments, bound %llu, %u records", double(t), k, counter, (unsigned long long)out.segment_bound, out.record_count);
+        EXPECT_LE(uint64_t(counter), out.segment_bound);
+        EXPECT_LE(out.segment_bound, uint64_t(counter) + 2u * out.record_count);
+      }
+    }
+  }
+
+  INFO("Overflow keeps counting but never stores past the capacity, the batch reports it");
   {
     BLPath path;
     build_random_path(path, 100, 4242);
@@ -410,7 +374,7 @@ UNIT(d3d12_flatten, BL_TEST_GROUP_RENDERING_CONTEXT) {
     uint32_t full = counter;
     EXPECT_GT(full, 64u);
 
-    EXPECT_SUCCESS(h.run(path.view(), tol, 64, &out, &counter, &stored));
+    EXPECT_EQ(h.run(path.view(), tol, 64, &out, &counter, &stored), bl_make_error(BL_ERROR_OUT_OF_MEMORY));
     EXPECT_EQ(counter, full);
     EXPECT_EQ(stored, 64u);
     EXPECT_EQ(out.capacity, 64u);
@@ -454,12 +418,96 @@ UNIT(d3d12_flatten, BL_TEST_GROUP_RENDERING_CONTEXT) {
       BLPathView view { cmds, pts, 3 };
       EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_INVALID_GEOMETRY));
     }
+    // A conic must be the complete [CONIC, WEIGHT, ON] (Task 6.13).
     {
       const uint8_t cmds[] = { BL_PATH_CMD_MOVE, BL_PATH_CMD_CONIC, BL_PATH_CMD_ON, BL_PATH_CMD_WEIGHT };
       const BLPoint pts[] = { BLPoint(0, 0), BLPoint(1, 1), BLPoint(2, 0), BLPoint(0.5, NAN) };
       BLPathView view { cmds, pts, 4 };
-      EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+      EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_INVALID_GEOMETRY));
     }
+    {
+      const uint8_t cmds[] = { BL_PATH_CMD_MOVE, BL_PATH_CMD_CONIC, BL_PATH_CMD_WEIGHT };
+      const BLPoint pts[] = { BLPoint(0, 0), BLPoint(1, 1), BLPoint(0.5, NAN) };
+      BLPathView view { cmds, pts, 3 };
+      EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_INVALID_GEOMETRY));
+    }
+    {
+      const uint8_t cmds[] = { BL_PATH_CMD_CONIC, BL_PATH_CMD_WEIGHT, BL_PATH_CMD_ON };
+      const BLPoint pts[] = { BLPoint(1, 1), BLPoint(0.5, NAN), BLPoint(2, 0) };
+      BLPathView view { cmds, pts, 3 };
+      EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_INVALID_GEOMETRY));
+    }
+    {
+      const uint8_t cmds[] = { BL_PATH_CMD_MOVE, BL_PATH_CMD_CONIC, BL_PATH_CMD_WEIGHT, BL_PATH_CMD_ON };
+      const BLPoint pts[] = { BLPoint(0, 0), BLPoint(INFINITY, 1), BLPoint(0.5, NAN), BLPoint(2, 0) };
+      BLPathView view { cmds, pts, 4 };
+      EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_INVALID_GEOMETRY));
+    }
+    {
+      const uint8_t cmds[] = { BL_PATH_CMD_MOVE, BL_PATH_CMD_CONIC, BL_PATH_CMD_WEIGHT, BL_PATH_CMD_ON };
+      const BLPoint pts[] = { BLPoint(0, 0), BLPoint(1, 1), BLPoint(0.5, NAN), BLPoint(2, NAN) };
+      BLPathView view { cmds, pts, 4 };
+      EXPECT_EQ(h.run(view, tol, 16, &out, &counter, &stored), bl_make_error(BL_ERROR_INVALID_GEOMETRY));
+    }
+  }
+
+  INFO("Conics are written as the quad of their points, the weight ignored, like the CPU (Task 6.13)");
+  {
+    // Host records: a path of conics (any weight, also NaN as after a transform) gives the records of the same quads.
+    static constexpr uint32_t kRecords = 64;
+    static uint8_t conic_records[kRecords * BL_D3D12_FLATTEN_RECORD_SIZE];
+    static uint8_t quad_records[kRecords * BL_D3D12_FLATTEN_RECORD_SIZE];
+
+    const double weights[] = { 0.25, 0.70710678, 1.0, 4.0, NAN };
+    for (double w : weights) {
+      BLPath conic, quad;
+      conic.move_to(10, 200); conic.conic_to(10, 10, 200, 10, w); conic.line_to(200, 200);
+      conic.conic_to(150, 250, 60, 220, w); conic.close();
+      conic.move_to(300, 300); conic.conic_to(400, 300, 400, 400, w); // Open, closed implicitly.
+      quad.move_to(10, 200); quad.quad_to(10, 10, 200, 10); quad.line_to(200, 200);
+      quad.quad_to(150, 250, 60, 220); quad.close();
+      quad.move_to(300, 300); quad.quad_to(400, 300, 400, 400);
+
+      if (w != w) {
+        // The weight's slot after `bl_path_add_transformed_path()`.
+        for (size_t i = 0; i < conic.size(); i++)
+          if (conic.command_data()[i] == BL_PATH_CMD_WEIGHT)
+            EXPECT_SUCCESS(conic.set_vertex_at(i, BL_PATH_CMD_PRESERVE, BLPoint(NAN, NAN)));
+      }
+
+      uint32_t conic_count = 0, quad_count = 0;
+      BLD3D12FlattenBounds conic_bounds, quad_bounds;
+      memset(conic_records, 0xCD, sizeof(conic_records));
+      memset(quad_records, 0xCD, sizeof(quad_records));
+      const BLPathView conic_view = conic.view();
+      const BLPathView quad_view = quad.view();
+      EXPECT_SUCCESS(bl_d3d12_flatten_build_records(&conic_view, float(tol), 0.0, conic_records, kRecords, &conic_count, &conic_bounds));
+      EXPECT_SUCCESS(bl_d3d12_flatten_build_records(&quad_view, float(tol), 0.0, quad_records, kRecords, &quad_count, &quad_bounds));
+      EXPECT_EQ(conic_count, quad_count);
+      EXPECT_EQ(conic_count, 6u); // 3 curves, 1 line and 2 closing lines.
+      EXPECT_EQ(memcmp(conic_records, quad_records, size_t(quad_count) * BL_D3D12_FLATTEN_RECORD_SIZE), 0);
+      EXPECT_EQ(conic_bounds.segments, quad_bounds.segments);
+      EXPECT_EQ(conic_bounds.variation, quad_bounds.variation);
+    }
+
+    // GPU: a conic is flattened into the segments of its quad.
+    BLPath conic, quad;
+    conic.move_to(20, 300); conic.conic_to(20, 20, 300, 20, 0.5); conic.close();
+    quad.move_to(20, 300); quad.quad_to(20, 20, 300, 20); quad.close();
+
+    FlattenResult conic_out, quad_out;
+    uint32_t conic_counter = 0, conic_stored = 0;
+    EXPECT_SUCCESS(h.run(conic.view(), tol, 4096, &conic_out, &conic_counter, &conic_stored));
+    std::sort(g_segments, g_segments + conic_stored, [](const Segment& a, const Segment& b) { return memcmp(&a, &b, sizeof(Segment)) < 0; });
+    static Segment conic_segments[4096];
+    memcpy(conic_segments, g_segments, conic_stored * sizeof(Segment));
+
+    EXPECT_SUCCESS(h.run(quad.view(), tol, 4096, &quad_out, &counter, &stored));
+    std::sort(g_segments, g_segments + stored, [](const Segment& a, const Segment& b) { return memcmp(&a, &b, sizeof(Segment)) < 0; });
+    EXPECT_GT(stored, 2u);
+    EXPECT_EQ(conic_stored, stored);
+    EXPECT_EQ(conic_out.record_count, quad_out.record_count);
+    EXPECT_EQ(memcmp(conic_segments, g_segments, stored * sizeof(Segment)), 0);
   }
 }
 

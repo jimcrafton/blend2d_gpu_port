@@ -23,8 +23,13 @@
 // Finally one frame is rendered by a D3D12 context into an image and compared with the CPU frame (max channel
 // difference), so a workload that draws nothing or the wrong thing is noticed.
 //
+// `--image-cache` selects how the image cache of the persistent surface matches image draws (Task 6.11): verify
+// (default: a hash hit is compared with a copy of the pixels), hash (the 128-bit hash alone, the measured
+// alternative), tracked (verify, and the bench's images are tracked with `BLD3D12Surface::track_image()`: keyed by
+// address + version, neither hashed nor compared) or off (no cache).
+//
 // Usage: bl_bench_d3d12 [--workload=<name>|all] [--frames=N] [--warmup=N] [--cpu-threads=N] [--tolerance=<flatten>]
-//                       [--size=WxH] [--csv=<file>] [--save=<dir>] [--list]
+//                       [--size=WxH] [--csv=<file>] [--save=<dir>] [--image-cache=verify|hash|tracked|off] [--list]
 
 #include <blend2d/blend2d.h>
 #include <blend2d/d3d12/d3d12profile_p.h>
@@ -54,6 +59,7 @@ struct Resources {
   BLImage icon16;
   BLImage icon32;
   BLImage panel256;
+  BLImage mask24;
   BLPath glyph_like;
   BLPath star;
 
@@ -68,6 +74,7 @@ struct Resources {
     BL_PROPAGATE(make_icon(icon16, 16));
     BL_PROPAGATE(make_icon(icon32, 32));
     BL_PROPAGATE(make_icon(panel256, 256));
+    BL_PROPAGATE(make_mask(mask24, 24));
 
     // About the size and complexity of a glyph at 12-16px: two contours, quads and cubics.
     glyph_like.move_to(0, 12);
@@ -108,6 +115,17 @@ struct Resources {
     g.add_stop(1.0, BLRgba32(0xFFE06030u));
     c.fill_round_rect(BLRoundRect(1, 1, size - 2, size - 2, size * 0.2), g);
     c.fill_circle(BLCircle(size * 0.5, size * 0.5, size * 0.25), BLRgba32(0xC0FFFFFFu));
+    return c.end();
+  }
+
+  //! An A8 icon mask (Task 6.15), like an icon font or a glyph mask: an antialiased outline ring and a dot.
+  static BLResult make_mask(BLImage& img, int size) noexcept {
+    BL_PROPAGATE(img.create(size, size, BL_FORMAT_A8));
+    BLContext c(img);
+    c.clear_all();
+    c.set_stroke_width(size * 0.12);
+    c.stroke_round_rect(BLRoundRect(size * 0.1, size * 0.1, size * 0.8, size * 0.8, size * 0.2), BLRgba32(0xFFFFFFFFu));
+    c.fill_circle(BLCircle(size * 0.5, size * 0.5, size * 0.18), BLRgba32(0xB0FFFFFFu));
     return c.end();
   }
 };
@@ -221,11 +239,61 @@ static uint32_t draw_icons_scaled(BLContext& ctx, const Resources& res) {
   return n;
 }
 
+//! A8 icon masks (Task 6.15): 400 fill_mask of a 24x24 mask, solid colors and every fourth with a gradient.
+static uint32_t draw_mask_icons(BLContext& ctx, const Resources& res) {
+  ctx.fill_all(BLRgba32(0xFFF0F0F0u));
+  BLGradient g(BLLinearGradientValues(0, 0, 1280, 800));
+  g.add_stop(0.0, BLRgba32(0xFF3060E0u));
+  g.add_stop(1.0, BLRgba32(0xFFE06030u));
+  uint32_t n = 1;
+  for (int i = 0; i < 400; i++, n++) {
+    const BLPointI at(8 + (i % 20) * 60, 8 + (i / 20) * 38);
+    if ((i & 3) == 3)
+      ctx.fill_mask(at, res.mask24, g);
+    else
+      ctx.fill_mask(at, res.mask24, BLRgba32(0xFF000000u | (uint32_t(i) * 2654435761u & 0x7F7F7Fu)));
+  }
+  return n;
+}
+
 static uint32_t draw_panels_large(BLContext& ctx, const Resources& res) {
   ctx.fill_all(BLRgba32(0xFFF0F0F0u));
   uint32_t n = 1;
   for (int i = 0; i < 15; i++, n++)
     ctx.blit_image(BLPointI(10 + (i % 5) * 256, 10 + (i / 5) * 260), res.panel256);
+  return n;
+}
+
+//! Blend mode layers over a picture (Task 6.12): the picture is made of image blits, then MULTIPLY, SCREEN, OVERLAY
+//! and SOFT_LIGHT layers (gradients, solid colors, global alpha) are drawn over it, the way an editor composites layers.
+static uint32_t draw_blend_layers(BLContext& ctx, const Resources& res) {
+  ctx.fill_all(BLRgba32(0xFF202020u));
+  uint32_t n = 1;
+  for (int i = 0; i < 15; i++, n++)
+    ctx.blit_image(BLPointI((i % 5) * 256, (i / 5) * 256 - 40), res.panel256);
+
+  BLGradient shade(BLLinearGradientValues(0, 0, 0, 720));
+  shade.add_stop(0.0, BLRgba32(0xFFFFE0C0u));
+  shade.add_stop(1.0, BLRgba32(0xFF4060A0u));
+  BLGradient glow(BLRadialGradientValues(640, 360, 640, 360, 420));
+  glow.add_stop(0.0, BLRgba32(0xC0FFF0A0u));
+  glow.add_stop(1.0, BLRgba32(0x00000000u));
+
+  ctx.set_comp_op(BL_COMP_OP_MULTIPLY);
+  ctx.fill_round_rect(BLRoundRect(40.5, 30.5, 1200, 660, 24), shade);
+  n++;
+  ctx.set_comp_op(BL_COMP_OP_SCREEN);
+  for (int i = 0; i < 40; i++, n++)
+    ctx.fill_circle(BLCircle(80 + (i % 10) * 125, 120 + (i / 10) * 160, 38.5), BLRgba32(0xFF000000u | (i * 2654435761u & 0x7F7F7Fu)));
+  ctx.set_comp_op(BL_COMP_OP_OVERLAY);
+  ctx.fill_rect(BLRect(0, 0, 1280, 720), glow);
+  n++;
+  ctx.set_comp_op(BL_COMP_OP_SOFT_LIGHT);
+  ctx.set_global_alpha(0.7);
+  for (int i = 0; i < 8; i++, n++)
+    ctx.fill_ellipse(BLEllipse(160 + i * 140, 360 + 180 * sin(i * 0.8), 120, 70), BLRgba32(i & 1 ? 0xFF20C0F0u : 0xFFF04020u));
+  ctx.set_global_alpha(1.0);
+  ctx.set_comp_op(BL_COMP_OP_SRC_OVER);
   return n;
 }
 
@@ -295,6 +363,13 @@ static uint32_t draw_ui_frame(BLContext& ctx, const Resources& res) {
   return draw_ui(ctx, res);
 }
 
+//! The same window at 125% DPI, scaled by the transform (Task 6.14): 1600x1000 pixels, and the whole-pixel clips of the
+//! list rows get fractional edges (row 1 ends at 99 * 1.25 = 123.75).
+static uint32_t draw_ui_frame_dpi(BLContext& ctx, const Resources& res) {
+  ctx.scale(1.25);
+  return draw_ui(ctx, res);
+}
+
 //! newui repaints the dirty rect only: the whole tree is painted inside a clip of one list row.
 static uint32_t draw_ui_dirty_rect(BLContext& ctx, const Resources& res) {
   ctx.clip_to_rect(BLRectI(221, 76 + 5 * 23, 1059, 23));
@@ -344,8 +419,11 @@ static const Workload kWorkloads[] = {
   { "text-paragraph"  , "50 lines of 11px text"                             , 1280,  800, draw_text_paragraph   },
   { "icons-32"        , "400 blit_image of a 32x32 icon"                    , 1280,  800, draw_icons_small      },
   { "icons-scaled"    , "400 blit_image 32x32 -> 24x24 (bilinear)"          , 1280,  800, draw_icons_scaled     },
+  { "mask-icons"      , "400 fill_mask of a 24x24 A8 mask (100 gradient)"   , 1280,  800, draw_mask_icons       },
   { "panels-256"      , "15 blit_image of a 256x256 image"                  , 1280,  800, draw_panels_large     },
+  { "blend-layers"    , "15 blits + MULTIPLY/SCREEN/OVERLAY/SOFT_LIGHT"     , 1280,  720, draw_blend_layers     },
   { "ui-frame"        , "newui-like window: toolbar, tree, list, buttons"   , 1280,  800, draw_ui_frame         },
+  { "ui-frame-dpi"    , "ui-frame at 125% (scale 1.25): fractional clips"   , 1600, 1000, draw_ui_frame_dpi     },
   { "ui-dirty-row"    , "same frame clipped to one list row (dirty rect)"   , 1280,  800, draw_ui_dirty_rect    },
   { "large-paths"     , "20 full-screen 128-curve paths, alpha"             , 1920, 1080, draw_large_paths      },
   { "large-strokes"   , "20 full-screen 128-curve paths, 3px stroke"        , 1920, 1080, draw_large_strokes    },
@@ -386,7 +464,23 @@ struct Options {
   const char* csv = nullptr;
   //! Directory where the compared CPU and GPU frames are written as `<workload>-cpu.png` / `-gpu.png` (optional).
   const char* save = nullptr;
+  //! Image cache mode of the persistent surface: "verify", "hash", "tracked" or "off".
+  const char* image_cache = "verify";
 };
+
+//! Applies `--image-cache` to a new surface.
+static BLResult setup_image_cache(BLD3D12Surface& surface, const Resources& res, const Options& opt) noexcept {
+  if (strcmp(opt.image_cache, "off") == 0)
+    return bl_d3d12_surface_set_image_cache_limit(&surface, 1, 0);
+  if (strcmp(opt.image_cache, "hash") == 0)
+    return bl_d3d12_surface_set_image_cache_match(&surface, 0);
+  if (strcmp(opt.image_cache, "tracked") == 0) {
+    BL_PROPAGATE(surface.track_image(res.icon16));
+    BL_PROPAGATE(surface.track_image(res.icon32));
+    return surface.track_image(res.panel256);
+  }
+  return strcmp(opt.image_cache, "verify") == 0 ? BL_SUCCESS : bl_make_error(BL_ERROR_INVALID_VALUE);
+}
 
 struct Result {
   uint32_t draw_calls = 0;
@@ -456,6 +550,8 @@ static void run_workload(const Workload& w, const Resources& res, const Options&
   sci.height = uint32_t(w.height);
   BLD3D12Surface surface;
   if ((r.error = surface.create(sci)) != BL_SUCCESS)
+    return;
+  if ((r.error = setup_image_cache(surface, res, opt)) != BL_SUCCESS)
     return;
 
   for (int pass = 0; pass < 2; pass++) {
@@ -552,6 +648,8 @@ int main(int argc, char** argv) {
       opt.save = a + 7;
     else if (strncmp(a, "--tolerance=", 12) == 0)
       opt.tolerance = atof(a + 12);
+    else if (strncmp(a, "--image-cache=", 14) == 0)
+      opt.image_cache = a + 14;
     else if (strncmp(a, "--size=", 7) == 0) {
       char* end = nullptr;
       opt.width = uint32_t(strtoul(a + 7, &end, 10));
@@ -566,7 +664,7 @@ int main(int argc, char** argv) {
     }
     else {
       printf("Usage: bl_bench_d3d12 [--workload=<name>|all] [--frames=N] [--warmup=N] [--cpu-threads=N] [--tolerance=<flatten>]\n"
-             "                      [--size=WxH] [--csv=<file>] [--save=<dir>] [--list]\n");
+             "                      [--size=WxH] [--csv=<file>] [--save=<dir>] [--image-cache=verify|hash|tracked|off] [--list]\n");
       return strcmp(a, "--help") == 0 ? 0 : 1;
     }
   }
@@ -598,10 +696,11 @@ int main(int argc, char** argv) {
   if (csv)
     fprintf(csv, "workload,width,height,draw_calls,cpu_ms,cpu_min_ms,gpu_rec_ms,gpu_wait_ms,gpu_frame_ms,gpu_frame_min_ms,gpu_frame_profiled_ms,"
                  "gpu_batch_ms,gpu_flatten_ms,gpu_bin_ms,gpu_raster_ms,batches,oom_submits,gpu_draws,uploads,upload_kb,scratch_kb,"
-                 "segments_reserved,segments_used,entries_reserved,entries_used,max_diff\n");
+                 "segments_reserved,segments_used,entries_reserved,entries_used,max_diff,"
+                 "image_cache,image_hits,image_misses,image_inserts,image_verify_failures\n");
 
-  printf("Frames: %u (+%u warm-up), CPU threads: %u. Times are medians per frame in ms; GPU time from timestamps (profiled run).\n\n",
-         opt.frames, opt.warmup, opt.cpu_threads);
+  printf("Frames: %u (+%u warm-up), CPU threads: %u, image cache: %s. Times are medians per frame in ms; GPU time from timestamps (profiled run).\n\n",
+         opt.frames, opt.warmup, opt.cpu_threads, opt.image_cache);
   printf("%-17s %6s | %7s | %7s %7s %7s | %7s %7s %7s %7s | %5s %8s %8s | %7s %7s | %4s\n",
          "workload", "draws", "CPU", "rec", "wait", "frame", "GPU", "flat", "bin", "raster", "batch", "upKB/fr", "us/draw", "CPU/GPU", "rec/dr", "diff");
 
@@ -638,13 +737,16 @@ int main(int argc, char** argv) {
            r.max_diff);
 
     if (csv) {
-      fprintf(csv, "%s,%d,%d,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%u\n",
+      fprintf(csv, "%s,%d,%d,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%u,"
+                   "%s,%.1f,%.1f,%.1f,%.1f\n",
               w.name, w.width, w.height, r.draw_calls, cpu, r.cpu.min(), rec, r.gpu_wait.median(), frame, r.gpu_frame.min(), r.gpu_frame_profiled.median(),
               gpu_ms, p.gpu_flatten_ms / nf, p.gpu_bin_ms / nf, p.gpu_raster_ms / nf,
               double(p.batches) / nf, double(p.out_of_memory_submits) / nf, double(p.draws) / nf, double(p.uploads) / nf,
               double(p.upload_bytes) / 1024.0 / nf, double(p.scratch_bytes) / 1024.0 / nf,
               double(p.segments_reserved) / nf, double(p.segments_used) / nf, double(p.entries_reserved) / nf, double(p.entries_used) / nf,
-              r.max_diff);
+              r.max_diff,
+              opt.image_cache, double(p.image_hits) / nf, double(p.image_misses) / nf, double(p.image_inserts) / nf,
+              double(p.image_verify_failures) / nf);
     }
   }
 

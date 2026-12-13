@@ -8,45 +8,107 @@
 #if defined(BL_BUILD_OPT_GPU_D3D12)
 
 #include <blend2d/d3d12/d3d12flatten_p.h>
-#include <blend2d/d3d12/d3d12shaders_p.h>
 #include <blend2d/support/math_p.h>
 
 #include <string.h>
 
-using Microsoft::WRL::ComPtr;
-
 namespace bl::D3D12Engine {
-
-// bl::D3D12Engine - Flatten - Root Signature Layout
-// =================================================
-
-// Parameter indexes of the root signature shared by `flatten` and `clear_counter`.
-static constexpr uint32_t kRootConstants = 0;
-static constexpr uint32_t kRootRecords = 1;
-static constexpr uint32_t kRootSegments = 2;
-static constexpr uint32_t kRootCounter = 3;
-
-static constexpr uint32_t kRootConstantCount = 4;
-static constexpr uint32_t kRootConstantBaseIndex = 3;
-
-// Direct3D 12 limit of thread groups in one dispatch dimension.
-static constexpr uint32_t kMaxGroupsPerDispatch = 65535;
 
 // bl::D3D12Engine - Flatten - Record Writer
 // =========================================
 
-//! Converts path data to curve records written sequentially into (write-combined) upload memory.
+//! Segments the flatten step splits a curve into, plus one: the same Wang's formula as `segment_count()` in
+//! flattencommon.hlsl (`n = ceil(sqrt(k * M / tolerance))`, k = 1/4 for quads and 3/4 for cubics, M = the largest
+//! second difference of the control polygon), evaluated in double. The shader evaluates it in float, the extra segment
+//! covers the rounding difference at a boundary (also the one of `k_over_tolerance`, computed once per path). Never
+//! more than the shader's limit (+1).
+static uint64_t curve_segment_bound(double k_over_tolerance, double m) noexcept {
+  const double n = Math::ceil(Math::sqrt(k_over_tolerance * m));
+  if (!(n < double(BL_D3D12_FLATTEN_MAX_SUBDIVISIONS)))
+    return BL_D3D12_FLATTEN_MAX_SUBDIVISIONS + 1u;
+  return uint64_t(n < 1.0 ? 1.0 : n) + 1u;
+}
+
+//! Length of the second difference `a - 2b + c`, from the float points the shader gets.
+static double second_difference(const float (&a)[2], const float (&b)[2], const float (&c)[2]) noexcept {
+  const double x = double(a[0]) - 2.0 * double(b[0]) + double(c[0]);
+  const double y = double(a[1]) - 2.0 * double(b[1]) + double(c[1]);
+  return Math::sqrt(x * x + y * y);
+}
+
+//! `|dx| + |dy|` of the edge from `a` to `b`.
+static double edge_variation(const float (&a)[2], const float (&b)[2]) noexcept {
+  return bl_abs(double(b[0]) - double(a[0])) + bl_abs(double(b[1]) - double(a[1]));
+}
+
+//! Records staged on the stack before they are copied to the upload ring (see `RecordWriter`).
+static constexpr uint32_t kStagedRecords = 64;
+
+//! A record as the CPU builds it (`BL_D3D12_FLATTEN_RECORD_SIZE` bytes: type and four points).
+struct StagedRecord {
+  uint32_t type;
+  float pts[4][2];
+};
+static_assert(sizeof(StagedRecord) == BL_D3D12_FLATTEN_RECORD_SIZE, "a record is a type and four points");
+
+//! Converts path data to curve records, written sequentially into (write-combined) upload memory, and sums the bounds
+//! of what the GPU makes of them (see `BLD3D12FlattenBounds`).
+//!
+//! The records are staged on the stack and their bounds summed in a separate loop per `kStagedRecords` (Task 6.9c).
+//! Summing them in `emit()`, between the writes to the ring, made the upload of text-labels 1.22 ms per frame instead
+//! of 1.07 (and 1.00 with `k / tolerance` computed once). The bound of the curves costs what the separate walk over
+//! the path before 6.9c did (~0.46 ms there); the variation sum, new in 6.9c, ~0.13 ms.
 struct RecordWriter {
   uint8_t* ptr;
-  uint32_t count;
+  double tolerance;
+  //! Added to every second difference before the segment bound is computed (see
+  //! `bl_d3d12_flatten_build_records()`), zero for records drawn where they are written.
+  double margin = 0.0;
+  uint32_t count = 0;
+  uint32_t staged = 0;
+  uint64_t segments = 0;
+  double variation = 0.0;
+  StagedRecord stage[kStagedRecords];
 
   void emit(uint32_t type, const float (&pts)[4][2]) noexcept {
-    uint32_t words[9];
-    words[0] = type;
-    memcpy(words + 1, pts, sizeof(pts));
-    memcpy(ptr, words, BL_D3D12_FLATTEN_RECORD_SIZE);
-    ptr += BL_D3D12_FLATTEN_RECORD_SIZE;
-    count++;
+    StagedRecord& r = stage[staged];
+    r.type = type;
+    memcpy(r.pts, pts, sizeof(pts));
+    if (++staged == kStagedRecords)
+      flush();
+  }
+
+  void flush() noexcept {
+    const uint32_t n = staged;
+    const double quad_k = 0.25 / tolerance;
+    const double cubic_k = 0.75 / tolerance;
+    uint64_t seg = 0;
+    double var = 0.0;
+
+    for (uint32_t i = 0; i < n; i++) {
+      const StagedRecord& r = stage[i];
+      if (r.type == BL_D3D12_FLATTEN_RECORD_LINE) {
+        seg += 1u;
+        var += edge_variation(r.pts[0], r.pts[1]);
+      }
+      else if (r.type == BL_D3D12_FLATTEN_RECORD_QUAD) {
+        seg += curve_segment_bound(quad_k, second_difference(r.pts[0], r.pts[1], r.pts[2]) + margin);
+        var += edge_variation(r.pts[0], r.pts[1]) + edge_variation(r.pts[1], r.pts[2]);
+      }
+      else {
+        const double m = bl_max(second_difference(r.pts[0], r.pts[1], r.pts[2]), second_difference(r.pts[1], r.pts[2], r.pts[3]));
+        seg += curve_segment_bound(cubic_k, m + margin);
+        var += edge_variation(r.pts[0], r.pts[1]) + edge_variation(r.pts[1], r.pts[2]) + edge_variation(r.pts[2], r.pts[3]);
+      }
+    }
+
+    const size_t size = size_t(n) * BL_D3D12_FLATTEN_RECORD_SIZE;
+    memcpy(ptr, stage, size);
+    ptr += size;
+    count += n;
+    staged = 0;
+    segments += seg;
+    variation += var;
   }
 };
 
@@ -146,8 +208,22 @@ static BLResult build_records(RecordWriter& w, const BLPathView& path) noexcept 
         copy_point(cur, start);
         break;
 
-      case BL_PATH_CMD_CONIC:
-        return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+      case BL_PATH_CMD_CONIC: {
+        // [CONIC, WEIGHT, ON]. Drawn as the quad with the same points and the weight ignored, like the CPU's edge
+        // builder (`EdgeBuilder::conic_to()` reads only the control and end points, Task 6.13). The weight is not
+        // read: transforming the path (`bl_path_add_transformed_path`) has already turned it into NaN.
+        if (!has_cur || i + 2 >= n || cmd[i + 1] != BL_PATH_CMD_WEIGHT || cmd[i + 2] != BL_PATH_CMD_ON)
+          return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+        if (!convert_point(vtx[i], p[0]) || !convert_point(vtx[i + 2], p[1]))
+          return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+
+        float pts[4][2] = {{cur[0], cur[1]}, {p[0][0], p[0][1]}, {p[1][0], p[1][1]}, {}};
+        w.emit(BL_D3D12_FLATTEN_RECORD_QUAD, pts);
+        copy_point(cur, p[1]);
+        open = true;
+        i += 2;
+        break;
+      }
 
       default:
         return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
@@ -158,83 +234,24 @@ static BLResult build_records(RecordWriter& w, const BLPathView& path) noexcept 
   return BL_SUCCESS;
 }
 
-static D3D12_RESOURCE_BARRIER uav_barrier(ID3D12Resource* resource) noexcept {
-  D3D12_RESOURCE_BARRIER barrier {};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.UAV.pResource = resource;
-  return barrier;
-}
-
 } // {bl::D3D12Engine}
 
-// bl::D3D12Engine - Flatten - Pipeline
-// ====================================
-
-BLResult bl_d3d12_flatten_pipeline_init(BLD3D12FlattenPipeline* self, BLD3D12Device* device) noexcept {
-  using namespace bl::D3D12Engine;
-
-  self->reset();
-
-  if (!device || !device->device)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  ID3D12Device* d3d = device->device.Get();
-
-  D3D12_ROOT_PARAMETER params[4] {};
-  params[kRootConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  params[kRootConstants].Constants.Num32BitValues = kRootConstantCount;
-  params[kRootRecords].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-  params[kRootRecords].Descriptor.ShaderRegister = 0;
-  params[kRootSegments].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-  params[kRootSegments].Descriptor.ShaderRegister = 0;
-  params[kRootCounter].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-  params[kRootCounter].Descriptor.ShaderRegister = 1;
-
-  D3D12_ROOT_SIGNATURE_DESC desc {};
-  desc.NumParameters = 4;
-  desc.pParameters = params;
-
-  ComPtr<ID3DBlob> blob, error;
-  if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &error)))
-    return bl_make_error(BL_ERROR_INVALID_STATE);
-  if (FAILED(d3d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&self->root_signature)))) {
-    self->reset();
-    return bl_make_error(BL_ERROR_INVALID_STATE);
-  }
-
-  D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc {};
-  pso_desc.pRootSignature = self->root_signature.Get();
-
-  pso_desc.CS.pShaderBytecode = g_flatten_cs;
-  pso_desc.CS.BytecodeLength = sizeof(g_flatten_cs);
-  HRESULT hr = d3d->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&self->flatten));
-
-  if (SUCCEEDED(hr)) {
-    pso_desc.CS.pShaderBytecode = g_flatten_clear_cs;
-    pso_desc.CS.BytecodeLength = sizeof(g_flatten_clear_cs);
-    hr = d3d->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&self->clear));
-  }
-
-  if (FAILED(hr)) {
-    self->reset();
-    return bl_make_error(hr == E_OUTOFMEMORY ? BL_ERROR_OUT_OF_MEMORY : BL_ERROR_INVALID_STATE);
-  }
-  return BL_SUCCESS;
-}
-
-// bl::D3D12Engine - Flatten - Record
-// ==================================
+// bl::D3D12Engine - Flatten - Records
+// ===================================
 
 BLResult bl_d3d12_flatten_upload_records(
   BLD3D12TransientMemory* mem,
   const BLPathView* path,
+  float tolerance,
   BLD3D12TransientBlock* records_out,
-  uint32_t* count_out) noexcept {
+  uint32_t* count_out,
+  BLD3D12FlattenBounds* bounds_out) noexcept {
 
   using namespace bl::D3D12Engine;
 
   *records_out = BLD3D12TransientBlock{};
   *count_out = 0;
+  *bounds_out = BLD3D12FlattenBounds{};
 
   if (!path->size)
     return BL_SUCCESS;
@@ -246,80 +263,45 @@ BLResult bl_d3d12_flatten_upload_records(
   BLD3D12TransientBlock records;
   BL_PROPAGATE(bl_d3d12_transient_alloc_upload(mem, &records, max_records * BL_D3D12_FLATTEN_RECORD_SIZE, 4u));
 
-  RecordWriter writer { static_cast<uint8_t*>(records.cpu_ptr), 0 };
+  RecordWriter writer { static_cast<uint8_t*>(records.cpu_ptr), double(tolerance) };
   BL_PROPAGATE(build_records(writer, *path));
+  writer.flush();
 
   *records_out = records;
   *count_out = writer.count;
+  bounds_out->segments = writer.segments;
+  bounds_out->variation = writer.variation;
   return BL_SUCCESS;
 }
 
-BLResult bl_d3d12_flatten_path(
-  const BLD3D12FlattenPipeline* pipeline,
-  BLD3D12TransientMemory* mem,
-  ID3D12GraphicsCommandList* list,
+BLResult bl_d3d12_flatten_build_records(
   const BLPathView* path,
   float tolerance,
-  uint32_t max_segments,
-  BLD3D12FlattenOutput* output) noexcept {
+  double margin,
+  void* dst,
+  uint32_t capacity,
+  uint32_t* count_out,
+  BLD3D12FlattenBounds* bounds_out) noexcept {
 
   using namespace bl::D3D12Engine;
 
-  if (!pipeline || !pipeline->flatten || !mem || !list || !path || !output)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  memset(output, 0, sizeof(*output));
-
-  if (!(tolerance > 0.0f) || !bl::Math::is_finite(tolerance) || !max_segments)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  *count_out = 0;
+  *bounds_out = BLD3D12FlattenBounds{};
 
   if (!path->size)
     return BL_SUCCESS;
   if (!path->command_data || !path->vertex_data)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
+  if (uint64_t(path->size) + 1u > capacity)
+    return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
 
-  BLD3D12TransientBlock records;
-  uint32_t record_count = 0;
-  BL_PROPAGATE(bl_d3d12_flatten_upload_records(mem, path, &records, &record_count));
+  RecordWriter writer { static_cast<uint8_t*>(dst), double(tolerance), margin };
+  BL_PROPAGATE(build_records(writer, *path));
+  writer.flush();
 
-  if (!record_count)
-    return BL_SUCCESS;
-
-  BLD3D12TransientBlock counter, segments;
-  BL_PROPAGATE(bl_d3d12_transient_alloc_scratch(mem, &counter, sizeof(uint32_t), 0));
-  BL_PROPAGATE(bl_d3d12_transient_alloc_scratch(mem, &segments, uint64_t(max_segments) * BL_D3D12_FLATTEN_SEGMENT_SIZE, 0));
-
-  output->segments = segments;
-  output->counter = counter;
-  output->capacity = max_segments;
-  output->record_count = record_count;
-
-  uint32_t tolerance_bits;
-  memcpy(&tolerance_bits, &tolerance, sizeof(tolerance_bits));
-  const uint32_t constants[kRootConstantCount] = { record_count, max_segments, tolerance_bits, 0u };
-
-  ID3D12Resource* scratch = mem->scratch.resource.Get();
-  const D3D12_RESOURCE_BARRIER barrier = uav_barrier(scratch);
-
-  list->SetComputeRootSignature(pipeline->root_signature.Get());
-  list->SetComputeRoot32BitConstants(kRootConstants, kRootConstantCount, constants, 0);
-  list->SetComputeRootShaderResourceView(kRootRecords, records.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootSegments, segments.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootCounter, counter.gpu_address);
-
-  list->SetPipelineState(pipeline->clear.Get());
-  list->Dispatch(1, 1, 1);
-  list->ResourceBarrier(1, &barrier);
-
-  list->SetPipelineState(pipeline->flatten.Get());
-  const uint32_t total_groups = (record_count + BL_D3D12_FLATTEN_GROUP_SIZE - 1u) / BL_D3D12_FLATTEN_GROUP_SIZE;
-  for (uint32_t group = 0; group < total_groups; group += kMaxGroupsPerDispatch) {
-    const uint32_t groups = total_groups - group < kMaxGroupsPerDispatch ? total_groups - group : kMaxGroupsPerDispatch;
-    list->SetComputeRoot32BitConstant(kRootConstants, group * BL_D3D12_FLATTEN_GROUP_SIZE, kRootConstantBaseIndex);
-    list->Dispatch(groups, 1, 1);
-  }
-
-  list->ResourceBarrier(1, &barrier);
+  *count_out = writer.count;
+  bounds_out->segments = writer.segments;
+  bounds_out->variation = writer.variation;
   return BL_SUCCESS;
 }
 

@@ -1,16 +1,30 @@
-// Shared code of the fine rasterizer (Task 6.9b): included by raster.hlsl (one draw per dispatch) and merged.hlsl (all
-// draws of a batch in shared passes), so both use literally the same arithmetic. The functions were moved here from
-// raster.hlsl unchanged; only what they read from per-draw constants now comes from `g_src` or from parameters.
+// Fine rasterizer fused with composition (Task 3.3), the code of the `segment_pass` backdrop delta and the `fine` step
+// of merged.hlsl. Written for the per-draw raster.hlsl (Tasks 3.3-6.9a), moved here unchanged in Task 6.9b and kept
+// when raster.hlsl was removed (Task 6.9b-3); what it read from per-draw constants comes from `g_src` or parameters.
+//
+// Winding model (see docs/design-notes-task-3.3.md for the derivation and the sources):
+//
+//   W(x, y) = sum over segments S of dir(S) * [S spans y] * [S is left of x at y]
+//
+// Inside a tile, for a point (x, y) in tile T with left edge L and top edge Y0:
+//
+//   W = backdrop(T)                  winding at the top-left corner of T (just above the top edge)
+//     + left edge crossings          segments that cross x = L between Y0 and y (the `y_edge` term)
+//     + the pieces of segments inside the tile (x >= L), integrated per pixel
+//
+// The backdrop is +-1 per tile top edge crossing (`delta_walk()`), then an inclusive prefix sum along each tile row.
+// Every classification uses the same convention: a point ON a grid line belongs to the right / lower side. Whether a
+// segment passes left or right of a tile corner is decided by `orient()`, which BOTH the delta walk and the fine pass
+// evaluate with identical operands, so the backdrop and the left edge terms can never disagree about a corner.
 //
 // The includer declares, before including this file:
 //   RWByteAddressBuffer g_segments   segments (float4 a.xy, b.xy)
 //   RWByteAddressBuffer g_entries    bin entries (segment indexes)
 //   ByteAddressBuffer   g_image      image pixels / gradient table, addressed from `g_src.image_base`
+//   ByteAddressBuffer   g_image_cache  image pixels of the image cache, used instead when bit 1 of `g_src.flags` is set
 // and, when it defines BL_RASTER_DELTA_WALK, the function
 //   void backdrop_add(uint tile_base, uint local_tile, int dir)
 // which `delta_walk()` calls for every tile top edge crossing.
-//
-// See raster.hlsl for the winding model and docs/design-notes-task-3.3.md for its derivation.
 
 #ifndef BLEND2D_D3D12_RASTERCOMMON_HLSL
 #define BLEND2D_D3D12_RASTERCOMMON_HLSL
@@ -20,10 +34,11 @@
 static const float kTileSize = 16.0;
 static const uint kThreads = 256;
 
-// Source of a fill (the `Source` cbuffer of raster.hlsl, or the style record of a merged draw). kind 0: the solid
+// Source of a fill (the style record of a draw, see `load_source()` in merged.hlsl). kind 0: the solid
 // `color`. kind 1: an image, sampled at the inverse transformed pixel center (device -> image pixels, `m*` in BLMatrix2D
 // order). `filter`: 0 = nearest, 1 = bilinear. `extend`: a BLExtendMode (0..8, PAD / REPEAT / REFLECT per axis). The
-// pixels are PRGB32 or XRGB32 (bit 0 of `flags`), packed without padding in `g_image` from byte `image_base`.
+// pixels are PRGB32, XRGB32 (bit 0 of `flags`) or A8 (bit 2, one byte each, Task 6.15), packed without padding from
+// byte `image_base` of `g_image`, or of `g_image_cache` when bit 1 of `flags` is set (Task 6.11).
 //
 // kind 2 / 3 / 4: a linear / radial / conic gradient (Task 6.8c). `g_image` holds the gradient table the CPU context
 // uses (`width` entries): PRGB32 when `filter` is 0, PRGB64 with ordered dithering when `filter` is 1. `extend` is 0 for
@@ -113,12 +128,27 @@ int extend_coord(int i, int n, uint mode)
   return m >= n ? period - 1 - m : m;
 }
 
-// Premultiplied 0xAARRGGBB texel (x, y) of the image, the coordinates are extended first.
+// Byte at `address` of `g_image`, or of `g_image_cache` when `in_cache` (the buffers are read in whole dwords).
+uint load_byte(uint address, bool in_cache)
+{
+  uint aligned = address & ~3u;
+  uint word = in_cache ? g_image_cache.Load(aligned) : g_image.Load(aligned);
+  return (word >> ((address & 3u) * 8u)) & 255u;
+}
+
+// Premultiplied 0xAARRGGBB texel (x, y) of the image, the coordinates are extended first. An A8 texel `a` (bit 2 of
+// `flags`, Task 6.15) is premultiplied white, `a * 0x01010101`, like the CPU.
 uint load_texel(int x, int y)
 {
   int ix = extend_coord(x, int(g_src.width), extend_x_of(g_src.extend));
   int iy = extend_coord(y, int(g_src.height), extend_y_of(g_src.extend));
-  uint c = g_image.Load(g_src.image_base + (uint(iy) * g_src.width + uint(ix)) * 4u);
+  uint index = uint(iy) * g_src.width + uint(ix);
+  bool in_cache = (g_src.flags & 2u) != 0u;
+  if ((g_src.flags & 4u) != 0u)
+    return load_byte(g_src.image_base + index, in_cache) * 0x01010101u;
+
+  uint address = g_src.image_base + index * 4u;
+  uint c = in_cache ? g_image_cache.Load(address) : g_image.Load(address);
   if ((g_src.flags & 1u) != 0u)
     c |= 0xFF000000u;
   return c;
@@ -536,6 +566,55 @@ float accumulate_tile(uint t, float px, float py, float tile_left, float tile_to
         float x0 = pc.x + (r0 - pc.y) * inv;
         float x1 = pc.x + (r1 - pc.y) * inv;
         acc += ax.x * (r1 - r0) * clamp_mean(px + 1.0 - x0, px + 1.0 - x1);
+      }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+  }
+  return acc;
+}
+
+// accumulate_tile() for a draw whose clip box has fractional edges (Task 6.14): the winding is integrated over the
+// part `q` = (x0, y0, x1, y1) of the pixel inside the clip box (tile-local, non-empty) instead of the whole pixel.
+// Clipping the edges against the box (what the CPU's edge builder does) keeps the winding of every point inside it, so
+// this is the area of shape ∩ box ∩ pixel the CPU gets. The three terms are linear in the area: the backdrop `acc`
+// applies to all of `q`, a crossing of the tile's left edge to the width of `q` times its rows below the crossing, and
+// a piece to its rows inside `q` times the mean width of `q` right of it. With `q` the whole pixel every expression is
+// the one of accumulate_tile(), so the result is the same bit for bit (pixels inside the box don't change).
+float accumulate_tile_clipped(uint t, float4 q, float tile_left, float tile_top, uint offset, uint count, uint segment_count, float acc)
+{
+  float w = q.z - q.x;
+  float h = q.w - q.y;
+  acc *= w * h;
+
+  for (uint base = 0; base < count; base += kThreads) {
+    uint n = min(kThreads, count - base);
+
+    float4 piece = float4(0.0, 0.0, 0.0, 0.0);
+    float4 aux = float4(0.0, 1e9, 0.0, 0.0);
+    if (t < n) {
+      uint segment_index = g_entries.Load((offset + base + t) * 4);
+      if (segment_index < segment_count)
+        build_piece(segment_index, tile_left, tile_top, piece, aux);
+    }
+
+    s_piece[t] = piece;
+    s_aux[t] = aux;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint j = 0; j < n; j++) {
+      float4 pc = s_piece[j];
+      float4 ax = s_aux[j];
+
+      acc += ax.z * w * clamp(q.w - ax.y, 0.0, h);
+
+      float r0 = max(pc.y, q.y);
+      float r1 = min(pc.w, q.w);
+      if (r1 > r0) {
+        precise float inv = (pc.z - pc.x) / (pc.w - pc.y);
+        float x0 = pc.x + (r0 - pc.y) * inv;
+        float x1 = pc.x + (r1 - pc.y) * inv;
+        acc += ax.x * (r1 - r0) * w * clamp_mean((q.z - x0) / w, (q.z - x1) / w);
       }
     }
 

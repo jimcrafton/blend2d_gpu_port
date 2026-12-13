@@ -32,7 +32,8 @@ static constexpr uint32_t kRootBlocks = 6;
 static constexpr uint32_t kRootEntries = 7;
 static constexpr uint32_t kRootDraws = 8;
 static constexpr uint32_t kRootTarget = 9;
-static constexpr uint32_t kRootParamCount = 10;
+static constexpr uint32_t kRootImageCache = 10;
+static constexpr uint32_t kRootParamCount = 11;
 
 // draw_count, record_count, segment_capacity, entry_capacity, draw_tile_count, row_count, block_count, width, height,
 // flags, table_offset, union_x0, union_y0 - the order of the constant buffer of merged.hlsl.
@@ -41,6 +42,9 @@ static constexpr uint32_t kRootConstantCount = 13;
 // Thread group sizes of merged.hlsl.
 static constexpr uint32_t kGroupSize = 64u;
 static constexpr uint32_t kScanBlock = 1024u;
+
+// Direct3D 12 limit of thread groups in one dispatch dimension.
+static constexpr uint32_t kMaxGroupsPerDispatch = 65535u;
 
 // Bytes per draw tile (count, cursor, local offset, backdrop).
 static constexpr uint32_t kTileStride = 16u;
@@ -59,6 +63,12 @@ static constexpr uint32_t kDrawRaster = 9;
 static constexpr uint32_t kDrawColor = 10;
 static constexpr uint32_t kDrawTolerance = 11;
 static constexpr uint32_t kDrawStyleOffset = 12;
+static constexpr uint32_t kDrawClipFrac = 13;
+static constexpr uint32_t kDrawMask = 14;
+
+// Bit 7 of the fill rule byte of kDrawRaster: the draw has a mask (kDrawMask is only read when it's set, so draws
+// without a mask don't load it per pixel; A/B in Task 6.15).
+static constexpr uint32_t kDrawRasterHasMask = 0x80u;
 static constexpr uint32_t kDrawDwords = BL_D3D12_MERGE_DRAW_SIZE / 4u;
 
 static D3D12_RESOURCE_BARRIER uav_barrier(ID3D12Resource* resource) noexcept {
@@ -129,6 +139,8 @@ BLResult bl_d3d12_merge_pipeline_init(BLD3D12MergePipeline* self, BLD3D12Device*
   params[kRootTarget].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[kRootTarget].DescriptorTable.NumDescriptorRanges = 1;
   params[kRootTarget].DescriptorTable.pDescriptorRanges = &range;
+  params[kRootImageCache].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+  params[kRootImageCache].Descriptor.ShaderRegister = 1;
 
   D3D12_ROOT_SIGNATURE_DESC desc {};
   desc.NumParameters = kRootParamCount;
@@ -169,10 +181,8 @@ BLResult bl_d3d12_merge_pipeline_init(BLD3D12MergePipeline* self, BLD3D12Device*
 // bl::D3D12Engine - Merge - Add Draw
 // ==================================
 
-BLResult bl_d3d12_merge_add_draw(BLD3D12SurfaceImpl* s, const BLD3D12MergeDraw* draw, bool* per_draw) noexcept {
+BLResult bl_d3d12_merge_add_draw(BLD3D12SurfaceImpl* s, const BLD3D12MergeDraw* draw) noexcept {
   using namespace bl::D3D12Engine;
-
-  *per_draw = false;
 
   const BLD3D12RasterParams* params = draw->params;
   if (params->fill_rule != BL_FILL_RULE_NON_ZERO && params->fill_rule != BL_FILL_RULE_EVEN_ODD)
@@ -188,34 +198,63 @@ BLResult bl_d3d12_merge_add_draw(BLD3D12SurfaceImpl* s, const BLD3D12MergeDraw* 
   if (box.x0 >= box.x1 || box.y0 >= box.y1 || box.x1 > div_ceil(target.width, ts) || box.y1 > div_ceil(target.height, ts))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
-  // The clip box exactly as `bl_d3d12_raster_tiles()` computes it.
+  // The clip box: all zero means the whole target, edges beyond the target are clamped.
   uint32_t clip_x0 = 0, clip_y0 = 0, clip_x1 = target.width, clip_y1 = target.height;
+  uint32_t clip_frac = 0;
   if (params->clip_x1 != 0 || params->clip_y1 != 0 || params->clip_x0 != 0 || params->clip_y0 != 0) {
     clip_x0 = params->clip_x0;
     clip_y0 = params->clip_y0;
+    clip_frac = params->clip_frac;
+    // The fraction of an edge clamped to the target no longer applies.
+    if (params->clip_x1 > clip_x1)
+      clip_frac &= 0xFF00FFFFu;
+    if (params->clip_y1 > clip_y1)
+      clip_frac &= 0x00FFFFFFu;
     clip_x1 = bl_min(params->clip_x1, clip_x1);
     clip_y1 = bl_min(params->clip_y1, clip_y1);
     if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1)
       return BL_SUCCESS; // Nothing can be visible.
   }
 
+  // The operator as the CPU context runs it (Task 6.12): blend modes are rewritten by Blend2D's simplification table,
+  // which depends on the formats of the target and of the source.
+  bl::FormatExt src_format;
+  if (params->image)
+    src_format = bl::FormatExt(params->image->format);
+  else if (params->gradient)
+    src_format = params->gradient->opaque ? bl::FormatExt::kFRGB32 : bl::FormatExt::kPRGB32;
+  else
+    src_format = params->color == 0u ? bl::FormatExt::kZERO32 : params->color >= 0xFF000000u ? bl::FormatExt::kFRGB32 : bl::FormatExt::kPRGB32;
+
+  const bool solid = !params->image && !params->gradient;
+  const BLD3D12ResolvedCompOp op = bl_d3d12_resolve_comp_op(params->comp_op, uint32_t(target.format), src_format, solid);
+  if (op.nop)
+    return BL_SUCCESS; // The operator leaves the target unchanged for this source.
+
   const uint32_t tiles_x = box.x1 - box.x0;
   const uint32_t tiles_y = box.y1 - box.y0;
   const uint32_t tiles = tiles_x * tiles_y;
-  const uint64_t record_bound = uint64_t(draw->path->size) + 1u;
+  const uint32_t record_count = draw->record_count;
 
-  // A draw that exceeds a limit of a group on its own goes through the per-draw passes.
-  if (record_bound > BL_D3D12_MERGE_MAX_RECORDS || draw->segment_bound > BL_D3D12_MERGE_MAX_SEGMENTS ||
-      draw->entry_bound > BL_D3D12_MERGE_MAX_ENTRIES || tiles > BL_D3D12_MERGE_MAX_DRAW_TILES || tiles_y > BL_D3D12_MERGE_MAX_ROWS) {
-    *per_draw = true;
+  // Limits a single draw can't exceed (see d3d12merge_p.h); only the record count may exceed the group's limit.
+  if (draw->segment_bound > BL_D3D12_MERGE_MAX_SEGMENTS || draw->entry_bound > BL_D3D12_MERGE_MAX_ENTRIES ||
+      tiles > BL_D3D12_MERGE_MAX_DRAW_TILES || tiles_y > BL_D3D12_MERGE_MAX_ROWS)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // One flatten dispatch covers at most 65535 * 64 records. More need over 150 MB of records, which the default upload
+  // ring (128 MB) can't hold; a larger ring could, the draw is refused like one that doesn't fit the ring.
+  if (record_count > kMaxGroupsPerDispatch * kGroupSize)
+    return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
+
+  // A path without segments draws nothing.
+  if (!record_count)
     return BL_SUCCESS;
-  }
 
   BLD3D12MergeGroup& g = s->merge_group;
   if (g.draw_count) {
     const bool full =
-      g.draw_count >= BL_D3D12_MERGE_MAX_DRAWS ||
-      uint64_t(g.record_count) + record_bound > BL_D3D12_MERGE_MAX_RECORDS ||
+      g.draw_count >= bl_min(s->group_draw_limit, BL_D3D12_MERGE_MAX_DRAWS) ||
+      uint64_t(g.record_count) + record_count > BL_D3D12_MERGE_MAX_RECORDS ||
       uint64_t(g.segment_capacity) + draw->segment_bound > BL_D3D12_MERGE_MAX_SEGMENTS ||
       uint64_t(g.entry_capacity) + draw->entry_bound > BL_D3D12_MERGE_MAX_ENTRIES ||
       uint64_t(g.draw_tiles) + tiles > BL_D3D12_MERGE_MAX_DRAW_TILES ||
@@ -235,21 +274,15 @@ BLResult bl_d3d12_merge_add_draw(BLD3D12SurfaceImpl* s, const BLD3D12MergeDraw* 
   if (!g.table.size)
     BL_PROPAGATE(bl_d3d12_transient_alloc_upload(&s->transient, &g.table, uint64_t(BL_D3D12_MERGE_MAX_DRAWS) * BL_D3D12_MERGE_DRAW_SIZE, 256u));
 
-  BLD3D12TransientBlock records;
-  uint32_t record_count = 0;
-  BL_PROPAGATE(bl_d3d12_flatten_upload_records(&s->transient, draw->path, &records, &record_count));
-  if (!record_count)
-    return BL_SUCCESS;
-
   BLD3D12TransientBlock source_block, image_block;
-  BL_PROPAGATE(bl_d3d12_raster_upload_source(&s->transient, params, &source_block, &image_block));
+  BL_PROPAGATE(bl_d3d12_raster_upload_source(&s->transient, &s->image_cache, params, &source_block, &image_block));
 
   float tolerance = draw->tolerance;
   uint32_t tolerance_bits;
   memcpy(&tolerance_bits, &tolerance, sizeof(tolerance_bits));
 
   uint32_t e[kDrawDwords] {};
-  e[kDrawRecordOffset] = uint32_t(records.offset);
+  e[kDrawRecordOffset] = uint32_t(draw->records.offset);
   e[kDrawRecordFirst] = g.record_count;
   e[kDrawRecordCount] = record_count;
   e[kDrawTileOrigin] = box.x0 | (box.y0 << 16);
@@ -258,10 +291,13 @@ BLResult bl_d3d12_merge_add_draw(BLD3D12SurfaceImpl* s, const BLD3D12MergeDraw* 
   e[kDrawRowBase] = g.rows;
   e[kDrawClip0] = clip_x0 | (clip_y0 << 16);
   e[kDrawClip1] = clip_x1 | (clip_y1 << 16);
-  e[kDrawRaster] = params->fill_rule | (params->comp_op << 8) | (bl_min(params->alpha, 255u) << 16);
+  e[kDrawRaster] = params->fill_rule | (params->mask ? kDrawRasterHasMask : 0u) | (op.comp_op << 8) | (bl_min(params->alpha, 255u) << 16) | (op.flags << 24);
   e[kDrawColor] = params->color;
   e[kDrawTolerance] = tolerance_bits;
   e[kDrawStyleOffset] = uint32_t(source_block.offset);
+  e[kDrawClipFrac] = clip_frac;
+  // The mask record of a `fill_mask()` draw (Task 6.15) is part of the style record, never at offset 0.
+  e[kDrawMask] = params->mask ? uint32_t(source_block.offset) + BL_D3D12_RASTER_MASK_RECORD_OFFSET : 0u;
   memcpy(static_cast<uint8_t*>(g.table.cpu_ptr) + size_t(g.draw_count) * BL_D3D12_MERGE_DRAW_SIZE, e, sizeof(e));
 
   if (g.draw_count == 0)
@@ -287,10 +323,21 @@ BLResult bl_d3d12_merge_add_draw(BLD3D12SurfaceImpl* s, const BLD3D12MergeDraw* 
 // bl::D3D12Engine - Merge - Close Group
 // =====================================
 
-BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s) noexcept {
+BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s, BLD3D12MergeGroupOutput* output) noexcept {
   using namespace bl::D3D12Engine;
 
+  if (output)
+    *output = BLD3D12MergeGroupOutput{};
+
   BLD3D12MergeGroup& g = s->merge_group;
+  BLD3D12TransientMemory* mem = &s->transient;
+  ID3D12GraphicsCommandList* list = s->list.Get();
+
+  // Images the group's draws inserted into the image cache are copied there first (Task 6.11), with the barriers that
+  // make the cache readable by the passes below. Recorded before anything that can fail, so a slot inserted is always
+  // filled.
+  bl_d3d12_image_cache_close_group(&s->image_cache, list, mem->upload.resource.Get());
+
   if (!g.draw_count) {
     // A table allocated by a draw that failed afterwards belongs to the batch's memory, it's simply forgotten.
     g.table = BLD3D12TransientBlock{};
@@ -300,7 +347,6 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s) noexcept {
   const BLD3D12MergeGroup group = g;
   g = BLD3D12MergeGroup{};
 
-  BLD3D12TransientMemory* mem = &s->transient;
   const uint32_t blocks = bl_max(div_ceil(group.draw_tiles, kScanBlock), 1u);
 
   BLD3D12TransientBlock counters, draws, segments, segment_draw, tiles, block_sums, entries;
@@ -314,7 +360,6 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s) noexcept {
 
   const BLD3D12MergePipeline* pipeline = &s->merge_pipeline;
   BLD3D12RenderTarget* target = &s->target;
-  ID3D12GraphicsCommandList* list = s->list.Get();
 
   const uint32_t constants[kRootConstantCount] = {
     group.draw_count, group.record_count, group.segment_capacity, group.entry_capacity,
@@ -345,6 +390,7 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s) noexcept {
   list->SetComputeRootUnorderedAccessView(kRootEntries, entries.gpu_address);
   list->SetComputeRootUnorderedAccessView(kRootDraws, draws.gpu_address);
   list->SetComputeRootDescriptorTable(kRootTarget, target->uav_heap->GetGPUDescriptorHandleForHeapStart());
+  list->SetComputeRootShaderResourceView(kRootImageCache, s->image_cache.gpu_base);
 
   // 1. Counters, draw tiles, draw table.
   const uint32_t clear_threads = bl_max(bl_max(group.draw_tiles, group.draw_count * kDrawDwords), 1u);
@@ -397,6 +443,21 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s) noexcept {
 
   if (s->profiler.enabled)
     s->profiler.data.merged_groups++;
+
+  if (output) {
+    output->counters = counters;
+    output->segments = segments;
+    output->segment_draw = segment_draw;
+    output->tiles = tiles;
+    output->block_sums = block_sums;
+    output->entries = entries;
+    output->draw_count = group.draw_count;
+    output->record_count = group.record_count;
+    output->segment_capacity = group.segment_capacity;
+    output->entry_capacity = group.entry_capacity;
+    output->draw_tiles = group.draw_tiles;
+    output->blocks = blocks;
+  }
   return BL_SUCCESS;
 }
 

@@ -162,6 +162,8 @@ BLResult bl_d3d12_surface_open_batch(BLD3D12SurfaceImpl* s) noexcept {
   slot->upload_count = 0;
   bl_d3d12_merge_discard_group(&s->merge_group);
   s->merge_group.table = BLD3D12TransientBlock{};
+  bl_d3d12_image_cache_discard_group(&s->image_cache);
+  bl_d3d12_image_cache_begin_batch(&s->image_cache, s->d3d.fence->GetCompletedValue());
   s->batch_open = true;
   bl_d3d12_surface_timestamp(s, BL_D3D12_PROFILE_BATCH_STAMP);
   return BL_SUCCESS;
@@ -235,6 +237,7 @@ BLResult bl_d3d12_surface_submit_batch(BLD3D12SurfaceImpl* s) noexcept {
 
   uint64_t fence_value = 0;
   BL_PROPAGATE(bl_d3d12_transient_end_frame(&s->transient, &fence_value));
+  bl_d3d12_image_cache_end_batch(&s->image_cache, fence_value);
 
   if (has_work) {
     slot->fence_value = fence_value;
@@ -287,9 +290,9 @@ void BLD3D12SurfaceImpl::reset() noexcept {
   profiler.data = BLD3D12SurfaceProfile{};
   merge_group = BLD3D12MergeGroup{};
   merge_pipeline.reset();
-  raster_pipeline.reset();
-  binning_pipeline.reset();
-  flatten_pipeline.reset();
+  group_draw_limit = BL_D3D12_MERGE_MAX_DRAWS;
+  glyph_cache.reset();
+  image_cache.reset();
   d3d.reset();
 
   batch_current = 0;
@@ -331,13 +334,15 @@ BLResult bl_d3d12_surface_init(BLD3D12SurfaceImpl* self, void* device, void* com
     result = bl_d3d12_render_target_init(&self->target, &self->d3d, width, height, format);
 
   if (result == BL_SUCCESS)
-    result = bl_d3d12_flatten_pipeline_init(&self->flatten_pipeline, &self->d3d);
-  if (result == BL_SUCCESS)
-    result = bl_d3d12_binning_pipeline_init(&self->binning_pipeline, &self->d3d);
-  if (result == BL_SUCCESS)
-    result = bl_d3d12_raster_pipeline_init(&self->raster_pipeline, &self->d3d);
-  if (result == BL_SUCCESS)
     result = bl_d3d12_merge_pipeline_init(&self->merge_pipeline, &self->d3d);
+
+  // The glyph cache's memory (8 MB of records and the table) is allocated once here as well.
+  if (result == BL_SUCCESS)
+    result = bl_d3d12_glyph_cache_init(&self->glyph_cache, 0);
+
+  // And the image cache's 64 MB of video memory.
+  if (result == BL_SUCCESS)
+    result = bl_d3d12_image_cache_init(&self->image_cache, &self->d3d);
 
   if (result == BL_SUCCESS) {
     ID3D12Device* d3d_device = self->d3d.device.Get();
@@ -555,6 +560,8 @@ BLResult bl_d3d12_surface_set_profiling_impl(BLD3D12SurfaceCore* self, bool enab
   BLD3D12Profiler& pr = s->profiler;
   pr.data = BLD3D12SurfaceProfile{};
   pr.enabled = false;
+  s->glyph_cache.stats = BLD3D12GlyphCacheStats{};
+  s->image_cache.stats = BLD3D12ImageCacheStats{};
   if (!enabled)
     return BL_SUCCESS;
 
@@ -614,12 +621,27 @@ BLResult bl_d3d12_surface_get_profile_impl(BLD3D12SurfaceCore* self, BLD3D12Surf
     BL_PROPAGATE(retire_batch(s, &s->batch[i]));
 
   *out = s->profiler.data;
-  if (reset)
+  const BLD3D12GlyphCacheStats& gs = s->glyph_cache.stats;
+  out->glyph_hits = gs.hits;
+  out->glyph_misses = gs.misses;
+  out->glyph_cache_clears = gs.clears;
+  out->glyph_uncached_runs = gs.uncached_runs;
+  const BLD3D12ImageCacheStats& is = s->image_cache.stats;
+  out->image_hits = is.hits;
+  out->image_misses = is.misses;
+  out->image_inserts = is.inserts;
+  out->image_cache_clears = is.clears;
+  out->image_verify_failures = is.verify_failures;
+
+  if (reset) {
     s->profiler.data = BLD3D12SurfaceProfile{};
+    s->glyph_cache.stats = BLD3D12GlyphCacheStats{};
+    s->image_cache.stats = BLD3D12ImageCacheStats{};
+  }
   return BL_SUCCESS;
 }
 
-BLResult bl_d3d12_surface_set_merge_draws_impl(BLD3D12SurfaceCore* self, bool enabled) noexcept {
+BLResult bl_d3d12_surface_set_group_draw_limit_impl(BLD3D12SurfaceCore* self, uint32_t limit) noexcept {
   using namespace bl::D3D12Engine;
 
   BLD3D12SurfaceImpl* s = self ? surface_of(self) : nullptr;
@@ -633,12 +655,95 @@ BLResult bl_d3d12_surface_set_merge_draws_impl(BLD3D12SurfaceCore* self, bool en
   if (s->deferred_result == BL_SUCCESS)
     s->deferred_result = pending;
 
-  s->merge_draws = enabled;
+  s->group_draw_limit = (limit == 0u || limit > BL_D3D12_MERGE_MAX_DRAWS) ? BL_D3D12_MERGE_MAX_DRAWS : limit;
   return BL_SUCCESS;
 }
 
-BL_API_IMPL BLResult bl_d3d12_surface_set_merge_draws(BLD3D12SurfaceCore* surface, bool enabled) noexcept {
-  return bl_d3d12_surface_set_merge_draws_impl(surface, enabled);
+BL_API_IMPL BLResult bl_d3d12_surface_set_group_draw_limit(BLD3D12SurfaceCore* surface, uint32_t limit) noexcept {
+  return bl_d3d12_surface_set_group_draw_limit_impl(surface, limit);
+}
+
+BLResult bl_d3d12_surface_set_glyph_cache_limit_impl(BLD3D12SurfaceCore* self, uint32_t record_limit, uint32_t entry_limit) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = self ? surface_of(self) : nullptr;
+  if (!s)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  if (s->context_active)
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+
+  // Batches still in flight only hold copies of cached records (in the upload ring), clearing the cache is safe; wait
+  // anyway, like the other switches, so a test starts from an idle surface.
+  BLResult pending = bl_d3d12_surface_drain_batches(s);
+  if (s->deferred_result == BL_SUCCESS)
+    s->deferred_result = pending;
+
+  bl_d3d12_glyph_cache_set_limit(&s->glyph_cache, record_limit, entry_limit);
+  return BL_SUCCESS;
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_set_glyph_cache_limit(BLD3D12SurfaceCore* surface, uint32_t record_limit, uint32_t entry_limit) noexcept {
+  return bl_d3d12_surface_set_glyph_cache_limit_impl(surface, record_limit, entry_limit);
+}
+
+BLResult bl_d3d12_surface_set_image_cache_limit_impl(BLD3D12SurfaceCore* self, uint64_t byte_limit, uint32_t entry_limit) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = self ? surface_of(self) : nullptr;
+  if (!s)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  if (s->context_active)
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+
+  // The batches in flight may read the cache: it's cleared only once the GPU is done with them.
+  BLResult pending = bl_d3d12_surface_drain_batches(s);
+  if (s->deferred_result == BL_SUCCESS)
+    s->deferred_result = pending;
+
+  bl_d3d12_image_cache_set_limit(&s->image_cache, byte_limit, entry_limit);
+  return BL_SUCCESS;
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_set_image_cache_limit(BLD3D12SurfaceCore* surface, uint64_t byte_limit, uint32_t entry_limit) noexcept {
+  return bl_d3d12_surface_set_image_cache_limit_impl(surface, byte_limit, entry_limit);
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_set_image_cache_match(BLD3D12SurfaceCore* surface, uint32_t match) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = surface ? surface_of(surface) : nullptr;
+  if (!s)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  if (s->context_active)
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+
+  // Clears the cache: like the limit, only once the GPU is done with the batches that may read it.
+  BLResult pending = bl_d3d12_surface_drain_batches(s);
+  if (s->deferred_result == BL_SUCCESS)
+    s->deferred_result = pending;
+
+  return bl_d3d12_image_cache_set_match(&s->image_cache, match);
+}
+
+// bl::D3D12Engine - Surface - Tracked Images (public API, `bl_d3d12_surface_track_image()` in context.h)
+// ======================================================================================================
+
+BLResult bl_d3d12_surface_track_image_impl(BLD3D12SurfaceCore* surface, const BLImageCore* image, bool tracked) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = surface ? surface_of(surface) : nullptr;
+  if (!s || !image)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  return bl_d3d12_image_cache_track(&s->image_cache, image->_d.impl, tracked);
+}
+
+BLResult bl_d3d12_surface_image_changed_impl(BLD3D12SurfaceCore* surface, const BLImageCore* image) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = surface ? surface_of(surface) : nullptr;
+  if (!s || !image)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  return bl_d3d12_image_cache_changed(&s->image_cache, image->_d.impl);
 }
 
 BL_API_IMPL BLResult bl_d3d12_surface_set_profiling(BLD3D12SurfaceCore* surface, bool enabled) noexcept {

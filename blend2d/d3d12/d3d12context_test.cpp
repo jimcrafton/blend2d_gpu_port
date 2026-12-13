@@ -106,6 +106,23 @@ static BLResult make_test_image(BLImage& image, int w, int h, BLFormat format, u
   return BL_SUCCESS;
 }
 
+// Fills `image` with a deterministic A8 mask (Task 6.15): runs of 0 and of 255 and every level in between.
+static BLResult make_test_mask(BLImage& image, int w, int h, uint32_t seed) noexcept {
+  BL_PROPAGATE(image.create(w, h, BL_FORMAT_A8));
+  BLImageData data;
+  BL_PROPAGATE(image.get_data(&data));
+
+  for (int y = 0; y < h; y++) {
+    uint8_t* row = static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+    for (int x = 0; x < w; x++) {
+      const uint32_t v = (uint32_t(x) * 7919u + uint32_t(y) * 104729u + seed * 0x9E3779B1u) * 2654435761u;
+      const uint32_t k = (uint32_t(x) / 3u + uint32_t(y) * 2u + seed) % 5u;
+      row[x] = uint8_t(k == 0u ? 0u : k == 1u ? 255u : (v >> 24));
+    }
+  }
+  return BL_SUCCESS;
+}
+
 // Tolerance of nearest sampled blits with fractional translation and scaling. Measured (plan.md Task 6.8a): the texels
 // are identical, the only difference is 1 level on the anti-aliased edge of a rect at a fractional position.
 static constexpr uint32_t BLIT_NEAREST_TOLERANCE = 2;
@@ -139,7 +156,7 @@ static BLResult begin_d3d12(BLContext& ctx, BLImage& image) noexcept {
 // of the calls it made, which must be a success on both. At most `allowed_bad_pixels` pixels may exceed `tolerance`
 // (only used for a documented numerical singularity, see `GRADIENT_SINGULAR_PIXELS`).
 template<typename Draw>
-static bool compare_scene_allowing(const char* what, uint32_t w, uint32_t h, BLFormat format, uint32_t tolerance, uint32_t allowed_bad_pixels, Draw draw) noexcept {
+static bool compare_scene_allowing(const char* what, uint32_t w, uint32_t h, BLFormat format, uint32_t tolerance, uint32_t allowed_bad_pixels, Draw draw, uint32_t* max_diff_out = nullptr) noexcept {
   BLImage cpu_image, gpu_image;
   if (cpu_image.create(int(w), int(h), format) != BL_SUCCESS || gpu_image.create(int(w), int(h), format) != BL_SUCCESS)
     return false;
@@ -174,6 +191,8 @@ static bool compare_scene_allowing(const char* what, uint32_t w, uint32_t h, BLF
   }
 
   const ContextDiff d = compare_context_images(gpu_image, cpu_image, tolerance);
+  if (max_diff_out)
+    *max_diff_out = d.max_diff;
   if (d.bad_pixels)
     INFO("%s (%ux%u): max diff %u, %u pixels above %u, first at (%u,%u): gpu %08X, cpu %08X", what, w, h, d.max_diff, d.bad_pixels, tolerance, d.first_x, d.first_y, d.first_a, d.first_b);
   return d.bad_pixels <= allowed_bad_pixels;
@@ -505,11 +524,11 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
     BLContext ctx;
     EXPECT_SUCCESS(begin_d3d12(ctx, image));
 
-    // Clip boxes with fractional edges are reported and leave the clip unchanged.
-    EXPECT_EQ(ctx.clip_to_rect(0.5, 0.0, 8.0, 8.0), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    // Clip boxes with fractional edges are implemented since Task 6.14 (tested in "Clipping: fractional edges").
+    EXPECT_SUCCESS(ctx.clip_to_rect(0.5, 0.0, 8.0, 8.0));
     EXPECT_SUCCESS(ctx.restore_clipping());
 
-    // Blits: what the shader can't do yet is reported (A8 source).
+    // Blits: A8 sources are implemented since Task 6.15 (tested in "fill_mask and A8 sources").
     BLImage source;
     EXPECT_SUCCESS(source.create(4, 4, BL_FORMAT_PRGB32));
     EXPECT_SUCCESS(ctx.blit_image(BLPointI(0, 0), source));
@@ -517,17 +536,24 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(ctx.blit_image(BLPointI(0, 0), source, BLRectI(2, 2, 4, 4)), bl_make_error(BL_ERROR_INVALID_VALUE));
     BLImage a8;
     EXPECT_SUCCESS(a8.create(4, 4, BL_FORMAT_A8));
-    EXPECT_EQ(ctx.blit_image(BLPointI(0, 0), a8), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_SUCCESS(ctx.blit_image(BLPointI(0, 0), a8));
 
-    // Patterns: every extend mode works, A8 images and gradients are planned.
+    // Patterns: every extend mode and source format works.
     EXPECT_SUCCESS(ctx.fill_all(BLPattern(source, BL_EXTEND_MODE_PAD)));
     EXPECT_SUCCESS(ctx.fill_all(BLPattern(source, BL_EXTEND_MODE_REPEAT)));
     EXPECT_SUCCESS(ctx.fill_all(BLPattern(source, BL_EXTEND_MODE_REFLECT_X_REPEAT_Y)));
-    EXPECT_EQ(ctx.fill_all(BLPattern(a8, BL_EXTEND_MODE_PAD)), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_SUCCESS(ctx.fill_all(BLPattern(a8, BL_EXTEND_MODE_PAD)));
 
-    // A composition operator the shader doesn't implement is accepted as state and rejected by the draw.
+    // Masks are implemented since Task 6.15, within the CPU's scope: a scaled mask is refused like by the CPU.
+    EXPECT_SUCCESS(ctx.fill_mask(BLPointI(1, 1), a8, BLRgba32(0xFFFFFFFFu)));
+    EXPECT_SUCCESS(ctx.save());
+    EXPECT_SUCCESS(ctx.scale(2.0));
+    EXPECT_EQ(ctx.fill_mask(BLPointI(1, 1), a8, BLRgba32(0xFFFFFFFFu)), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_SUCCESS(ctx.restore());
+
+    // Every composition operator is implemented since Task 6.12 (d3d12composition_test.cpp compares them with the CPU).
     EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_MULTIPLY));
-    EXPECT_EQ(ctx.fill_rect(0, 0, 8, 8, BLRgba32(0xFFFFFFFFu)), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_SUCCESS(ctx.fill_rect(0, 0, 8, 8, BLRgba32(0xFFFFFFFFu)));
     EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_SRC_OVER));
     EXPECT_SUCCESS(ctx.fill_rect(0, 0, 8, 8, BLRgba32(0xFFFFFFFFu)));
 
@@ -535,6 +561,10 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(ctx.set_comp_op(BLCompOp(9999)), bl_make_error(BL_ERROR_INVALID_VALUE));
     EXPECT_EQ(ctx.set_fill_rule(BLFillRule(9)), bl_make_error(BL_ERROR_INVALID_VALUE));
     EXPECT_SUCCESS(ctx.end());
+
+    // A8 targets: a valid format the backend doesn't draw into (Task 6.13).
+    BLContext a8_ctx;
+    EXPECT_EQ(begin_d3d12(a8_ctx, a8), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
   }
 
   INFO("Large paths: many segments, off screen parts and an empty path");
@@ -601,6 +631,577 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
       keep_first(r, ctx.fill_circle(180, 20, 12, BLRgba32(0xFFFFFF00u)));
       return r;
     }));
+  }
+
+  INFO("Clipping: fractional edges (Task 6.14)");
+  {
+    // The CPU clips the edges of the geometry against the box (24.8 fixed point, truncated), so a pixel on an edge of
+    // the box gets the area of the shape inside it. Box fills and fill_all go through the CPU's box pipeline
+    // (`fill_clipped_box_u`), whose masks on the partially covered edge rows and columns round differently from the area
+    // rasterizer the GPU follows: measured 1 level along those edges with a translucent source, opaque fills exact
+    // (limit 1). The antialiased shapes keep the fill limit of 5, text its own.
+    //
+    // Rects are given as BLRect: the CPU's integer rect and integer blit fast path (`fillUnclippedRectI`, without a
+    // scale) clips to the pixels the box touches and ignores its fractional edges, unlike every other CPU path; the
+    // D3D12 context honours the edges for every draw (plan.md, Task 6.14).
+    static constexpr uint32_t kBoxTolerance = 1;     // Measured 1 (see above).
+    static constexpr uint32_t kImageTolerance = 2;   // The image blit limit of the tests below.
+    static constexpr uint32_t kShapeTolerance = 5;
+
+    BLFontData font_data;
+    BLFontFace face;
+    EXPECT_SUCCESS(font_data.create_from_data(resource_abeezee_regular_ttf, sizeof(resource_abeezee_regular_ttf)));
+    EXPECT_SUCCESS(face.create_from_data(font_data, 0));
+    BLImage image;
+    EXPECT_SUCCESS(make_test_image(image, 40, 36, BL_FORMAT_PRGB32, 3u));
+
+    uint32_t box_max = 0, image_max = 0, shape_max = 0;
+    auto check = [](const char* what, uint32_t tolerance, uint32_t* acc, auto draw) {
+      uint32_t m = 0;
+      EXPECT_TRUE(compare_scene_allowing(what, 128, 96, BL_FORMAT_PRGB32, tolerance, 0u, draw, &m));
+      INFO("    %s: max diff %u (limit %u)", what, m, tolerance);
+      *acc = m > *acc ? m : *acc;
+    };
+    auto background = [](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = ctx.set_comp_op(BL_COMP_OP_SRC_COPY);
+      keep_first(r, ctx.fill_all(BLRgba32(0xFF203040u)));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_SRC_OVER));
+      return r;
+    };
+
+    // Each edge at each fraction, including both sides of the truncation to 1/256 (10.0039 is aligned, 10.004 not).
+    static const double fractions[] = { 1.0 / 256.0, 0.25, 0.3, 0.5, 0.75, 255.0 / 256.0, 0.0039, 0.004 };
+    for (double f : fractions) {
+      check("fractional edges, fill_all", kBoxTolerance, &box_max, [&](BLContext& ctx) noexcept -> BLResult {
+        BLResult r = background(ctx);
+        keep_first(r, ctx.clip_to_rect(BLRect(10.0 + f, 6.0 + f, 60.0 - 2.0 * f + 0.5, 40.0 + f)));
+        keep_first(r, ctx.fill_all(BLRgba32(0xC0F0A030u)));
+        return r;
+      });
+      check("fractional edges, fill_rect + clear_all", kBoxTolerance, &box_max, [&](BLContext& ctx) noexcept -> BLResult {
+        BLResult r = background(ctx);
+        keep_first(r, ctx.clip_to_rect(BLRect(20.0 - f, 12.0 + f, 30.0 + f, 50.0 - f)));
+        keep_first(r, ctx.fill_rect(BLRect(0, 0, 128, 96), BLRgba32(0xFF40C0F0u)));
+        keep_first(r, ctx.clip_to_rect(BLRect(30.0 + f, 20.0 - f, 60.0, 20.0 + f)));
+        keep_first(r, ctx.clear_all());
+        return r;
+      });
+    }
+
+    check("box narrower than a pixel", kBoxTolerance, &box_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.save());
+      keep_first(r, ctx.clip_to_rect(BLRect(10.2, 5.0, 0.5, 30.0)));       // Both x edges in pixel 10.
+      keep_first(r, ctx.fill_all(BLRgba32(0xFFFFFFFFu)));
+      keep_first(r, ctx.restore());
+      keep_first(r, ctx.clip_to_rect(BLRect(40.3, 50.6, 0.4, 0.3)));       // Smaller than a pixel both ways.
+      keep_first(r, ctx.fill_all(BLRgba32(0xFFFFFFFFu)));
+      return r;
+    });
+
+    check("solid box: global alpha, blend mode", kBoxTolerance, &box_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.clip_to_rect(BLRect(10.3, 5.7, 70.25, 60.5)));
+      keep_first(r, ctx.set_global_alpha(0.7));
+      keep_first(r, ctx.fill_rect(BLRect(4, 4, 60, 40), BLRgba32(0xFFC08040u)));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_MULTIPLY));
+      keep_first(r, ctx.fill_rect(BLRect(30, 30, 80, 50), BLRgba32(0xFF80C0F0u)));
+      return r;
+    });
+
+    check("image: pattern box, blit at a fractional position", kImageTolerance, &image_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.clip_to_rect(BLRect(10.3, 5.7, 70.25, 60.5)));
+      keep_first(r, ctx.fill_rect(BLRect(8, 8, 40, 36), BLPattern(image, BL_EXTEND_MODE_REPEAT, BLMatrix2D::make_translation(8, 8))));
+      keep_first(r, ctx.set_global_alpha(0.6));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_SCREEN));
+      keep_first(r, ctx.blit_image(BLPoint(50.5, 40.25), image));
+      return r;
+    });
+
+    check("shape edge in the clip edge pixel", kShapeTolerance, &shape_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.clip_to_rect(BLRect(10.3, 5.7, 70.25, 60.5)));
+      keep_first(r, ctx.fill_rect(BLRect(10.6, 2.0, 30.0, 64.0), BLRgba32(0xFFFFFFFFu)));   // Pixel 10: area 0.4.
+      keep_first(r, ctx.fill_rect(BLRect(50.0, 5.9, 30.0, 60.1), BLRgba32(0xFFFF8000u)));
+      return r;
+    });
+
+    check("paths: non-zero winding 2, even-odd, stroke", kShapeTolerance, &shape_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      BLPath p;
+      keep_first(r, p.add_circle(BLCircle(50, 45, 36)));
+      keep_first(r, p.add_circle(BLCircle(58, 50, 26)));
+      keep_first(r, ctx.clip_to_rect(BLRect(20.3, 15.7, 70.4, 55.25)));
+      keep_first(r, ctx.fill_path(p, BLRgba32(0x80FF0000u)));
+      keep_first(r, ctx.set_fill_rule(BL_FILL_RULE_EVEN_ODD));
+      keep_first(r, ctx.fill_path(p, BLRgba32(0xA000FF80u)));
+      keep_first(r, ctx.set_stroke_width(3.0));
+      keep_first(r, ctx.stroke_circle(70, 40, 30, BLRgba32(0xFFFFFF00u)));
+      return r;
+    });
+
+    check("text", TEXT_TOLERANCE, &shape_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      BLFont font;
+      keep_first(r, font.create_from_face(face, 15.0f));
+      keep_first(r, ctx.clip_to_rect(BLRect(6.3, 10.7, 100.5, 14.6)));
+      keep_first(r, ctx.fill_utf8_text(BLPoint(4, 24), font, "Clipped text 123", SIZE_MAX, BLRgba32(0xFFFFFFFFu)));
+      return r;
+    });
+
+    check("state: nesting, save/restore, restore_clipping, empty, NaN", kBoxTolerance, &box_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.clip_to_rect(BLRect(3.75, 4.25, 100.5, 80.33)));
+      keep_first(r, ctx.save());
+      keep_first(r, ctx.clip_to_rect(BLRectI(10, 10, 30, 30)));             // Integer inside fractional.
+      keep_first(r, ctx.clip_to_rect(BLRect(12.5, 9.0, 40.0, 25.125)));     // Fractional inside that.
+      keep_first(r, ctx.fill_all(BLRgba32(0xFF00FF00u)));
+      keep_first(r, ctx.restore());                                         // Back to the first clip.
+      keep_first(r, ctx.fill_rect(BLRect(0, 0, 128, 8), BLRgba32(0xFFFF00FFu)));
+      keep_first(r, ctx.save());
+      keep_first(r, ctx.clip_to_rect(BLRect(60.5, 40.5, 10, 10)));
+      keep_first(r, ctx.clip_to_rect(BLRect(80.5, 40.5, 10, 10)));         // Disjoint: empty.
+      keep_first(r, ctx.fill_all(BLRgba32(0xFFFFFFFFu)));
+      keep_first(r, ctx.restore_clipping());                                // The clip of the save() above.
+      keep_first(r, ctx.fill_rect(BLRect(0, 88, 128, 8), BLRgba32(0xFF0080FFu)));
+      const double zero = ctx.target_width() * 0.0;
+      keep_first(r, ctx.clip_to_rect(BLRect(zero / zero, 0, 10, 10)));     // NaN: hides everything, like the CPU.
+      keep_first(r, ctx.fill_all(BLRgba32(0xFFFFFFFFu)));
+      keep_first(r, ctx.restore());
+      return r;
+    });
+
+    check("DPI: whole-pixel clips under scale(1.25)", kShapeTolerance, &shape_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      BLFont font;
+      keep_first(r, font.create_from_face(face, 9.0f));
+      keep_first(r, ctx.scale(1.25));
+      for (int row = 0; row < 8; row++) {
+        keep_first(r, ctx.save());
+        keep_first(r, ctx.clip_to_rect(BLRectI(3, 2 + row * 9, 90, 9)));   // Row 1 ends at 11 * 1.25 = 13.75.
+        if (row & 1)
+          keep_first(r, ctx.fill_rect(BLRectI(0, 0, 128, 96), BLRgba32(0xFFFFFFFFu)));
+        keep_first(r, ctx.fill_utf8_text(BLPoint(5, 9 + row * 9), font, "row text", SIZE_MAX, BLRgba32(0xFF000000u)));
+        keep_first(r, ctx.fill_circle(60, 36, 22, BLRgba32(0x802080F0u)));
+        keep_first(r, ctx.restore());
+      }
+      return r;
+    });
+
+    INFO("  max diff: box fills %u (limit %u), image %u (limit %u), shapes and text %u (limit %u / %u)",
+         box_max, kBoxTolerance, image_max, kImageTolerance, shape_max, kShapeTolerance, TEXT_TOLERANCE);
+
+    // Merging: draws with different fractional clips in one group give what one flush per draw gives.
+    {
+      BLImage merged, flushed;
+      for (uint32_t pass = 0; pass < 2; pass++) {
+        BLImage& img = pass ? flushed : merged;
+        EXPECT_SUCCESS(img.create(128, 96, BL_FORMAT_PRGB32));
+        BLContext ctx;
+        EXPECT_SUCCESS(begin_d3d12(ctx, img));
+        EXPECT_SUCCESS(background(ctx));
+        for (int i = 0; i < 12; i++) {
+          const double f = double(i) * 0.137;
+          EXPECT_SUCCESS(ctx.save());
+          EXPECT_SUCCESS(ctx.clip_to_rect(BLRect(4.0 + i * 9.0 + f, 6.0 + f, 20.0 + f, 60.0 - f)));
+          EXPECT_SUCCESS(ctx.fill_circle(10.0 + i * 9.0, 40.0, 14.0, BLRgba32(0xA0000000u | (uint32_t(i) * 0x152637u & 0xFFFFFFu))));
+          EXPECT_SUCCESS(ctx.restore());
+          if (pass)
+            EXPECT_SUCCESS(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
+        }
+        EXPECT_SUCCESS(ctx.end());
+      }
+      const ContextDiff d = compare_context_images(merged, flushed, 0u);
+      INFO("  merged vs one flush per draw: max diff %u", d.max_diff);
+      EXPECT_EQ(d.max_diff, 0u);
+    }
+  }
+
+  INFO("Conics (Task 6.13)");
+  {
+    // The CPU's edge builder draws a conic as the quad of its three points and ignores the weight
+    // (`EdgeBuilder::conic_to()`), and so does the D3D12 context (one quad record, d3d12flatten.cpp). The weight is also
+    // lost when a path is transformed (`BLPath::transform` maps it like a point, it becomes NaN), and the CPU stroker
+    // has no conic case (INVALID_GEOMETRY). These are upstream limits, recorded in plan.md Task 6.13. The fills are
+    // quad fills, so they keep the fill limit of 5.
+    static constexpr uint32_t kConicTolerance = 5;
+    uint32_t conic_max = 0;
+    auto check = [&](const char* what, auto draw) {
+      uint32_t m = 0;
+      EXPECT_TRUE(compare_scene_allowing(what, 256, 200, BL_FORMAT_PRGB32, kConicTolerance, 0u, draw, &m));
+      INFO("    %s: max diff %u (limit %u)", what, m, kConicTolerance);
+      conic_max = m > conic_max ? m : conic_max;
+    };
+    auto background = [](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = ctx.set_comp_op(BL_COMP_OP_SRC_COPY);
+      keep_first(r, ctx.fill_all(BLRgba32(0xFF203040u)));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_SRC_OVER));
+      return r;
+    };
+    // A closed shape made of two conics and a line, and an open one closed implicitly.
+    auto conic_shape = [](BLPath& p, double w) noexcept {
+      p.move_to(20, 180);
+      p.conic_to(20, 20, 180, 20, w);
+      p.conic_to(240, 100, 150, 170, w);
+      p.close();
+      p.move_to(120, 190);
+      p.conic_to(250, 190, 250, 60, w);
+    };
+
+    static const double weights[] = { 0.25, 0.70710678, 1.0, 2.0, 4.0 };
+    for (double w : weights) {
+      check("conic fill", [&](BLContext& ctx) noexcept -> BLResult {
+        BLResult r = background(ctx);
+        BLPath p;
+        conic_shape(p, w);
+        keep_first(r, ctx.fill_path(p, BLRgba32(0xC0F0A030u)));
+        return r;
+      });
+    }
+
+    check("transformed, non-zero and even-odd", [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      BLPath p;
+      conic_shape(p, 0.5);
+      p.move_to(60, 40); p.conic_to(200, 40, 200, 160, 3.0); p.conic_to(60, 160, 60, 40, 0.3); p.close();
+      keep_first(r, ctx.translate(128, 100));
+      keep_first(r, ctx.rotate(0.4));
+      keep_first(r, ctx.scale(0.8, 0.6));
+      keep_first(r, ctx.translate(-128, -100));
+      keep_first(r, ctx.fill_path(p, BLRgba32(0x80FF4020u)));
+      keep_first(r, ctx.set_fill_rule(BL_FILL_RULE_EVEN_ODD));
+      keep_first(r, ctx.fill_path(p, BLRgba32(0xA02080FFu)));
+      return r;
+    });
+
+    check("mixed segments, partly outside, fill_geometry, origin", [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      BLPath p;
+      p.move_to(-40, 100);
+      p.line_to(60, 10);
+      p.quad_to(120, -30, 160, 40);
+      p.conic_to(300, 60, 220, 150, 1.7);
+      p.cubic_to(180, 260, 80, 120, 40, 190);
+      p.conic_to(-60, 230, -40, 100, 0.6);
+      p.close();
+      keep_first(r, ctx.fill_path(p, BLRgba32(0xC040F0A0u)));
+      keep_first(r, ctx.fill_geometry(BL_GEOMETRY_TYPE_PATH, &p, BLRgba32(0x60FFFFFFu)));
+      BLPath leaf;
+      leaf.move_to(0, 30); leaf.conic_to(0, 0, 30, 0, 0.7071); leaf.conic_to(30, 30, 0, 30, 2.0); leaf.close();
+      keep_first(r, ctx.fill_path(BLPoint(190.5, 140.25), leaf, BLRgba32(0xFFFFE000u)));
+      return r;
+    });
+
+    INFO("  max diff: %u (limit %u)", conic_max, kConicTolerance);
+
+    // A conic draws exactly what its quad draws on the D3D12 context, whatever the weight.
+    {
+      BLImage conic_image, quad_image;
+      for (uint32_t pass = 0; pass < 2; pass++) {
+        BLImage& img = pass ? quad_image : conic_image;
+        EXPECT_SUCCESS(img.create(256, 200, BL_FORMAT_PRGB32));
+        BLContext ctx;
+        EXPECT_SUCCESS(begin_d3d12(ctx, img));
+        EXPECT_SUCCESS(background(ctx));
+        BLPath p;
+        p.move_to(20, 180);
+        if (pass)
+          p.quad_to(20, 20, 180, 20);
+        else
+          p.conic_to(20, 20, 180, 20, 3.0);
+        p.line_to(200, 180);
+        p.close();
+        EXPECT_SUCCESS(ctx.fill_path(p, BLRgba32(0xFFFFFFFFu)));
+        EXPECT_SUCCESS(ctx.end());
+      }
+      const ContextDiff d = compare_context_images(conic_image, quad_image, 0u);
+      INFO("  conic (w=3) vs its quad on D3D12: max diff %u", d.max_diff);
+      EXPECT_EQ(d.max_diff, 0u);
+    }
+
+    // Merging: conic draws in one group give what one flush per draw gives.
+    {
+      BLImage merged, flushed;
+      for (uint32_t pass = 0; pass < 2; pass++) {
+        BLImage& img = pass ? flushed : merged;
+        EXPECT_SUCCESS(img.create(256, 200, BL_FORMAT_PRGB32));
+        BLContext ctx;
+        EXPECT_SUCCESS(begin_d3d12(ctx, img));
+        EXPECT_SUCCESS(background(ctx));
+        for (int i = 0; i < 12; i++) {
+          BLPath p;
+          const double x = 10.0 + i * 19.0;
+          p.move_to(x, 150);
+          p.conic_to(x, 40.0 + i * 3.0, x + 30.0, 40.0, 0.3 + 0.3 * i);
+          p.line_to(x + 30.0, 150);
+          p.close();
+          EXPECT_SUCCESS(ctx.fill_path(p, BLRgba32(0xA0000000u | (uint32_t(i) * 0x152637u & 0xFFFFFFu))));
+          if (pass)
+            EXPECT_SUCCESS(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
+        }
+        EXPECT_SUCCESS(ctx.end());
+      }
+      const ContextDiff d = compare_context_images(merged, flushed, 0u);
+      INFO("  merged vs one flush per draw: max diff %u", d.max_diff);
+      EXPECT_EQ(d.max_diff, 0u);
+    }
+
+    // Stroke: the CPU stroker has no conic case, both contexts return INVALID_GEOMETRY and draw nothing.
+    {
+      BLPath p;
+      p.move_to(30, 180); p.line_to(30, 100); p.conic_to(30, 30, 100, 30, 0.7071); p.line_to(200, 30);
+      BLImage cpu_image, gpu_image;
+      EXPECT_SUCCESS(cpu_image.create(256, 200, BL_FORMAT_PRGB32));
+      EXPECT_SUCCESS(gpu_image.create(256, 200, BL_FORMAT_PRGB32));
+      BLResult cpu_r, gpu_r;
+      {
+        BLContext ctx(cpu_image);
+        EXPECT_SUCCESS(background(ctx));
+        EXPECT_SUCCESS(ctx.set_stroke_width(6.0));
+        cpu_r = ctx.stroke_path(p, BLRgba32(0xFFFFFFFFu));
+        EXPECT_SUCCESS(ctx.end());
+      }
+      {
+        BLContext ctx;
+        EXPECT_SUCCESS(begin_d3d12(ctx, gpu_image));
+        EXPECT_SUCCESS(background(ctx));
+        EXPECT_SUCCESS(ctx.set_stroke_width(6.0));
+        gpu_r = ctx.stroke_path(p, BLRgba32(0xFFFFFFFFu));
+        EXPECT_SUCCESS(ctx.end());
+      }
+      EXPECT_EQ(cpu_r, bl_make_error(BL_ERROR_INVALID_GEOMETRY));
+      EXPECT_EQ(gpu_r, bl_make_error(BL_ERROR_INVALID_GEOMETRY));
+      EXPECT_EQ(compare_context_images(gpu_image, cpu_image, 0u).max_diff, 0u);
+    }
+  }
+
+  INFO("fill_mask and A8 sources (Task 6.15)");
+  {
+    // fill_mask: the CPU draws a mask at a pixel aligned position under a translation (`fill_unclipped_mask_d()`) and
+    // returns NOT_IMPLEMENTED for the rest. The D3D12 context draws the same set, as a box fill whose coverage is
+    // multiplied by the mask with the CPU's vmask rounding, and refuses the rest the same way. A8 images as blit or
+    // pattern sources are premultiplied white with alpha, like on the CPU.
+    //
+    // Measured (plan.md, Task 6.15): opaque sources and global alpha are exact, and so is a mask of 255 with any source.
+    // A mask byte below 255 with a translucent source differs by 1 level, 2 over a translucent destination: the CPU's
+    // mask pipeline multiplies the source by the mask before compositing, the fine pass blends the composited pixel
+    // by the mask like on every antialiased edge (the CPU's box pipeline differs from its area rasterizer the same way,
+    // Task 6.14). The fractional clip scene draws white: exact.
+    static constexpr uint32_t kMaskTolerance = 2;
+    static constexpr uint32_t kMaskClipTolerance = 0;
+
+    BLImage mask, mask_odd, image, a8, prgb_mask;
+    EXPECT_SUCCESS(make_test_mask(mask, 40, 30, 1u));
+    EXPECT_SUCCESS(make_test_mask(mask_odd, 13, 7, 2u));
+    EXPECT_SUCCESS(make_test_mask(a8, 37, 29, 3u));
+    EXPECT_SUCCESS(make_test_image(image, 24, 20, BL_FORMAT_PRGB32, 5u));
+    EXPECT_SUCCESS(make_test_image(prgb_mask, 16, 16, BL_FORMAT_PRGB32, 6u));
+
+    BLGradient gradient(BLLinearGradientValues(0, 0, 128, 96));
+    gradient.add_stop(0.0, BLRgba32(0xFFFF0000u));
+    gradient.add_stop(0.5, BLRgba32(0x8000FF00u));
+    gradient.add_stop(1.0, BLRgba32(0xFF0000FFu));
+
+    uint32_t mask_max = 0, clip_max = 0, source_max = 0;
+    auto check = [](const char* what, BLFormat format, uint32_t tolerance, uint32_t* acc, auto draw) {
+      uint32_t m = 0;
+      EXPECT_TRUE(compare_scene_allowing(what, 128, 96, format, tolerance, 0u, draw, &m));
+      INFO("    %s: max diff %u (limit %u)", what, m, tolerance);
+      *acc = m > *acc ? m : *acc;
+    };
+    auto background = [](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = ctx.set_comp_op(BL_COMP_OP_SRC_COPY);
+      keep_first(r, ctx.fill_all(BLRgba32(0xFF203040u)));
+      keep_first(r, ctx.fill_rect(BLRectI(0, 48, 128, 48), BLRgba32(0x80C0A060u)));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_SRC_OVER));
+      return r;
+    };
+
+    check("fill_mask: the six entry points, every style kind", BL_FORMAT_PRGB32, kMaskTolerance, &mask_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.set_fill_style(BLRgba32(0xFFF0C080u)));
+      keep_first(r, ctx.fill_mask(BLPointI(2, 3), mask));
+      keep_first(r, ctx.fill_mask(BLPointI(44, 3), mask, BLRgba32(0xC040A0F0u)));
+      keep_first(r, ctx.fill_mask(BLPointI(86, 3), mask, gradient));
+      keep_first(r, ctx.fill_mask(BLPoint(2, 40), mask));
+      keep_first(r, ctx.fill_mask(BLPoint(44, 40), mask, BLRgba32(0x80FFFFFFu)));
+      keep_first(r, ctx.fill_mask(BLPoint(86, 40), mask, BLPattern(image, BL_EXTEND_MODE_REPEAT)));
+      keep_first(r, ctx.fill_mask(BLPointI(5, 76), mask_odd, BLRgba(0.3f, 0.9f, 0.5f, 0.8f)));
+      keep_first(r, ctx.fill_mask(BLPoint(25.001, 76.002), mask_odd, BLRgba32(0xFFFFFFFFu)));   // Within 1/256: aligned.
+      return r;
+    });
+
+    check("fill_mask: mask area, global and style alpha, partly outside, empty", BL_FORMAT_PRGB32, kMaskTolerance, &mask_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.fill_mask(BLPointI(4, 4), mask, BLRectI(5, 4, 20, 15), BLRgba32(0xFFFFFF00u)));
+      keep_first(r, ctx.set_global_alpha(0.6));
+      keep_first(r, ctx.fill_mask(BLPointI(30, 4), mask, BLRgba32(0xFF00FFFFu)));
+      keep_first(r, ctx.set_fill_alpha(0.5));
+      keep_first(r, ctx.set_fill_style(gradient));
+      keep_first(r, ctx.fill_mask(BLPointI(74, 4), mask));
+      keep_first(r, ctx.set_global_alpha(1.0));
+      keep_first(r, ctx.set_fill_alpha(1.0));
+      keep_first(r, ctx.fill_mask(BLPointI(-10, 40), mask, BLRgba32(0xFFFF4040u)));
+      keep_first(r, ctx.fill_mask(BLPointI(100, 80), mask, BLRgba32(0xFF40FF40u)));
+      keep_first(r, ctx.fill_mask(BLPointI(200, 10), mask, BLRgba32(0xFF4040FFu)));          // Outside.
+      keep_first(r, ctx.fill_mask(BLPointI(50, 50), mask, BLRectI(3, 3, 0, 5), BLRgba32(0xFFFFFFFFu)));   // Empty area.
+      keep_first(r, ctx.fill_mask(BLPoint(-400.5, 10.25), mask, BLRgba32(0xFFFFFFFFu)));   // Fractional but clipped away.
+      return r;
+    });
+
+    check("fill_mask: composition operators", BL_FORMAT_PRGB32, kMaskTolerance, &mask_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      static const BLCompOp ops[] = { BL_COMP_OP_SRC_COPY, BL_COMP_OP_MULTIPLY, BL_COMP_OP_SCREEN, BL_COMP_OP_DIFFERENCE, BL_COMP_OP_PLUS, BL_COMP_OP_DST_OUT };
+      for (uint32_t i = 0; i < 6; i++) {
+        keep_first(r, ctx.set_comp_op(ops[i]));
+        const BLPointI at(int(i % 3) * 42, int(i / 3) * 48 + 4);
+        if (i & 1)
+          keep_first(r, ctx.fill_mask(at, mask, gradient));
+        else
+          keep_first(r, ctx.fill_mask(at, mask, BLRgba32(0xC0F08040u)));
+      }
+      return r;
+    });
+
+    check("fill_mask: integer clip, integral translations", BL_FORMAT_PRGB32, kMaskTolerance, &mask_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.clip_to_rect(BLRectI(8, 6, 90, 70)));
+      keep_first(r, ctx.translate(3, -2));
+      keep_first(r, ctx.fill_mask(BLPointI(0, 0), mask, BLRgba32(0xFFFFC000u)));
+      keep_first(r, ctx.fill_mask(BLPoint(30, 20), mask, gradient));
+      keep_first(r, ctx.save());
+      keep_first(r, ctx.translate(-1, 5));
+      keep_first(r, ctx.fill_mask(BLPointI(60, 30), mask, BLRgba32(0xA000C0FFu)));
+      keep_first(r, ctx.restore());
+      return r;
+    });
+
+    check("fill_mask: XRGB32 target", BL_FORMAT_XRGB32, kMaskTolerance, &mask_max, [&](BLContext& ctx) noexcept -> BLResult {
+      // Opaque background: a translucent SRC_COPY leaves an undefined alpha byte in an XRGB32 target.
+      BLResult r = ctx.fill_all(BLRgba32(0xFF203040u));
+      keep_first(r, ctx.fill_rect(BLRectI(0, 48, 128, 48), BLRgba32(0xFFC0A060u)));
+      keep_first(r, ctx.fill_mask(BLPointI(6, 6), mask, BLRgba32(0xFFFFFFFFu)));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_OVERLAY));
+      keep_first(r, ctx.fill_mask(BLPointI(50, 40), mask, gradient));
+      return r;
+    });
+
+    // Fractional clip edges: the CPU ignores them (BLPointI) or refuses the call (BLPoint), the D3D12 context honours
+    // them. The reference is the CPU filling the mask's box with the mask as an A8 pattern (premultiplied white) under
+    // the same clip, which honours the edges; the two round the product of coverage and mask differently.
+    check("fill_mask: fractional clip edges (CPU: A8 pattern box)", BL_FORMAT_PRGB32, kMaskClipTolerance, &clip_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.clip_to_rect(BLRect(10.3, 5.7, 70.25, 60.5)));
+      for (int i = 0; i < 4; i++) {
+        const int x = 2 + (i & 1) * 50, y = 2 + (i >> 1) * 40;
+        if (ctx.context_type() == BL_CONTEXT_TYPE_D3D12)
+          keep_first(r, ctx.fill_mask(BLPointI(x, y), mask, BLRgba32(0xFFFFFFFFu)));
+        else
+          keep_first(r, ctx.fill_rect(BLRect(x, y, 40, 30), BLPattern(mask, BL_EXTEND_MODE_PAD, BLMatrix2D::make_translation(x, y))));
+      }
+      return r;
+    });
+
+    // A8 images as sources (blits and patterns).
+    check("A8 blits: aligned, area, global alpha, SRC_COPY, MULTIPLY", BL_FORMAT_PRGB32, BLIT_NEAREST_TOLERANCE, &source_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.blit_image(BLPointI(2, 2), a8));
+      keep_first(r, ctx.blit_image(BLPointI(44, 2), a8, BLRectI(4, 3, 20, 17)));
+      keep_first(r, ctx.set_global_alpha(0.5));
+      keep_first(r, ctx.blit_image(BLPointI(80, 2), a8));
+      keep_first(r, ctx.set_global_alpha(1.0));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
+      keep_first(r, ctx.blit_image(BLPointI(2, 50), a8));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_MULTIPLY));
+      keep_first(r, ctx.blit_image(BLPointI(44, 50), a8));
+      keep_first(r, ctx.set_comp_op(BL_COMP_OP_SCREEN));
+      keep_first(r, ctx.blit_image(BLPointI(86, 50), mask_odd));
+      return r;
+    });
+
+    check("A8 blits: fractional positions, scaled", BL_FORMAT_PRGB32, BILINEAR_TOLERANCE, &source_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.blit_image(BLPoint(2.25, 2.5), a8));
+      keep_first(r, ctx.blit_image(BLRect(44.5, 3.75, 70, 41), a8));
+      keep_first(r, ctx.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST));
+      keep_first(r, ctx.blit_image(BLPoint(4.5, 50.25), a8));
+      keep_first(r, ctx.blit_image(BLRect(50, 50, 60, 40), a8));
+      return r;
+    });
+
+    check("A8 patterns: extend modes, rotation, nearest and bilinear", BL_FORMAT_PRGB32, BILINEAR_TOLERANCE, &source_max, [&](BLContext& ctx) noexcept -> BLResult {
+      BLResult r = background(ctx);
+      keep_first(r, ctx.fill_rect(BLRect(0, 0, 64, 48), BLPattern(a8, BL_EXTEND_MODE_REPEAT)));
+      keep_first(r, ctx.fill_rect(BLRect(64, 0, 64, 48), BLPattern(a8, BL_EXTEND_MODE_REFLECT, BLMatrix2D::make_translation(64.5, 0.25))));
+      keep_first(r, ctx.fill_circle(30, 72, 24, BLPattern(a8, BL_EXTEND_MODE_REPEAT, BLMatrix2D::make_rotation(0.5))));
+      keep_first(r, ctx.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST));
+      keep_first(r, ctx.fill_circle(94, 72, 24, BLPattern(a8, BL_EXTEND_MODE_REFLECT_X_REPEAT_Y, BLMatrix2D::make_rotation(-0.4))));
+      return r;
+    });
+
+    INFO("  max diff: fill_mask %u (limit %u), fractional clip %u (limit %u), A8 sources %u",
+         mask_max, kMaskTolerance, clip_max, kMaskClipTolerance, source_max);
+
+    // Refused calls, like the CPU: fractional positions, scaled masks; an invalid area.
+    {
+      BLImage targets[2];
+      for (uint32_t pass = 0; pass < 2; pass++) {
+        EXPECT_SUCCESS(targets[pass].create(64, 64, BL_FORMAT_PRGB32));
+        BLContext ctx;
+        if (pass)
+          EXPECT_SUCCESS(begin_d3d12(ctx, targets[pass]));
+        else
+          EXPECT_SUCCESS(ctx.begin(targets[pass]));
+        EXPECT_SUCCESS(ctx.clear_all());
+        const BLRgba32 c(0xFFFFFFFFu);
+        EXPECT_EQ(ctx.fill_mask(BLPoint(10.5, 3.0), mask, c), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+        EXPECT_EQ(ctx.fill_mask(BLPoint(20.999, 3.0), mask, c), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+        EXPECT_SUCCESS(ctx.fill_mask(BLPoint(20.001, 3.0), mask, c));
+        EXPECT_EQ(ctx.fill_mask(BLPointI(2, 2), mask, BLRectI(30, 0, 20, 10), c), bl_make_error(BL_ERROR_INVALID_VALUE));
+        EXPECT_EQ(ctx.fill_mask(BLPointI(2, 2), mask, BLRectI(-1, 0, 5, 5), c), bl_make_error(BL_ERROR_INVALID_VALUE));
+        EXPECT_SUCCESS(ctx.save());
+        EXPECT_SUCCESS(ctx.translate(0.25, 0.0));
+        EXPECT_EQ(ctx.fill_mask(BLPointI(2, 2), mask, c), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+        EXPECT_SUCCESS(ctx.restore());
+        EXPECT_SUCCESS(ctx.save());
+        EXPECT_SUCCESS(ctx.scale(2.0));
+        EXPECT_EQ(ctx.fill_mask(BLPointI(2, 2), mask, c), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+        EXPECT_SUCCESS(ctx.restore());
+        // The invalid area is reported even when the style draws nothing.
+        EXPECT_SUCCESS(ctx.set_fill_style(BLRgba(NAN, 0.0f, 0.0f, 1.0f)));
+        EXPECT_EQ(ctx.fill_mask(BLPointI(2, 2), mask, BLRectI(30, 0, 20, 10)), bl_make_error(BL_ERROR_INVALID_VALUE));
+        // A mask that isn't A8: the CPU reads its bytes as A8 (no defined result), the D3D12 context refuses it.
+        if (pass)
+          EXPECT_EQ(ctx.fill_mask(BLPointI(2, 2), prgb_mask, c), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+        EXPECT_SUCCESS(ctx.end());
+      }
+      const ContextDiff d = compare_context_images(targets[1], targets[0], 0u);
+      INFO("  refused calls: D3D12 vs CPU max diff %u", d.max_diff);
+      EXPECT_EQ(d.max_diff, 0u);
+    }
+
+    // Merging: many masks in one group give what one flush per draw gives (the mask records are per draw).
+    {
+      BLImage merged, flushed;
+      for (uint32_t pass = 0; pass < 2; pass++) {
+        BLImage& img = pass ? flushed : merged;
+        EXPECT_SUCCESS(img.create(128, 96, BL_FORMAT_PRGB32));
+        BLContext ctx;
+        EXPECT_SUCCESS(begin_d3d12(ctx, img));
+        EXPECT_SUCCESS(background(ctx));
+        for (int i = 0; i < 24; i++) {
+          const BLImage& m = (i % 3) == 0 ? mask_odd : (i % 3) == 1 ? mask : a8;
+          EXPECT_SUCCESS(ctx.fill_mask(BLPointI((i * 17) % 110 - 4, (i * 13) % 80 - 3), m, BLRgba32(0xC0000000u | (uint32_t(i) * 0x152637u & 0xFFFFFFu))));
+          if (pass)
+            EXPECT_SUCCESS(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
+        }
+        EXPECT_SUCCESS(ctx.end());
+      }
+      const ContextDiff d = compare_context_images(merged, flushed, 0u);
+      INFO("  merged vs one flush per draw: max diff %u", d.max_diff);
+      EXPECT_EQ(d.max_diff, 0u);
+    }
   }
 
   INFO("Image blits: pixel aligned blits, sub rects, clip, global alpha, XRGB32 and PRGB32 sources, comp ops");
@@ -772,7 +1373,7 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
       }));
     }
 
-    // Unsupported combinations are still reported.
+    // Rotated patterns of both formats (A8 since Task 6.15).
     BLImage image, a8;
     EXPECT_SUCCESS(image.create(8, 8, BL_FORMAT_PRGB32));
     EXPECT_SUCCESS(a8.create(8, 8, BL_FORMAT_A8));
@@ -780,7 +1381,7 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_SUCCESS(target.create(16, 16, BL_FORMAT_PRGB32));
     BLContext ctx;
     EXPECT_SUCCESS(begin_d3d12(ctx, target));
-    EXPECT_EQ(ctx.fill_all(BLPattern(a8, BL_EXTEND_MODE_REPEAT, BLMatrix2D::make_rotation(0.5))), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_SUCCESS(ctx.fill_all(BLPattern(a8, BL_EXTEND_MODE_REPEAT, BLMatrix2D::make_rotation(0.5))));
     EXPECT_SUCCESS(ctx.fill_all(BLPattern(image, BL_EXTEND_MODE_REFLECT, BLMatrix2D::make_rotation(0.5))));
     EXPECT_SUCCESS(ctx.end());
   }

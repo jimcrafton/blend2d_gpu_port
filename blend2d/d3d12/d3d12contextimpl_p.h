@@ -62,8 +62,10 @@ struct BLD3D12SavedState {
   BLMatrix2D meta_transform;
   BLMatrix2D user_transform;
   BLD3D12Style style[2];
-  //! Clip box in device pixels.
+  //! Clip box in device pixels, its exact device-space box and edge fractions (see `BLD3D12ContextImpl`).
   BLBoxI clip_box;
+  BLBox clip_box_d;
+  uint32_t clip_frac;
   //! Initialized weakly (shares the dash array) by `save()`, destroyed when the state is discarded.
   BLStrokeOptionsCore stroke_options;
 };
@@ -103,8 +105,16 @@ public:
   //! Fill and stroke styles indexed by `BLContextStyleSlot`.
   BLD3D12Style style[2];
 
-  //! Current clip box in device pixels, within the target. An empty box (all zero) clips everything away.
+  //! Current clip box in device pixels, within the target. An empty box (all zero) clips everything away. With
+  //! fractional edges it is the box of the pixels the clip touches (Task 6.14).
   BLBoxI clip_box;
+
+  //! The clip in device space as the CPU context keeps it (`final_clip_box_d`): intersections are made with it, and
+  //! `clip_box` / `clip_frac` are derived from it with the CPU's 24.8 fixed point truncation.
+  BLBox clip_box_d;
+
+  //! Fractions of the edges of `clip_box_d` in 1/256 px (`BLD3D12RasterParams::clip_frac`), zero when aligned.
+  uint32_t clip_frac;
 
   //! Stack of saved states, `internal_state.saved_state_count` of them are in use.
   BLD3D12SavedState saved_states[BL_D3D12_CONTEXT_MAX_SAVED_STATES];

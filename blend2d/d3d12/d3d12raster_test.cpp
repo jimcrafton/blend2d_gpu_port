@@ -8,15 +8,13 @@
 
 #include <blend2d/core/context.h>
 #include <blend2d/core/image.h>
-#include <blend2d/d3d12/d3d12raster_p.h>
+#include <blend2d/d3d12/d3d12merge_test_p.h>
 
 #include <math.h>
 #include <string.h>
 
 namespace bl {
 namespace Tests {
-
-using Microsoft::WRL::ComPtr;
 
 static constexpr uint32_t kMaxSegments = 1u << 16;
 static constexpr uint32_t kMaxEntries = 1u << 18;
@@ -28,56 +26,22 @@ static constexpr float kFlattenTolerance = 0.005f;
 // bl::Tests - D3D12 Raster - Harness
 // ==================================
 
+// The whole merged pipeline (Task 6.9b-3, the only path) on the harness surface's target, one draw per group.
 struct RasterHarness {
-  BLD3D12Device device;
-  BLD3D12TransientMemory mem;
-  BLD3D12FlattenPipeline flatten;
-  BLD3D12BinningPipeline binning;
-  BLD3D12RasterPipeline raster;
-  ComPtr<ID3D12CommandAllocator> allocator;
-  ComPtr<ID3D12GraphicsCommandList> list;
+  MergeTestHarness m;
 
-  bool init() noexcept {
-    if (bl_d3d12_transient_init(&mem, &device, 16u * 1024u * 1024u, 32u * 1024u * 1024u) != BL_SUCCESS)
-      return false;
-    if (bl_d3d12_flatten_pipeline_init(&flatten, &device) != BL_SUCCESS)
-      return false;
-    if (bl_d3d12_binning_pipeline_init(&binning, &device) != BL_SUCCESS)
-      return false;
-    if (bl_d3d12_raster_pipeline_init(&raster, &device) != BL_SUCCESS)
-      return false;
-    if (FAILED(device.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
-      return false;
-    if (FAILED(device.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))))
-      return false;
-    return SUCCEEDED(list->Close());
-  }
+  BLResult init() noexcept { return m.init(16, 16); }
 
-  // Fills `path` into `target` with the whole GPU pipeline and waits for it.
-  BLResult draw(BLD3D12RenderTarget& target, const BLPath& path, BLFillRule fill_rule, uint32_t comp_op, uint32_t color) noexcept {
-    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr)))
-      return bl_make_error(BL_ERROR_INVALID_STATE);
+  // Replaces the target by a new, transparent one.
+  BLResult new_target(uint32_t width, uint32_t height, BLFormat format) noexcept { return m.new_target(width, height, format); }
+  BLResult read_target(BLImageCore* image) noexcept { return m.read_target(image); }
 
+  // Fills `path` into the target (on the tiles of `box`, by default all of them) and waits for it.
+  BLResult draw(const BLPath& path, BLFillRule fill_rule, uint32_t comp_op, uint32_t color, const BLD3D12TileBox* box = nullptr) noexcept {
     const BLPathView view = path.view();
-    BLD3D12FlattenOutput flat {};
-    BLD3D12BinningOutput bins {};
-    BLD3D12RasterParams params { uint32_t(fill_rule), comp_op, color };
-
-    BLResult result = bl_d3d12_flatten_path(&flatten, &mem, list.Get(), &view, kFlattenTolerance, kMaxSegments, &flat);
-    if (result == BL_SUCCESS)
-      result = bl_d3d12_bin_segments(&binning, &mem, list.Get(), &flat, target.width, target.height, kMaxEntries, &bins);
-    if (result == BL_SUCCESS)
-      result = bl_d3d12_raster_tiles(&raster, &mem, list.Get(), &flat, &bins, &target, &params);
-
-    if (FAILED(list->Close()))
-      return bl_make_error(BL_ERROR_INVALID_STATE);
-    if (result != BL_SUCCESS)
-      return result;
-
-    ID3D12CommandList* lists[] = { list.Get() };
-    device.command_queue->ExecuteCommandLists(1, lists);
-    BL_PROPAGATE(bl_d3d12_transient_end_frame(&mem, nullptr));
-    return bl_d3d12_device_wait_idle(&device);
+    const BLD3D12RasterParams params { uint32_t(fill_rule), comp_op, color };
+    const MergeTestDraw draw { &view, kFlattenTolerance, kMaxSegments, kMaxEntries, box ? *box : m.full_box(), &params };
+    return m.run(draw);
   }
 };
 
@@ -198,16 +162,14 @@ static bool compare_fill(RasterHarness& h, const BLPath& path, uint32_t w, uint3
     return false;
   cpu.fill(path, rule, BL_COMP_OP_SRC_OVER, 255, 255, 255, 255);
   cpu.finish();
-
-  BLD3D12RenderTarget target;
   BLImage gpu;
-  if (bl_d3d12_render_target_init(&target, &h.device, w, hgt, BL_FORMAT_PRGB32) != BL_SUCCESS)
+  if (h.new_target(w, hgt, BL_FORMAT_PRGB32) != BL_SUCCESS)
     return false;
   if (gpu.create(int(w), int(hgt), BL_FORMAT_PRGB32) != BL_SUCCESS)
     return false;
-  if (h.draw(target, path, rule, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu) != BL_SUCCESS)
+  if (h.draw(path, rule, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu) != BL_SUCCESS)
     return false;
-  if (bl_d3d12_render_target_read_back(&target, &gpu) != BL_SUCCESS)
+  if (h.read_target(&gpu) != BL_SUCCESS)
     return false;
 
   const Diff d = compare_images(&gpu, &cpu.image, tolerance);
@@ -221,12 +183,11 @@ static bool compare_fill(RasterHarness& h, const BLPath& path, uint32_t w, uint3
 
 UNIT(d3d12_raster, BL_TEST_GROUP_RENDERING_CONTEXT) {
   RasterHarness h;
-  BLResult dr = bl_d3d12_device_create(&h.device);
+  BLResult dr = h.init();
   if (dr != BL_SUCCESS) {
     INFO("Skipped, no usable D3D12 hardware adapter (error 0x%08X)", unsigned(dr));
     return;
   }
-  EXPECT_TRUE(h.init());
 
   // Maximum per channel difference to the CPU rasterizer that is accepted. Both compute exact area coverage, the CPU
   // snaps coordinates to 1/256 pixel and quantizes the coverage to 8 bits.
@@ -248,13 +209,11 @@ UNIT(d3d12_raster, BL_TEST_GROUP_RENDERING_CONTEXT) {
     for (const Rect& r : rects) {
       BLPath path;
       path.add_box(BLBox(r.x0, r.y0, r.x1, r.y1));
-
-      BLD3D12RenderTarget target;
       BLImage gpu;
-      EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &h.device, 40, 30, BL_FORMAT_PRGB32));
+      EXPECT_SUCCESS(h.new_target(40, 30, BL_FORMAT_PRGB32));
       EXPECT_SUCCESS(gpu.create(40, 30, BL_FORMAT_PRGB32));
-      EXPECT_SUCCESS(h.draw(target, path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu));
-      EXPECT_SUCCESS(bl_d3d12_render_target_read_back(&target, &gpu));
+      EXPECT_SUCCESS(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu));
+      EXPECT_SUCCESS(h.read_target(&gpu));
 
       BLImageData data;
       EXPECT_SUCCESS(gpu.get_data(&data));
@@ -288,13 +247,11 @@ UNIT(d3d12_raster, BL_TEST_GROUP_RENDERING_CONTEXT) {
   {
     BLPath path;
     path.add_box(BLBox(16, 16, 48, 32));
-
-    BLD3D12RenderTarget target;
     BLImage gpu;
-    EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &h.device, 64, 48, BL_FORMAT_PRGB32));
+    EXPECT_SUCCESS(h.new_target(64, 48, BL_FORMAT_PRGB32));
     EXPECT_SUCCESS(gpu.create(64, 48, BL_FORMAT_PRGB32));
-    EXPECT_SUCCESS(h.draw(target, path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu));
-    EXPECT_SUCCESS(bl_d3d12_render_target_read_back(&target, &gpu));
+    EXPECT_SUCCESS(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu));
+    EXPECT_SUCCESS(h.read_target(&gpu));
 
     BLImageData data;
     EXPECT_SUCCESS(gpu.get_data(&data));
@@ -429,15 +386,13 @@ UNIT(d3d12_raster, BL_TEST_GROUP_RENDERING_CONTEXT) {
         cpu.fill(shape, BL_FILL_RULE_NON_ZERO, op, 150, 250, 200, 20);
       }
       cpu.finish();
-
-      BLD3D12RenderTarget target;
       BLImage gpu;
-      EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &h.device, 80, 56, BL_FORMAT_PRGB32));
+      EXPECT_SUCCESS(h.new_target(80, 56, BL_FORMAT_PRGB32));
       EXPECT_SUCCESS(gpu.create(80, 56, BL_FORMAT_PRGB32));
-      EXPECT_SUCCESS(h.draw(target, background, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_COPY, premultiply(160, 220, 60, 40)));
-      EXPECT_SUCCESS(h.draw(target, background2, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, premultiply(200, 30, 90, 230)));
-      EXPECT_SUCCESS(h.draw(target, shape, BL_FILL_RULE_NON_ZERO, op, premultiply(150, 250, 200, 20)));
-      EXPECT_SUCCESS(bl_d3d12_render_target_read_back(&target, &gpu));
+      EXPECT_SUCCESS(h.draw(background, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_COPY, premultiply(160, 220, 60, 40)));
+      EXPECT_SUCCESS(h.draw(background2, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, premultiply(200, 30, 90, 230)));
+      EXPECT_SUCCESS(h.draw(shape, BL_FILL_RULE_NON_ZERO, op, premultiply(150, 250, 200, 20)));
+      EXPECT_SUCCESS(h.read_target(&gpu));
 
       const Diff d = compare_images(&gpu, &cpu.image, 4);
       if (d.bad_pixels)
@@ -450,14 +405,12 @@ UNIT(d3d12_raster, BL_TEST_GROUP_RENDERING_CONTEXT) {
   {
     BLPath path;
     make_star(path, 30, 30, 26, 5);
-
-    BLD3D12RenderTarget target;
     BLImage gpu;
-    EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &h.device, 60, 60, BL_FORMAT_XRGB32));
+    EXPECT_SUCCESS(h.new_target(60, 60, BL_FORMAT_XRGB32));
     EXPECT_SUCCESS(gpu.create(60, 60, BL_FORMAT_XRGB32));
-    EXPECT_SUCCESS(h.draw(target, path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_COPY, 0xFF204080u));
+    EXPECT_SUCCESS(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_COPY, 0xFF204080u));
     // Touches every pixel the star only partially covers with SRC_COPY, which would lower the alpha on a PRGB32 target.
-    EXPECT_SUCCESS(bl_d3d12_render_target_read_back(&target, &gpu));
+    EXPECT_SUCCESS(h.read_target(&gpu));
 
     BLImageData data;
     EXPECT_SUCCESS(gpu.get_data(&data));
@@ -474,39 +427,43 @@ UNIT(d3d12_raster, BL_TEST_GROUP_RENDERING_CONTEXT) {
 
   INFO("Empty paths and invalid arguments");
   {
-    BLD3D12RenderTarget target;
-    EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &h.device, 32, 32, BL_FORMAT_PRGB32));
+    EXPECT_SUCCESS(h.new_target(32, 32, BL_FORMAT_PRGB32));
 
     BLPath empty;
-    EXPECT_SUCCESS(h.draw(target, empty, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu));
+    EXPECT_SUCCESS(h.draw(empty, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu));
 
     BLPath path;
     path.add_box(BLBox(2, 2, 20, 20));
-    EXPECT_EQ(h.draw(target, path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_MULTIPLY, 0xFFFFFFFFu), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
-    EXPECT_EQ(h.draw(target, path, BL_FILL_RULE_NON_ZERO, 9999u, 0xFFFFFFFFu), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
-    EXPECT_EQ(h.draw(target, path, BLFillRule(7), BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu), bl_make_error(BL_ERROR_INVALID_VALUE));
+    // Every BLCompOp is implemented since Task 6.12 (a MULTIPLY draw is checked below), values beyond
+    // BL_COMP_OP_MAX_VALUE are not.
+    EXPECT_EQ(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_MAX_VALUE + 1u, 0xFFFFFFFFu), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_EQ(h.draw(path, BL_FILL_RULE_NON_ZERO, 9999u, 0xFFFFFFFFu), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_EQ(h.draw(path, BLFillRule(7), BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu), bl_make_error(BL_ERROR_INVALID_VALUE));
 
-    // Binning output whose tile box doesn't fit into the target (a 32x32 grid on a 16x16 target). Since Task 6.9a a
-    // box INSIDE a larger target is valid (it is how a draw limits its passes to its own tiles).
-    BLD3D12RenderTarget other;
-    EXPECT_SUCCESS(bl_d3d12_render_target_init(&other, &h.device, 16, 16, BL_FORMAT_PRGB32));
-    EXPECT_SUCCESS(h.allocator->Reset());
-    EXPECT_SUCCESS(h.list->Reset(h.allocator.Get(), nullptr));
-    const BLPathView view = path.view();
-    BLD3D12FlattenOutput flat {};
-    BLD3D12BinningOutput bins {};
-    BLD3D12RasterParams params { BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu };
-    EXPECT_SUCCESS(bl_d3d12_flatten_path(&h.flatten, &h.mem, h.list.Get(), &view, kFlattenTolerance, kMaxSegments, &flat));
-    EXPECT_SUCCESS(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 32, 32, kMaxEntries, &bins));
-    EXPECT_EQ(bl_d3d12_raster_tiles(&h.raster, &h.mem, h.list.Get(), &flat, &bins, &other, &params), bl_make_error(BL_ERROR_INVALID_VALUE));
-    EXPECT_EQ(bl_d3d12_raster_tiles(nullptr, &h.mem, h.list.Get(), &flat, &bins, &target, &params), bl_make_error(BL_ERROR_INVALID_VALUE));
-    EXPECT_TRUE(SUCCEEDED(h.list->Close()));
+    // A tile box that doesn't fit into the target (3x3 tiles on a 32x32 target, which has 2x2). Since Task 6.9a a box
+    // INSIDE the target is valid: it is how a draw limits its passes to its own tiles, nothing outside it is touched.
+    const BLD3D12TileBox too_large { 0, 0, 3, 3 };
+    const BLD3D12TileBox first_tile { 0, 0, 1, 1 };
+    EXPECT_EQ(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu, &too_large), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_SUCCESS(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu, &first_tile));
 
-    // The recorded flatten and binning passes were never submitted, retire their frame so the rings stay consistent.
-    ID3D12CommandList* lists[] = { h.list.Get() };
-    h.device.command_queue->ExecuteCommandLists(1, lists);
-    EXPECT_SUCCESS(bl_d3d12_transient_end_frame(&h.mem, nullptr));
-    EXPECT_SUCCESS(bl_d3d12_device_wait_idle(&h.device));
+    BLImage gpu;
+    BLImageData data;
+    EXPECT_SUCCESS(gpu.create(32, 32, BL_FORMAT_PRGB32));
+    EXPECT_SUCCESS(h.read_target(&gpu));
+    EXPECT_SUCCESS(gpu.get_data(&data));
+    uint32_t wrong = 0;
+    for (int y = 0; y < 32; y++) {
+      const uint32_t* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+      for (int x = 0; x < 32; x++) {
+        const bool inside = x >= 2 && x < 16 && y >= 2 && y < 16;
+        if (row[x] != (inside ? 0xFFFFFFFFu : 0u))
+          wrong++;
+      }
+    }
+    EXPECT_EQ(wrong, 0u);
+
+    EXPECT_SUCCESS(h.draw(path, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_MULTIPLY, 0xFFFFFFFFu));
   }
 }
 

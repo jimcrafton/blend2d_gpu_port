@@ -39,7 +39,7 @@ int main() {
     CHECK(ctx.flush(BL_CONTEXT_FLUSH_SYNC) == BL_SUCCESS);
     CHECK(ctx.fill_all() == BL_SUCCESS);                                  // Drawing is implemented since Task 4.1...
     CHECK(ctx.clip_to_rect(0, 0, 8, 8) == BL_SUCCESS);                    // ...pixel aligned clipping since Task 6.5...
-    CHECK(ctx.clip_to_rect(0.5, 0.0, 4.0, 4.0) == BL_ERROR_NOT_IMPLEMENTED); // ...fractional clip edges are still planned work.
+    CHECK(ctx.clip_to_rect(0.5, 0.0, 4.0, 4.0) == BL_SUCCESS);            // ...fractional clip edges since Task 6.14.
     CHECK(ctx.end() == BL_SUCCESS);
   }
 

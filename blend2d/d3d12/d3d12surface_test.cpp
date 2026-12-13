@@ -89,21 +89,22 @@ static uint32_t count_different_pixels(const BLImage& a, const BLImage& b) noexc
   return n;
 }
 
-// Draws `draw(ctx, surface)` once on a surface with `merge_a` and once on one with `merge_b` (by default: merged draws,
-// Task 6.9b, against the per-draw passes) and requires byte identical targets, or at most `allowed_pixels` pixels that
+// Draws `draw(ctx, surface)` once on a surface whose groups hold up to `limit_a` draws and once on one with `limit_b`
+// (by default: full groups of merged draws, Task 6.9b, against one draw per group, the reference since the per-draw
+// passes were removed in Task 6.9b-3) and requires byte identical targets, or at most `allowed_pixels` pixels that
 // differ by at most `allowed_diff`. Every draw call must succeed on both. When `profile` is given, the first surface is
-// profiled and its counters are returned there (to check which path the scene took).
+// profiled and its counters are returned there (to check how the scene was grouped).
 template<typename Draw>
 static bool compare_merged_scene(const char* what, uint32_t w, uint32_t h, Draw draw, uint32_t allowed_diff = 0, uint32_t allowed_pixels = 0,
-                                 bool merge_a = true, bool merge_b = false, BLD3D12SurfaceProfile* profile = nullptr) noexcept {
+                                 BLD3D12SurfaceProfile* profile = nullptr, uint32_t limit_a = 0, uint32_t limit_b = 1) noexcept {
   BLD3D12SurfaceCreateInfo info {};
   info.width = w;
   info.height = h;
 
-  BLD3D12Surface merged, per_draw;
-  if (merged.create(info) != BL_SUCCESS || per_draw.create(info) != BL_SUCCESS ||
-      bl_d3d12_surface_set_merge_draws(&merged, merge_a) != BL_SUCCESS ||
-      bl_d3d12_surface_set_merge_draws(&per_draw, merge_b) != BL_SUCCESS ||
+  BLD3D12Surface merged, reference;
+  if (merged.create(info) != BL_SUCCESS || reference.create(info) != BL_SUCCESS ||
+      bl_d3d12_surface_set_group_draw_limit(&merged, limit_a) != BL_SUCCESS ||
+      bl_d3d12_surface_set_group_draw_limit(&reference, limit_b) != BL_SUCCESS ||
       (profile && bl_d3d12_surface_set_profiling(&merged, true) != BL_SUCCESS)) {
     INFO("  %s: surface creation failed", what);
     return false;
@@ -111,7 +112,7 @@ static bool compare_merged_scene(const char* what, uint32_t w, uint32_t h, Draw 
 
   BLResult results[2] {};
   BLImage images[2];
-  BLD3D12Surface* surfaces[2] = { &merged, &per_draw };
+  BLD3D12Surface* surfaces[2] = { &merged, &reference };
   for (uint32_t i = 0; i < 2; i++) {
     BLContext ctx;
     BLResult r = ctx.begin(*surfaces[i]);
@@ -128,7 +129,7 @@ static bool compare_merged_scene(const char* what, uint32_t w, uint32_t h, Draw 
   }
 
   if (results[0] != BL_SUCCESS || results[1] != BL_SUCCESS) {
-    INFO("  %s: merged result 0x%08X, per-draw result 0x%08X", what, unsigned(results[0]), unsigned(results[1]));
+    INFO("  %s: merged result 0x%08X, reference result 0x%08X", what, unsigned(results[0]), unsigned(results[1]));
     return false;
   }
 
@@ -483,7 +484,7 @@ UNIT(d3d12_surface, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(bl_d3d12_surface_get_profile(&profiled, &p, false), BL_ERROR_INVALID_STATE);
   }
 
-  INFO("Merged draws (Task 6.9b) are byte identical to the per-draw passes");
+  INFO("Merged draws (Task 6.9b): full groups are byte identical to one draw per group");
   {
     BLImage icon, big;
     EXPECT_SUCCESS(make_source(icon, 24, 18));
@@ -598,10 +599,9 @@ UNIT(d3d12_surface, BL_TEST_GROUP_RENDERING_CONTEXT) {
           r = ctx.clip_to_rect(BLRectI(40, 30, 200, 120));
       }
       return r;
-    }, 0, 0, true, false, &p));
-    // One group per batch, nothing took the per-draw passes.
+    }, 0, 0, &p));
+    // One group per batch.
     EXPECT_EQ(p.merged_groups, p.batches);
-    EXPECT_EQ(p.per_draw_draws, uint64_t(0));
 
     // Texture uploads between draws (the open group is drawn first) and inside the same batch.
     EXPECT_TRUE(compare_merged_scene("upload_rect between draws", 160, 120, [&](BLContext& ctx, BLD3D12Surface& s) {
@@ -611,62 +611,124 @@ UNIT(d3d12_surface, BL_TEST_GROUP_RENDERING_CONTEXT) {
       if (r == BL_SUCCESS) r = s.upload_rect(BLRectI(60, 50, 24, 18), icon);
       if (r == BL_SUCCESS) r = ctx.fill_rect(BLRect(50, 45, 40, 30), BLRgba32(0x6000FF00u));
       return r;
-    }, 0, 0, true, false, &p));
+    }, 0, 0, &p));
     // Each upload closes the open group: three groups in one batch.
     EXPECT_EQ(p.merged_groups, uint64_t(3));
     EXPECT_EQ(p.batches, uint64_t(1));
 
-    // A draw too large for a group on its own (more than BL_D3D12_MERGE_MAX_RECORDS path commands, almost all of them
-    // empty subpaths) takes the per-draw passes between merged draws.
-    EXPECT_TRUE(compare_merged_scene("per-draw fallback between merged draws", 160, 120, [&](BLContext& ctx, BLD3D12Surface&) {
+    // A draw over the record limit of a group (more than BL_D3D12_MERGE_MAX_RECORDS lines) closes the open group and
+    // gets a group of its own (it took the per-draw passes before 6.9b-3). Since Task 6.9c the record count is exact,
+    // and such a draw always has more segments than the context's segment cap (every record emits one): it can't be
+    // drawn, and the overflow is reported by end(). Before 6.9c this scene used empty subpaths, which have no records.
+    {
+      BLD3D12SurfaceCreateInfo info {};
+      info.width = 160;
+      info.height = 120;
+      BLD3D12Surface surface;
+      EXPECT_SUCCESS(surface.create(info));
+      EXPECT_SUCCESS(bl_d3d12_surface_set_profiling(&surface, true));
+
       BLPath huge;
-      huge.reserve(BL_D3D12_MERGE_MAX_RECORDS + 16u);
+      EXPECT_SUCCESS(huge.reserve(BL_D3D12_MERGE_MAX_RECORDS + 16u));
+      huge.move_to(40.0, 40.0);
       for (uint32_t i = 0; i < BL_D3D12_MERGE_MAX_RECORDS + 4u; i++)
-        huge.move_to(80.0, 60.0);
-      huge.add_circle(BLCircle(80, 60, 40));
+        huge.line_to((i & 1) ? 40.0 : 41.0, (i & 1) ? 40.0 : 41.0);
 
-      BLResult r = ctx.fill_circle(60, 60, 45, BLRgba32(0xC0FF4040u));
-      if (r == BL_SUCCESS) r = ctx.set_comp_op(BL_COMP_OP_XOR);
-      if (r == BL_SUCCESS) r = ctx.fill_path(huge, BLRgba32(0xA040FF40u));
-      if (r == BL_SUCCESS) r = ctx.fill_circle(100, 60, 45, BLRgba32(0xC04040FFu));
-      return r;
-    }, 0, 0, true, false, &p));
-    EXPECT_EQ(p.per_draw_draws, uint64_t(1));
-    EXPECT_EQ(p.merged_groups, uint64_t(2));
+      BLContext ctx;
+      EXPECT_SUCCESS(ctx.begin(surface));
+      EXPECT_SUCCESS(ctx.fill_circle(60, 60, 45, BLRgba32(0xC0FF4040u)));
+      EXPECT_SUCCESS(ctx.fill_path(huge, BLRgba32(0xA040FF40u)));
+      EXPECT_SUCCESS(ctx.fill_circle(100, 60, 45, BLRgba32(0xC04040FFu)));
+      EXPECT_EQ(ctx.flush(BL_CONTEXT_FLUSH_SYNC), bl_make_error(BL_ERROR_OUT_OF_MEMORY));
+      ctx.end();
 
-    // Upload ring exhaustion (each blit uploads 4 MB): groups are closed and batches submitted while recording.
+      EXPECT_SUCCESS(bl_d3d12_surface_get_profile(&surface, &p, false));
+      // circle | huge path | circle.
+      EXPECT_EQ(p.merged_groups, uint64_t(3));
+      EXPECT_EQ(p.batches, uint64_t(1));
+    }
+
+    // Upload ring exhaustion (each blit uploads ~3.8 MB): groups are closed and batches submitted while recording. Every
+    // blit samples another area of the image, so the image cache (Task 6.11) never finds the pixels and each uploads.
     EXPECT_TRUE(compare_merged_scene("upload ring exhaustion", 200, 160, [&](BLContext& ctx, BLD3D12Surface&) {
       BLResult r = BL_SUCCESS;
       for (int i = 0; i < 48 && r == BL_SUCCESS; i++) {
         r = ctx.set_global_alpha(0.25 + 0.015 * i);
         if (r == BL_SUCCESS)
-          r = ctx.blit_image(BLRect(i * 3.0, i * 2.5, 60, 50), big);
+          r = ctx.blit_image(BLRect(i * 3.0, i * 2.5, 60, 50), big, BLRectI(i, 0, 960, 1024));
       }
       return r;
-    }, 0, 0, true, false, &p));
+    }, 0, 0, &p));
     EXPECT_GT(p.out_of_memory_submits, uint64_t(0));
 
-    // Large paths: the scratch budget of a group closes it after a few draws.
+    // Large paths: the scratch budget of a group closes it after a few draws. Since the tighter entry bound of Task 6.9c
+    // a 1500 point star reserves ~0.45 MB instead of ~5.6 MB, so the stars are 6000 points and twice as many (3 groups,
+    // 2 batches; the split follows from host bounds only, so it is the same in every run). With 1500 points every run
+    // differed by 3-9 pixels; with 6000, four runs
+    // measured 12-21 (reference vs reference 13-19), so 64 pixels are allowed.
     //
     // Not exact, and not because of merging: with thousands of segments per tile, the float sum of a tile's segments
-    // depends on the order of its bin entries, which is the arrival order of atomics (in the per-draw passes as well).
-    // Measured 2026-12-12: per-draw vs per-draw 3-5 pixels and merged vs merged 4-5 pixels differ by 1 between runs, and
-    // merged vs per-draw 4-7 pixels by 1. The case below reports the per-draw variation of this run for comparison and
-    // allows the same kind of difference (1 level, a few pixels of 786432) between merged and per-draw.
+    // depends on the order of its bin entries, which is the arrival order of atomics (the removed per-draw passes had
+    // the same). Measured 2026-12-12: per-draw vs per-draw 3-6 pixels and merged vs merged 4-5 pixels differ by 1
+    // between runs, and merged vs per-draw 3-9 pixels by 1. The case below reports the variation of the reference (one
+    // draw per group) against itself in this run and allows the same kind of difference (1 level, a few dozen pixels
+    // of 786432) between full groups and the reference.
     auto stars = [&](BLContext& ctx, BLD3D12Surface&) {
       BLPath star;
       BLResult r = BL_SUCCESS;
-      for (uint32_t i = 0; i < 24 && r == BL_SUCCESS; i++) {
-        make_surface_star(star, 512.0 + i * 3.0, 384.0 - i * 2.0, 520.0, 1500);
+      for (uint32_t i = 0; i < 48 && r == BL_SUCCESS; i++) {
+        make_surface_star(star, 512.0 + i * 1.5, 384.0 - i * 1.0, 520.0, 6000);
         r = ctx.fill_path(star, BLRgba32(0x30000000u | (i * 0x0A1B2Cu & 0xFFFFFFu)));
       }
       return r;
     };
-    compare_merged_scene("group scratch budget, per-draw vs per-draw (for reference)", 1024, 768, stars, 255, 0xFFFFFFFFu, false, false);
-    EXPECT_TRUE(compare_merged_scene("group scratch budget", 1024, 768, stars, 1, 32, true, false, &p));
+    compare_merged_scene("group scratch budget, reference vs reference", 1024, 768, stars, 255, 0xFFFFFFFFu, nullptr, 1, 1);
+    EXPECT_TRUE(compare_merged_scene("group scratch budget", 1024, 768, stars, 1, 64, &p));
     // The budget closed groups inside a batch.
     EXPECT_GT(p.merged_groups, p.batches);
     INFO("  group scratch budget: %llu groups in %llu batches", (unsigned long long)p.merged_groups, (unsigned long long)p.batches);
+
+    // An empty clip box: every kind of draw returns before its geometry work (Task 6.9c), nothing reaches the GPU and
+    // the target keeps the background.
+    {
+      BLD3D12SurfaceCreateInfo info {};
+      info.width = 160;
+      info.height = 120;
+      BLD3D12Surface surface;
+      EXPECT_SUCCESS(surface.create(info));
+      EXPECT_SUCCESS(bl_d3d12_surface_set_profiling(&surface, true));
+
+      BLContext ctx;
+      EXPECT_SUCCESS(ctx.begin(surface));
+      EXPECT_SUCCESS(ctx.fill_all(BLRgba32(0xFF336699u)));
+      EXPECT_SUCCESS(ctx.save());
+      EXPECT_SUCCESS(ctx.clip_to_rect(BLRectI(10, 10, 40, 40)));
+      EXPECT_SUCCESS(ctx.clip_to_rect(BLRectI(80, 60, 40, 40)));
+      EXPECT_SUCCESS(ctx.fill_circle(60, 60, 50, BLRgba32(0xFFFF0000u)));
+      EXPECT_SUCCESS(ctx.fill_utf8_text(BLPoint(10, 60), font, "Clipped away", SIZE_MAX, BLRgba32(0xFF00FF00u)));
+      EXPECT_SUCCESS(ctx.stroke_utf8_text(BLPoint(10, 80), font, "Clipped away", SIZE_MAX, BLRgba32(0xFF00FF00u)));
+      EXPECT_SUCCESS(ctx.stroke_rect(BLRect(5, 5, 150, 110), BLRgba32(0xFF0000FFu)));
+      EXPECT_SUCCESS(ctx.blit_image(BLPoint(20, 20), icon));
+      EXPECT_SUCCESS(ctx.fill_all(BLRgba32(0xFFFFFFFFu)));
+      EXPECT_SUCCESS(ctx.clear_rect(BLRect(0, 0, 160, 120)));
+      EXPECT_SUCCESS(ctx.restore());
+      EXPECT_SUCCESS(ctx.end());
+
+      BLD3D12SurfaceProfile q {};
+      EXPECT_SUCCESS(bl_d3d12_surface_get_profile(&surface, &q, false));
+      EXPECT_EQ(q.draws, uint64_t(1));
+
+      BLImage image;
+      EXPECT_SUCCESS(read_surface(surface, image));
+      BLImage expected;
+      EXPECT_SUCCESS(expected.create(160, 120, BL_FORMAT_PRGB32));
+      {
+        BLContext cpu(expected);
+        cpu.fill_all(BLRgba32(0xFF336699u));
+        cpu.end();
+      }
+      EXPECT_EQ(count_different_pixels(image, expected), 0u);
+    }
 
     // XRGB32 target (image based begin, the context's private surface).
     {
@@ -677,7 +739,7 @@ UNIT(d3d12_surface, BL_TEST_GROUP_RENDERING_CONTEXT) {
         cci.flags = BL_CONTEXT_CREATE_FLAG_GPU_D3D12;
         BLContext ctx;
         EXPECT_SUCCESS(ctx.begin(images[i], cci));
-        static_cast<BLD3D12ContextImpl*>(ctx._d.impl)->surface->merge_draws = i == 0;
+        static_cast<BLD3D12ContextImpl*>(ctx._d.impl)->surface->group_draw_limit = i == 0 ? BL_D3D12_MERGE_MAX_DRAWS : 1u;
         EXPECT_SUCCESS(ctx.fill_all(BLRgba32(0xFF305070u)));
         EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_SRC_ATOP));
         for (int k = 0; k < 6; k++)

@@ -27,8 +27,8 @@
 //! the end of every batch summed over the batches; what it has beyond the three passes is spent on texture uploads,
 //! the counter copies of the overflow check and gaps between draws.
 //!
-//! With merged draws (Task 6.9b, the default) the timestamps are written per group of draws instead of per draw, and
-//! the three pass times mean: flatten = group clear + flatten, bin = bin counts and backdrop deltas, the scans and the
+//! The draws are merged into groups (Task 6.9b): the timestamps are written per group of draws, and the three pass
+//! times mean: flatten = group clear + flatten, bin = bin counts and backdrop deltas, the scans and the
 //! bin fill, raster = the fine pass. The segment and entry figures are then summed over groups (a group's reservation
 //! is the sum of its draws' reservations).
 struct BLD3D12SurfaceProfile {
@@ -51,10 +51,25 @@ struct BLD3D12SurfaceProfile {
   uint64_t entries_reserved;
   uint64_t entries_used;
 
-  //! Groups of merged draws recorded (Task 6.9b) and draws recorded with the per-draw passes (merging disabled, or a
-  //! draw too large for a group).
+  //! Groups of merged draws recorded (Task 6.9b).
   uint64_t merged_groups;
-  uint64_t per_draw_draws;
+
+  //! Glyph cache (Task 6.10): glyphs found in it, glyphs decoded into it, times it was cleared because it was full,
+  //! and text draws that bypassed it (see d3d12glyphcache_p.h).
+  uint64_t glyph_hits;
+  uint64_t glyph_misses;
+  uint64_t glyph_cache_clears;
+  uint64_t glyph_uncached_runs;
+
+  //! Image cache (Task 6.11): image draws whose pixels were found in it, image draws that uploaded their pixels
+  //! (only images small enough to be cached are counted), images copied into it, and times it was cleared because it
+  //! was full (see d3d12imagecache_p.h).
+  uint64_t image_hits;
+  uint64_t image_misses;
+  uint64_t image_inserts;
+  uint64_t image_cache_clears;
+  //! Image cache in verify mode: hash hits whose pixels differed from the stored copy (counted as misses).
+  uint64_t image_verify_failures;
 
   //! GPU time of the batches (start to end, summed) in milliseconds.
   double gpu_batch_ms;
@@ -76,10 +91,30 @@ BL_API BLResult BL_CDECL bl_d3d12_surface_set_profiling(BLD3D12SurfaceCore* surf
 //! Failures of earlier draws stay pending for the next `flush()`, they are not reported here.
 BL_API BLResult BL_CDECL bl_d3d12_surface_get_profile(BLD3D12SurfaceCore* surface, BLD3D12SurfaceProfile* out, bool reset) BL_NOEXCEPT_C;
 
-//! Selects how the draws of a batch are recorded (Task 6.9b): `true` (the default) merges them into shared passes,
-//! `false` records every draw with its own flatten, binning and raster passes (the reference path the merged one is
-//! compared against). Waits for the GPU. Fails with `BL_ERROR_INVALID_STATE` while a rendering context uses the surface.
-BL_API BLResult BL_CDECL bl_d3d12_surface_set_merge_draws(BLD3D12SurfaceCore* surface, bool enabled) BL_NOEXCEPT_C;
+//! Sets the maximum number of draws of a group of merged draws (Task 6.9b-3, for the tests): 1 records every draw with
+//! its own group, the reference a scene with full groups is compared against; 0 restores the default
+//! (`BL_D3D12_MERGE_MAX_DRAWS`), larger values are clamped to it. Waits for the GPU. Fails with
+//! `BL_ERROR_INVALID_STATE` while a rendering context uses the surface.
+BL_API BLResult BL_CDECL bl_d3d12_surface_set_group_draw_limit(BLD3D12SurfaceCore* surface, uint32_t limit) BL_NOEXCEPT_C;
+
+//! Limits the records and entries the surface's glyph cache uses (Task 6.10, for the tests) and clears it: 0 restores
+//! the full cache. A glyph can be cached when it has at most 1/8 of `record_limit` records, so 1 makes every text
+//! draw bypass the cache (the uncached reference); small limits make the cache clear itself when full. Waits for the
+//! GPU. Fails with `BL_ERROR_INVALID_STATE` while a rendering context uses the surface.
+BL_API BLResult BL_CDECL bl_d3d12_surface_set_glyph_cache_limit(BLD3D12SurfaceCore* surface, uint32_t record_limit, uint32_t entry_limit) BL_NOEXCEPT_C;
+
+//! Limits the bytes and entries the surface's image cache uses (Task 6.11, for the tests) and clears it: 0 restores the
+//! full cache. An image can be cached when it has at most 1/8 of `byte_limit` bytes, so 1 makes every image draw
+//! upload its pixels (the uncached reference); small limits make the cache fill up and clear itself. Waits for the GPU.
+//! Fails with `BL_ERROR_INVALID_STATE` while a rendering context uses the surface.
+BL_API BLResult BL_CDECL bl_d3d12_surface_set_image_cache_limit(BLD3D12SurfaceCore* surface, uint64_t byte_limit, uint32_t entry_limit) BL_NOEXCEPT_C;
+
+//! How the image cache matches a hash hit (Task 6.11, for the tests and the benchmark): 1 = verify, the pixels are
+//! compared with a copy kept in system memory (the default); 0 = the 128-bit hash alone is the equality test (the
+//! measured alternative, see docs/design-proposal-image-cache.md section 8). Tracked images
+//! (`bl_d3d12_surface_track_image()`) are matched by version in both. Clears the cache. Waits for the GPU. Fails with
+//! `BL_ERROR_INVALID_STATE` while a rendering context uses the surface, `BL_ERROR_INVALID_VALUE` for other values.
+BL_API BLResult BL_CDECL bl_d3d12_surface_set_image_cache_match(BLD3D12SurfaceCore* surface, uint32_t match) BL_NOEXCEPT_C;
 
 BL_END_C_DECLS
 

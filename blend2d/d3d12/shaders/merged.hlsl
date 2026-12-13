@@ -6,20 +6,23 @@
 //
 //   group_clear       zeroes the counters and the draw tiles, copies the draw table from the upload ring to `g_draws`.
 //   flatten           one thread per curve record of the group (the draw is found by a binary search), the flatten
-//                     pass of flatten.hlsl; every segment also stores its draw index.
-//   segment_pass      one thread per segment: the bin count (binning.hlsl) and the backdrop delta (raster.hlsl
-//                     raster_delta), both into the segment's draw tiles.
+//                     step (flattencommon.hlsl); every segment also stores its draw index.
+//   segment_pass      one thread per segment: the bin count (bincommon.hlsl) and the backdrop delta (rastercommon.hlsl
+//                     delta_walk), both into the segment's draw tiles.
 //   tile_scan_blocks  one group per 1024 draw tiles: exclusive scan of the counts inside the block, block sum out.
-//   backdrop_scan     one group per draw-tile row: inclusive scan of the backdrop along the row (raster_scan).
+//   backdrop_scan     one group per draw-tile row: inclusive scan of the backdrop along the row.
 //                     (tile_scan_blocks and backdrop_scan are independent and run without a barrier between them.)
 //   tile_scan_top     one group: exclusive scan of the block sums, writes the entry total.
-//   bin_fill          one thread per segment: the bin fill of binning.hlsl, slot = block prefix + local offset + cursor.
-//   fine              one 16x16 group per screen tile of the group's union box: walks the draws IN ORDER, for every
-//                     draw whose box contains the tile accumulates the draw's coverage exactly as raster.hlsl does and
+//   bin_fill          one thread per segment: the same walk as the count, slot = block prefix + local offset + cursor.
+//   fine              one 16x16 group per screen tile of the group's union box: the threads test the draws in
+//                     parallel and set one bit per draw that has something in the tile (Task 6.9b-2, replaces a
+//                     sequential walk over all draws that cost ~95% of the pass); then the group walks the set bits IN
+//                     ORDER and, for each, accumulates the draw's exact area coverage, applies its fill rule and
 //                     composites it into the pixel, which stays in a register; the target is read and written once.
 //
 // The walks, the coverage, the fill rule and the composition are the code of bincommon.hlsl / rastercommon.hlsl /
-// flattencommon.hlsl, shared with the per-draw passes, so a merged frame is expected to equal a per-draw frame.
+// flattencommon.hlsl. Until Task 6.9b-3 the same code also ran as per-draw passes, and merged frames were byte
+// identical to them; a group of one draw now plays that reference role in the tests.
 
 cbuffer Constants : register(b0)
 {
@@ -46,6 +49,8 @@ cbuffer Constants : register(b0)
 // The whole upload ring: curve records, style records, image pixels, gradient tables and the draw table, each at the
 // byte offset the host recorded.
 ByteAddressBuffer g_image : register(t0);
+// The image cache in video memory (Task 6.11): pixels of the draws whose style record has bit 1 of `flags` set.
+ByteAddressBuffer g_image_cache : register(t1);
 
 RWByteAddressBuffer g_segments : register(u0);
 // Dword 0: segment counter, dword 1: bin entry total.
@@ -71,10 +76,12 @@ static const uint kDrawTileBase = 20;      // first draw tile
 static const uint kDrawRowBase = 24;       // first draw-tile row
 static const uint kDrawClip0 = 28;         // clip_x0 | clip_y0 << 16 (pixels)
 static const uint kDrawClip1 = 32;         // clip_x1 | clip_y1 << 16 (pixels)
-static const uint kDrawRaster = 36;        // fill_rule | comp_op << 8 | alpha << 16
+static const uint kDrawRaster = 36;        // fill_rule | has mask << 7 | comp_op << 8 | alpha << 16 | comp flags << 24
 static const uint kDrawColor = 40;         // premultiplied 0xAARRGGBB
 static const uint kDrawTolerance = 44;     // flatten tolerance (float)
 static const uint kDrawStyleOffset = 48;   // byte offset of the style record in the upload ring
+static const uint kDrawClipFrac = 52;      // clip edge fractions in 1/256 px: x0 | y0 << 8 | x1 << 16 | y1 << 24
+static const uint kDrawMask = 56;          // byte offset of the mask record in the upload ring, 0 = no mask (Task 6.15)
 
 static const uint kTileStride = 16;
 static const uint kMaxDraws = 256;
@@ -116,7 +123,7 @@ uint4 draw_box(uint d)
   return uint4(v.x & 0xFFFFu, v.x >> 16, v.y & 0xFFFFu, v.y >> 16);
 }
 
-// Style record of a draw: the layout of the `Source` cbuffer of raster.hlsl, dword 6 holds the image base.
+// Style record of a draw (written by `bl_d3d12_raster_upload_source()`), dword 6 holds the image base.
 SourceDesc load_source(uint offset, uint color)
 {
   uint4 a = g_image.Load4(offset + 0);
@@ -354,21 +361,69 @@ void bin_fill(uint3 id : SV_DispatchThreadID)
   bin_walk(seg, index, true, tile_base, box.x, box.y, box.z, box.w);
 }
 
-groupshared uint s_box_origin[kMaxDraws];
-groupshared uint s_box_size[kMaxDraws];
+// Mask byte of a `fill_mask()` draw at target pixel (x, y) (Task 6.15). The record (`bl_d3d12_raster_upload_source()`)
+// holds the base of the packed A8 rows, `width | height << 16`, the target pixel of the first byte and flags (bit 1:
+// the rows are in the image cache). Pixels outside the mask get 0.
+uint load_mask(uint record, uint x, uint y)
+{
+  uint4 r = g_image.Load4(record);
+  uint flags = g_image.Load(record + 16u);
+  uint mx = uint(int(x) - asint(r.z));
+  uint my = uint(int(y) - asint(r.w));
+  uint width = r.y & 0xFFFFu;
+  if (mx >= width || my >= (r.y >> 16))
+    return 0u;
+  return load_byte(r.x + my * width + mx, (flags & 2u) != 0u);
+}
 
+// Draws that touch the group's tile, one bit per draw (Task 6.9b-2): bit `d & 31` of word `d >> 5`.
+groupshared uint s_hits[kMaxDraws / 32u];
+
+// Draw tile of draw `d` at screen tile (tx, ty), or 0xFFFFFFFF if the draw has nothing there: the tile is outside the
+// draw's tile box or outside its clip box, or the draw has neither a segment nor a winding in it.
+uint draw_tile_at(uint d, uint tx, uint ty)
+{
+  uint4 box = draw_box(d);
+  if (tx < box.x || tx >= box.x + box.z || ty < box.y || ty >= box.y + box.w)
+    return 0xFFFFFFFFu;
+
+  uint2 clip = g_draws.Load2(d * kDrawStride + kDrawClip0);
+  uint clip_x0 = clip.x & 0xFFFFu;
+  uint clip_y0 = clip.x >> 16;
+  uint clip_x1 = clip.y & 0xFFFFu;
+  uint clip_y1 = clip.y >> 16;
+  // A tile outside the clip box has no pixel to write.
+  if (tx * 16u >= clip_x1 || (tx + 1u) * 16u <= clip_x0 || ty * 16u >= clip_y1 || (ty + 1u) * 16u <= clip_y0)
+    return 0xFFFFFFFFu;
+
+  uint tile = g_draws.Load(d * kDrawStride + kDrawTileBase) + (ty - box.y) * box.z + (tx - box.x);
+  uint2 td = g_tiles.Load2(tile * kTileStride);
+  uint backdrop = g_tiles.Load(tile * kTileStride + 12);
+  // No segment and no winding: the draw covers nothing of the tile.
+  if (td.x == 0u && backdrop == 0u)
+    return 0xFFFFFFFFu;
+  return tile;
+}
+
+// One group per screen tile of the union box. The threads first test the draws in parallel (thread t: draws t,
+// t + 256, ...) and set a bit for each draw that touches the tile; the group then walks the set bits from the lowest
+// up, which is the order of the draws, and keeps the pixel in a register.
 [numthreads(16, 16, 1)]
 void fine(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 {
+  uint tx = g_union_x0 + group_id.x;
+  uint ty = g_union_y0 + group_id.y;
+
+  if (t < kMaxDraws / 32u)
+    s_hits[t] = 0u;
+  GroupMemoryBarrierWithGroupSync();
+
   for (uint i = t; i < g_draw_count; i += 256u) {
-    uint2 v = g_draws.Load2(i * kDrawStride + kDrawTileOrigin);
-    s_box_origin[i] = v.x;
-    s_box_size[i] = v.y;
+    if (draw_tile_at(i, tx, ty) != 0xFFFFFFFFu)
+      InterlockedOr(s_hits[i >> 5], 1u << (i & 31u));
   }
   GroupMemoryBarrierWithGroupSync();
 
-  uint tx = g_union_x0 + group_id.x;
-  uint ty = g_union_y0 + group_id.y;
   float tile_left = float(tx) * kTileSize;
   float tile_top = float(ty) * kTileSize;
 
@@ -385,31 +440,28 @@ void fine(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
   bool changed = false;
 
   // Everything that decides whether a draw is processed is uniform across the group (the barriers in
-  // accumulate_tile() require it).
-  for (uint d = 0; d < g_draw_count; d++) {
-    uint origin = s_box_origin[d];
-    uint size = s_box_size[d];
-    uint x0 = origin & 0xFFFFu;
-    uint y0 = origin >> 16;
-    uint w = size & 0xFFFFu;
-    uint h = size >> 16;
-    if (tx < x0 || tx >= x0 + w || ty < y0 || ty >= y0 + h)
-      continue;
+  // accumulate_tile() require it): the bits are read after the barrier above.
+  uint word = 0;
+  uint word_count = (g_draw_count + 31u) >> 5;
+  uint bits = 0u;
 
+  for (;;) {
+    // Next set bit: the next draw (in order) that touches the tile.
+    while (bits == 0u && word < word_count)
+      bits = s_hits[word++];
+    if (bits == 0u)
+      break;
+
+    uint d = (word - 1u) * 32u + firstbitlow(bits);
+    bits &= bits - 1u;
+
+    uint tile = draw_tile_at(d, tx, ty);
     uint2 clip = g_draws.Load2(d * kDrawStride + kDrawClip0);
     uint clip_x0 = clip.x & 0xFFFFu;
     uint clip_y0 = clip.x >> 16;
     uint clip_x1 = clip.y & 0xFFFFu;
     uint clip_y1 = clip.y >> 16;
-    // A tile outside the clip box has no pixel to write.
-    if (tx * 16u >= clip_x1 || (tx + 1u) * 16u <= clip_x0 || ty * 16u >= clip_y1 || (ty + 1u) * 16u <= clip_y0)
-      continue;
-
-    uint tile = g_draws.Load(d * kDrawStride + kDrawTileBase) + (ty - y0) * w + (tx - x0);
     uint4 td = g_tiles.Load4(tile * kTileStride);
-    // No segment and no winding: the draw covers nothing of the tile.
-    if (td.x == 0u && td.w == 0u)
-      continue;
 
     uint count = td.x;
     uint offset = g_blocks.Load((tile >> 10) * 4) + td.z;
@@ -417,23 +469,69 @@ void fine(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     // Winding at the top-left corner of the tile.
     float acc = float(asint(td.w));
-    acc = accumulate_tile(t, px, py, tile_left, tile_top, offset, count, segment_count, acc);
+
+    // Fractions of the clip box edges in 1/256 px (Task 6.14): x0 / y0 lie that far inside their first pixel, x1 / y1
+    // that far before the end of their last one. All zero (an aligned box) keeps the whole-pixel path; the branch is
+    // uniform (one draw per iteration).
+    uint clip_frac = g_draws.Load(d * kDrawStride + kDrawClipFrac);
+    if (clip_frac == 0u) {
+      acc = accumulate_tile(t, px, py, tile_left, tile_top, offset, count, segment_count, acc);
+    }
+    else {
+      // The part of the pixel inside the clip box, tile-local. Pixels outside the box get an empty part; they are not
+      // written (the integer clip test below), whatever their result.
+      float4 cb = float4(float(clip_x0) + float(clip_frac & 255u) * (1.0 / 256.0),
+                         float(clip_y0) + float((clip_frac >> 8) & 255u) * (1.0 / 256.0),
+                         float(clip_x1) - float((clip_frac >> 16) & 255u) * (1.0 / 256.0),
+                         float(clip_y1) - float(clip_frac >> 24) * (1.0 / 256.0)) - float4(tile_left, tile_top, tile_left, tile_top);
+      float4 q;
+      q.xy = clamp(cb.xy, float2(px, py), float2(px, py) + 1.0);
+      q.zw = clamp(cb.zw, q.xy, float2(px, py) + 1.0);
+      if (q.z <= q.x || q.w <= q.y)
+        q = float4(px, py, px + 1.0, py + 1.0);
+      acc = accumulate_tile_clipped(t, q, tile_left, tile_top, offset, count, segment_count, acc);
+    }
 
     // Per pixel from here on (no barrier follows in this iteration).
     if (in_target && x >= clip_x0 && y >= clip_y0 && x < clip_x1 && y < clip_y1) {
       uint4 raster = g_draws.Load4(d * kDrawStride + kDrawRaster);
-      uint fill_rule = raster.x & 255u;
+      uint fill_rule = raster.x & 127u;
       uint comp_op = (raster.x >> 8) & 255u;
       uint alpha = (raster.x >> 16) & 255u;
-      uint mask = coverage_mask(acc, fill_rule, alpha);
+      uint comp_flags = raster.x >> 24;
+      uint coverage = coverage_mask(acc, fill_rule, 255u);
+      // A `fill_mask()` draw (Task 6.15, bit 7 of the fill rule byte) multiplies its box coverage by the mask byte.
+      // Inside the box the coverage is 255, so `mask` below is the CPU's vmask value `udiv255(byte * alpha)`. Draws
+      // without a mask don't read kDrawMask (the bit comes with the raster dword, which is loaded anyway).
+      if ((raster.x & 0x80u) != 0u && coverage != 0u) {
+        uint m = coverage * load_mask(g_draws.Load(d * kDrawStride + kDrawMask), x, y);
+        coverage = ((m + 128u) * 257u) >> 16;
+      }
+      uint mask = (alpha == 255u || coverage == 0u) ? coverage : (coverage * alpha + 127u) / 255u;
       if (mask != 0) {
+        bool opaque_dst = (g_flags & 1u) != 0;
         if (!loaded) {
+          // An XRGB32 target's alpha byte is undefined (the CPU leaves premultiplied values there), it reads as 255.
           dst = g_target[xy];
+          if (opaque_dst)
+            dst |= 0xFF000000u;
           loaded = true;
         }
 
-        g_src = load_source(g_draws.Load(d * kDrawStride + kDrawStyleOffset), raster.y);
-        dst = bl_composite_masked(comp_op, fetch_source(xy), dst, mask, (g_flags & 1u) != 0);
+        uint solid_id = (comp_flags >> kCompFlagSolidIdShift) & 3u;
+        uint src;
+        if (solid_id != 0u) {
+          src = bl_solid_id_source(solid_id);
+        }
+        else {
+          g_src = load_source(g_draws.Load(d * kDrawStride + kDrawStyleOffset), raster.y);
+          src = fetch_source(xy);
+        }
+
+        if (comp_op <= kCompOpPlus)
+          dst = bl_composite_masked(comp_op, src, dst, mask, opaque_dst);
+        else
+          dst = bl_blend_masked(comp_op, comp_flags, src, dst, mask, coverage == 255u, opaque_dst);
         changed = true;
       }
     }

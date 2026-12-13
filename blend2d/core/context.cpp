@@ -416,6 +416,24 @@ BL_API_IMPL BLResult bl_d3d12_surface_upload_rect(BLD3D12SurfaceCore* self, cons
 #endif
 }
 
+BL_API_IMPL BLResult bl_d3d12_surface_track_image(BLD3D12SurfaceCore* self, const BLImageCore* image, bool tracked) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_track_image_impl(self, image, tracked);
+#else
+  bl_unused(self, image, tracked);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_image_changed(BLD3D12SurfaceCore* self, const BLImageCore* image) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_image_changed_impl(self, image);
+#else
+  bl_unused(self, image);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
 BL_API_IMPL BLResult bl_context_end(BLContextCore* self) noexcept {
   // Currently mapped to `BLContext::reset()`.
   return bl_context_reset(self);

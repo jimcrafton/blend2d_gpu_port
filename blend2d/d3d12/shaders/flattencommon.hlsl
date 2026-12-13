@@ -1,7 +1,14 @@
-// Shared curve math of the flatten pass (Task 6.9b): included by flatten.hlsl (one draw per dispatch) and merged.hlsl
-// (all draws of a batch), moved here from flatten.hlsl unchanged except that the tolerance is a parameter.
+// Curve math of the flatten step of merged.hlsl (Task 3.1). Written for the per-draw flatten.hlsl, moved here in Task
+// 6.9b unchanged except that the tolerance is a parameter, kept when flatten.hlsl was removed (Task 6.9b-3).
 //
-// Record types: 0 = line (p0, p1), 1 = quad (p0, p1 control, p2), 2 = cubic (p0, p1 control, p2 control, p3).
+// One thread per curve record computes how many segments its curve needs (Wang's formula), the wave aggregates the
+// counts with WavePrefixSum() / WaveActiveSum() so that only the first lane performs one global atomic add per wave,
+// and every lane writes its segments at `base + prefix`. Nothing depends on the wave width. Segments are appended in
+// arbitrary order (atomic arrival order); the later steps do not depend on it. The counter can exceed the capacity,
+// segments past it are not stored and the host reports an overflow.
+//
+// Record layout (9 dwords): type, p0.xy, p1.xy, p2.xy, p3.xy. Types: 0 = line (p0, p1), 1 = quad (p0, p1 control,
+// p2), 2 = cubic (p0, p1 control, p2 control, p3). Segment layout (4 floats): a.xy, b.xy.
 
 #ifndef BLEND2D_D3D12_FLATTENCOMMON_HLSL
 #define BLEND2D_D3D12_FLATTENCOMMON_HLSL

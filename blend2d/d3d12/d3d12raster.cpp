@@ -8,253 +8,79 @@
 #if defined(BL_BUILD_OPT_GPU_D3D12)
 
 #include <blend2d/core/gradient.h>
+#include <blend2d/d3d12/d3d12imagecache_p.h>
 #include <blend2d/d3d12/d3d12raster_p.h>
-#include <blend2d/d3d12/d3d12shaders_p.h>
 
-using Microsoft::WRL::ComPtr;
+#include <string.h>
 
 namespace bl::D3D12Engine {
 
-// bl::D3D12Engine - Raster - Root Signature Layout
-// ================================================
+// bl::D3D12Engine - Raster - Style Record Layout
+// ==============================================
 
-static constexpr uint32_t kRootConstants = 0;
-static constexpr uint32_t kRootSegments = 1;
-static constexpr uint32_t kRootSegmentCounter = 2;
-static constexpr uint32_t kRootTileOffsets = 3;
-static constexpr uint32_t kRootTileCounts = 4;
-static constexpr uint32_t kRootEntries = 5;
-static constexpr uint32_t kRootBackdrop = 6;
-static constexpr uint32_t kRootTarget = 7;
-static constexpr uint32_t kRootSource = 8;
-static constexpr uint32_t kRootImage = 9;
-static constexpr uint32_t kRootParamCount = 10;
-
-// Constant buffer `Source` of raster.hlsl (b1): 8 uints, 6 matrix floats and 2 of padding (image), then 4 + 8 uints and
-// 16 floats (gradients), 176 bytes in a 256 byte block. Also bound as the image SRV of solid fills (never read) so that
-// every root parameter is always set.
-static constexpr uint32_t kSourceBlockSize = 256u;
+// The style record read by `load_source()` in merged.hlsl (the `SourceDesc` of rastercommon.hlsl): 8 uints, 6 matrix
+// floats and 2 of padding (image), then 4 + 8 uints and 16 floats (gradients), 176 bytes in a 256 byte block.
+static constexpr uint32_t kSourceBlockSize = BL_D3D12_RASTER_SOURCE_BLOCK_SIZE;
 static constexpr uint32_t kSourceKindSolid = 0u;
 static constexpr uint32_t kSourceKindImage = 1u;
 static constexpr uint32_t kSourceKindLinear = 2u;
 static constexpr uint32_t kSourceKindRadial = 3u;
 static constexpr uint32_t kSourceKindConic = 4u;
 
-// Dword index of the image base (`s_pad0`), used by merged draws only.
+// Dword index of the image base: byte offset of the pixels / gradient table in the upload ring.
 static constexpr uint32_t kSourceImageBase = 6u;
 
-// Dword indexes of the gradient part of `Source`.
+// Dword indexes of the gradient part.
 static constexpr uint32_t kSourceMaxi = 16u;
 static constexpr uint32_t kSourcePt = 20u;
 static constexpr uint32_t kSourceGradientFloats = 28u;
 
-// tiles_x, tiles_y, width, height, segment_capacity, bin_capacity, fill_rule, comp_op, color, flags, base_index,
-// tile_count, clip_x0, clip_y0, clip_x1, clip_y1, tile_x0, tile_y0 - the same order as the constant buffer of raster.hlsl.
-static constexpr uint32_t kRootConstantCount = 18;
-static constexpr uint32_t kRootConstantBaseIndex = 10;
+// Dword index of the mask record (Task 6.15), after the 176 bytes of the source.
+static constexpr uint32_t kSourceMask = BL_D3D12_RASTER_MASK_RECORD_OFFSET / 4u;
+static_assert(BL_D3D12_RASTER_MASK_RECORD_OFFSET >= 176u && BL_D3D12_RASTER_MASK_RECORD_OFFSET + 20u <= kSourceBlockSize, "The mask record must follow the source");
 
-// Direct3D 12 limit of thread groups in one dispatch dimension.
-static constexpr uint32_t kMaxGroupsPerDispatch = 65535;
-
-// Thread group size of `raster_clear`.
-static constexpr uint32_t kClearGroupSize = 64u;
-
-static D3D12_RESOURCE_BARRIER uav_barrier(ID3D12Resource* resource) noexcept {
-  D3D12_RESOURCE_BARRIER barrier {};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.UAV.pResource = resource;
-  return barrier;
+static bool image_format_supported(uint32_t format) noexcept {
+  return format == BL_FORMAT_PRGB32 || format == BL_FORMAT_XRGB32 || format == BL_FORMAT_A8;
 }
 
-static HRESULT create_pso(ID3D12Device* d3d, ID3D12RootSignature* root, const void* code, size_t size, ComPtr<ID3D12PipelineState>& out) noexcept {
-  D3D12_COMPUTE_PIPELINE_STATE_DESC desc {};
-  desc.pRootSignature = root;
-  desc.CS.pShaderBytecode = code;
-  desc.CS.BytecodeLength = size;
-  return d3d->CreateComputePipelineState(&desc, IID_PPV_ARGS(&out));
+//! Puts the pixels of `image` where the fine pass reads them: the image cache when they are there, otherwise packed
+//! rows in the upload ring (`block`, padded to whole dwords: the shader reads A8 bytes with dword loads), which may
+//! be inserted into the cache. Returns the byte offset of the first pixel and whether it is in the cache.
+static BLResult place_pixels(BLD3D12TransientMemory* mem, BLD3D12ImageCache* cache, const BLD3D12ImageSource* image, BLD3D12TransientBlock* block, uint32_t* offset, bool* in_cache) noexcept {
+  BLD3D12ImageKey key {};
+  uint32_t cache_offset = 0;
+  *in_cache = cache && bl_d3d12_image_cache_lookup(cache, image, &key, &cache_offset);
+  if (*in_cache) {
+    *offset = cache_offset;
+    return BL_SUCCESS;
+  }
+
+  const size_t row_bytes = size_t(image->width) * bl_d3d12_bytes_per_pixel(image->format);
+  const uint64_t image_size = (uint64_t(row_bytes) * image->height + 3u) & ~uint64_t(3u);
+  BL_PROPAGATE(bl_d3d12_transient_alloc_upload(mem, block, image_size, 256u));
+
+  const uint8_t* src_row = static_cast<const uint8_t*>(image->pixels);
+  uint8_t* dst_row = static_cast<uint8_t*>(block->cpu_ptr);
+  for (uint32_t y = 0; y < image->height; y++) {
+    memcpy(dst_row, src_row, row_bytes);
+    src_row += image->stride;
+    dst_row += row_bytes;
+  }
+
+  if (cache)
+    bl_d3d12_image_cache_insert(cache, image, &key, block->offset);
+  *offset = uint32_t(block->offset);
+  return BL_SUCCESS;
 }
 
 } // {bl::D3D12Engine}
 
-// bl::D3D12Engine - Raster - Pipeline
-// ===================================
-
-BLResult bl_d3d12_raster_pipeline_init(BLD3D12RasterPipeline* self, BLD3D12Device* device) noexcept {
-  using namespace bl::D3D12Engine;
-
-  self->reset();
-
-  if (!device || !device->device)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  ID3D12Device* d3d = device->device.Get();
-
-  D3D12_DESCRIPTOR_RANGE range {};
-  range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-  range.NumDescriptors = 1;
-  range.BaseShaderRegister = 6;
-
-  D3D12_ROOT_PARAMETER params[kRootParamCount] {};
-  params[kRootConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  params[kRootConstants].Constants.Num32BitValues = kRootConstantCount;
-  for (uint32_t i = kRootSegments; i <= kRootBackdrop; i++) {
-    params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    params[i].Descriptor.ShaderRegister = i - kRootSegments;
-  }
-  params[kRootSource].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-  params[kRootSource].Descriptor.ShaderRegister = 1;
-  params[kRootImage].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-  params[kRootImage].Descriptor.ShaderRegister = 0;
-  params[kRootTarget].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-  params[kRootTarget].DescriptorTable.NumDescriptorRanges = 1;
-  params[kRootTarget].DescriptorTable.pDescriptorRanges = &range;
-
-  D3D12_ROOT_SIGNATURE_DESC desc {};
-  desc.NumParameters = kRootParamCount;
-  desc.pParameters = params;
-
-  ComPtr<ID3DBlob> blob, error;
-  if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &error)))
-    return bl_make_error(BL_ERROR_INVALID_STATE);
-  if (FAILED(d3d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&self->root_signature)))) {
-    self->reset();
-    return bl_make_error(BL_ERROR_INVALID_STATE);
-  }
-
-  ID3D12RootSignature* root = self->root_signature.Get();
-  HRESULT hr = create_pso(d3d, root, g_raster_clear_cs, sizeof(g_raster_clear_cs), self->clear);
-  if (SUCCEEDED(hr))
-    hr = create_pso(d3d, root, g_raster_delta_cs, sizeof(g_raster_delta_cs), self->delta);
-  if (SUCCEEDED(hr))
-    hr = create_pso(d3d, root, g_raster_scan_cs, sizeof(g_raster_scan_cs), self->scan);
-  if (SUCCEEDED(hr))
-    hr = create_pso(d3d, root, g_raster_fine_cs, sizeof(g_raster_fine_cs), self->raster);
-
-  if (FAILED(hr)) {
-    self->reset();
-    return bl_make_error(hr == E_OUTOFMEMORY ? BL_ERROR_OUT_OF_MEMORY : BL_ERROR_INVALID_STATE);
-  }
-  return BL_SUCCESS;
-}
-
-// bl::D3D12Engine - Raster - Record
-// =================================
-
-BLResult bl_d3d12_raster_tiles(
-  const BLD3D12RasterPipeline* pipeline,
-  BLD3D12TransientMemory* mem,
-  ID3D12GraphicsCommandList* list,
-  const BLD3D12FlattenOutput* flat,
-  const BLD3D12BinningOutput* bins,
-  BLD3D12RenderTarget* target,
-  const BLD3D12RasterParams* params) noexcept {
-
-  using namespace bl::D3D12Engine;
-
-  if (!pipeline || !pipeline->raster || !mem || !list || !flat || !bins || !target || !params)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  if (!flat->record_count)
-    return BL_SUCCESS;
-
-  if (!target->texture || !target->uav_heap)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  if (params->fill_rule != BL_FILL_RULE_NON_ZERO && params->fill_rule != BL_FILL_RULE_EVEN_ODD)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  if (!bl_d3d12_comp_op_supported(params->comp_op))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-
-  // The passes cover the tile box the binning pass used (Task 6.9a), which must lie inside the target's tile grid.
-  const uint32_t grid_x = (target->width + BL_D3D12_BINNING_TILE_SIZE - 1u) / BL_D3D12_BINNING_TILE_SIZE;
-  const uint32_t grid_y = (target->height + BL_D3D12_BINNING_TILE_SIZE - 1u) / BL_D3D12_BINNING_TILE_SIZE;
-  const uint32_t tiles_x = bins->tiles_x;
-  const uint32_t tiles_y = bins->tiles_y;
-  if (!tiles_x || !tiles_y || uint64_t(bins->tile_x0) + tiles_x > grid_x || uint64_t(bins->tile_y0) + tiles_y > grid_y ||
-      !bins->entry_capacity || !flat->capacity)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  const uint64_t tile_count = uint64_t(tiles_x) * tiles_y;
-  if (tile_count > uint64_t(kMaxGroupsPerDispatch) * kClearGroupSize)
-    return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  uint32_t clip_x0 = 0, clip_y0 = 0, clip_x1 = target->width, clip_y1 = target->height;
-  if (params->clip_x1 != 0 || params->clip_y1 != 0 || params->clip_x0 != 0 || params->clip_y0 != 0) {
-    clip_x0 = params->clip_x0;
-    clip_y0 = params->clip_y0;
-    clip_x1 = params->clip_x1 < clip_x1 ? params->clip_x1 : clip_x1;
-    clip_y1 = params->clip_y1 < clip_y1 ? params->clip_y1 : clip_y1;
-    if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1)
-      return BL_SUCCESS; // Nothing can be visible.
-  }
-
-  // Source parameters (and the pixels of an image source) go to the upload ring. Like the backdrop they are allocated
-  // before the first command is recorded.
-  BLD3D12TransientBlock source_block, image_block;
-  BL_PROPAGATE(bl_d3d12_raster_upload_source(mem, params, &source_block, &image_block));
-  const bool has_image = params->image || params->gradient;
-
-  BLD3D12TransientBlock backdrop;
-  BL_PROPAGATE(bl_d3d12_transient_alloc_scratch(mem, &backdrop, tile_count * sizeof(uint32_t), 0));
-
-  // Bit 0: no destination alpha, bits 8..15: alpha multiplied into the coverage mask.
-  const uint32_t flags = (target->format == BL_FORMAT_XRGB32 ? 1u : 0u) | ((params->alpha > 255u ? 255u : params->alpha) << 8);
-  uint32_t constants[kRootConstantCount] = {
-    tiles_x, tiles_y, target->width, target->height,
-    flat->capacity, bins->entry_capacity,
-    params->fill_rule, params->comp_op, params->color, flags,
-    0u, uint32_t(tile_count),
-    clip_x0, clip_y0, clip_x1, clip_y1,
-    bins->tile_x0, bins->tile_y0
-  };
-
-  ID3D12Resource* scratch = mem->scratch.resource.Get();
-  const D3D12_RESOURCE_BARRIER scratch_barrier = uav_barrier(scratch);
-  const D3D12_RESOURCE_BARRIER target_barrier = uav_barrier(target->texture.Get());
-
-  ID3D12DescriptorHeap* heaps[] = { target->uav_heap.Get() };
-  list->SetDescriptorHeaps(1, heaps);
-  list->SetComputeRootSignature(pipeline->root_signature.Get());
-  list->SetComputeRoot32BitConstants(kRootConstants, kRootConstantCount, constants, 0);
-  list->SetComputeRootUnorderedAccessView(kRootSegments, flat->segments.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootSegmentCounter, flat->counter.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootTileOffsets, bins->tile_offsets.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootTileCounts, bins->tile_counts.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootEntries, bins->entries.gpu_address);
-  list->SetComputeRootUnorderedAccessView(kRootBackdrop, backdrop.gpu_address);
-  list->SetComputeRootConstantBufferView(kRootSource, source_block.gpu_address);
-  list->SetComputeRootShaderResourceView(kRootImage, has_image ? image_block.gpu_address : source_block.gpu_address);
-  list->SetComputeRootDescriptorTable(kRootTarget, target->uav_heap->GetGPUDescriptorHandleForHeapStart());
-
-  // The binning pass ended with a UAV barrier on the scratch buffer, so its output is visible here.
-  list->SetPipelineState(pipeline->clear.Get());
-  list->Dispatch(uint32_t((tile_count + kClearGroupSize - 1u) / kClearGroupSize), 1, 1);
-  list->ResourceBarrier(1, &scratch_barrier);
-
-  list->SetPipelineState(pipeline->delta.Get());
-  const uint32_t total_groups = (flat->capacity + BL_D3D12_RASTER_DELTA_GROUP_SIZE - 1u) / BL_D3D12_RASTER_DELTA_GROUP_SIZE;
-  for (uint32_t group = 0; group < total_groups; group += kMaxGroupsPerDispatch) {
-    const uint32_t groups = total_groups - group < kMaxGroupsPerDispatch ? total_groups - group : kMaxGroupsPerDispatch;
-    list->SetComputeRoot32BitConstant(kRootConstants, group * BL_D3D12_RASTER_DELTA_GROUP_SIZE, kRootConstantBaseIndex);
-    list->Dispatch(groups, 1, 1);
-  }
-  list->ResourceBarrier(1, &scratch_barrier);
-
-  list->SetPipelineState(pipeline->scan.Get());
-  list->Dispatch(tiles_y, 1, 1);
-  list->ResourceBarrier(1, &scratch_barrier);
-
-  list->SetPipelineState(pipeline->raster.Get());
-  list->Dispatch(tiles_x, tiles_y, 1);
-  list->ResourceBarrier(1, &scratch_barrier);
-  list->ResourceBarrier(1, &target_barrier);
-
-  return BL_SUCCESS;
-}
+// bl::D3D12Engine - Raster - Style Record
+// =======================================
 
 BLResult bl_d3d12_raster_upload_source(
   BLD3D12TransientMemory* mem,
+  BLD3D12ImageCache* cache,
   const BLD3D12RasterParams* params,
   BLD3D12TransientBlock* source_block_out,
   BLD3D12TransientBlock* image_block_out) noexcept {
@@ -268,7 +94,15 @@ BLResult bl_d3d12_raster_upload_source(
   if (image) {
     if (!image->pixels || !image->width || !image->height)
       return bl_make_error(BL_ERROR_INVALID_VALUE);
-    if ((image->format != BL_FORMAT_PRGB32 && image->format != BL_FORMAT_XRGB32) || image->extend > BL_EXTEND_MODE_COMPLEX_MAX_VALUE || image->filter > 1u)
+    if (!image_format_supported(image->format) || image->extend > BL_EXTEND_MODE_COMPLEX_MAX_VALUE || image->filter > 1u)
+      return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+  }
+
+  const BLD3D12ImageSource* mask = params->mask;
+  if (mask) {
+    if (!mask->pixels || !mask->width || !mask->height || mask->width > 0xFFFFu || mask->height > 0xFFFFu)
+      return bl_make_error(BL_ERROR_INVALID_VALUE);
+    if (mask->format != BL_FORMAT_A8)
       return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
   }
 
@@ -283,24 +117,28 @@ BLResult bl_d3d12_raster_upload_source(
   BL_PROPAGATE(bl_d3d12_transient_alloc_upload(mem, &source_block, kSourceBlockSize, 256u));
 
   BLD3D12TransientBlock image_block {};
+  bool image_in_cache = false;
+  uint32_t image_offset = 0;
   if (image) {
-    const uint64_t image_size = uint64_t(image->width) * image->height * 4u;
-    BL_PROPAGATE(bl_d3d12_transient_alloc_upload(mem, &image_block, image_size, 256u));
-
-    const uint8_t* src_row = static_cast<const uint8_t*>(image->pixels);
-    uint8_t* dst_row = static_cast<uint8_t*>(image_block.cpu_ptr);
-    for (uint32_t y = 0; y < image->height; y++) {
-      memcpy(dst_row, src_row, size_t(image->width) * 4u);
-      src_row += image->stride;
-      dst_row += size_t(image->width) * 4u;
-    }
+    // Pixels drawn before are read from the image cache in video memory (Task 6.11); the others are uploaded and, when
+    // they repeat, copied into the cache for the next draws.
+    BL_PROPAGATE(place_pixels(mem, cache, image, &image_block, &image_offset, &image_in_cache));
   }
   else if (gradient) {
-    // The gradient table goes to the same SRV as the pixels of an image.
+    // The gradient table is read like the pixels of an image.
     const uint64_t lut_bytes = uint64_t(gradient->lut_size) * (gradient->dither ? 8u : 4u);
     BL_PROPAGATE(bl_d3d12_transient_alloc_upload(mem, &image_block, lut_bytes, 256u));
     memcpy(image_block.cpu_ptr, gradient->lut, size_t(lut_bytes));
+    image_offset = uint32_t(image_block.offset);
   }
+
+  // The mask of a `fill_mask()` draw (Task 6.15) is placed like image pixels. Its upload block isn't returned: like
+  // the image's, it belongs to the batch's memory.
+  BLD3D12TransientBlock mask_block {};
+  bool mask_in_cache = false;
+  uint32_t mask_offset = 0;
+  if (mask)
+    BL_PROPAGATE(place_pixels(mem, cache, mask, &mask_block, &mask_offset, &mask_in_cache));
 
   {
     uint32_t* u = static_cast<uint32_t*>(source_block.cpu_ptr);
@@ -326,7 +164,9 @@ BLResult bl_d3d12_raster_upload_source(
       u[0] = kSourceKindImage;
       u[1] = image->width;
       u[2] = image->height;
-      u[3] = image->format == BL_FORMAT_XRGB32 ? 1u : 0u;
+      // Bit 0: XRGB32, bit 1: the pixels are in the image cache (`g_image_cache`), not in the upload ring, bit 2: A8
+      // (one byte per texel, read as premultiplied white, Task 6.15).
+      u[3] = (image->format == BL_FORMAT_XRGB32 ? 1u : 0u) | (image_in_cache ? 2u : 0u) | (image->format == BL_FORMAT_A8 ? 4u : 0u);
       u[4] = image->extend;
       u[5] = image->filter;
       for (uint32_t i = 0; i < 6; i++)
@@ -335,9 +175,15 @@ BLResult bl_d3d12_raster_upload_source(
     else {
       u[0] = kSourceKindSolid;
     }
-    // Byte offset of the pixels / table in the upload ring: merged draws (Task 6.9b) read them from the whole ring,
-    // the per-draw raster pass binds the block itself and ignores this dword.
-    u[kSourceImageBase] = uint32_t(image_block.offset);
+    u[kSourceImageBase] = image_offset;
+
+    if (mask) {
+      u[kSourceMask + 0] = mask_offset;
+      u[kSourceMask + 1] = mask->width | (mask->height << 16);
+      u[kSourceMask + 2] = uint32_t(params->mask_x);
+      u[kSourceMask + 3] = uint32_t(params->mask_y);
+      u[kSourceMask + 4] = mask_in_cache ? 2u : 0u;
+    }
   }
 
   *source_block_out = source_block;

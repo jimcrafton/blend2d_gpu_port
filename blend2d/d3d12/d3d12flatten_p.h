@@ -17,7 +17,10 @@
 //! \addtogroup blend2d_d3d12_impl
 //! \{
 
-//! Curve record types consumed by `flatten.hlsl`.
+// Curve records: the host converts a path into one record per line, quad or cubic (every open subpath closed
+// implicitly, as a fill requires); the `flatten` step of merged.hlsl subdivides them on the GPU (flattencommon.hlsl).
+
+//! Curve record types consumed by the flatten step.
 enum BLD3D12FlattenRecordType : uint32_t {
   BL_D3D12_FLATTEN_RECORD_LINE = 0,
   BL_D3D12_FLATTEN_RECORD_QUAD = 1,
@@ -30,70 +33,51 @@ static constexpr uint32_t BL_D3D12_FLATTEN_RECORD_SIZE = 36u;
 //! Size of an output segment (two float2 points) in bytes.
 static constexpr uint32_t BL_D3D12_FLATTEN_SEGMENT_SIZE = 16u;
 
-//! Number of threads (curves) per thread group of `flatten.hlsl`.
-static constexpr uint32_t BL_D3D12_FLATTEN_GROUP_SIZE = 64u;
-
 //! Maximum number of segments a single curve is subdivided to (the error bound is not guaranteed beyond it).
 static constexpr uint32_t BL_D3D12_FLATTEN_MAX_SUBDIVISIONS = 256u;
 
-//! Root signature and pipelines of the flatten pass.
-struct BLD3D12FlattenPipeline {
-  Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature;
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> flatten;
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> clear;
-
-  void reset() noexcept {
-    clear.Reset();
-    flatten.Reset();
-    root_signature.Reset();
-  }
+//! What the GPU will make of a path's records, computed while they are written (Task 6.9c: one walk over the path
+//! instead of a separate one for the bounds). Both come from the float points of the records, which the GPU uses.
+struct BLD3D12FlattenBounds {
+  //! Upper bound of the segments the flatten step emits: one per line, and per curve Wang's count (the same formula as
+  //! `segment_count()` in flattencommon.hlsl, evaluated in double) plus one for the float rounding of the shader.
+  uint64_t segments;
+  //! Sum of `|dx| + |dy|` over the lines and the edges of the curves' control polygons. Bezier curves are variation
+  //! diminishing, so the segments of a curve never move further than its control polygon: the sum bounds the
+  //! `|dx| + |dy|` sum of all segments (which bounds their bin entries, see `bin_entry_capacity()` in
+  //! d3d12context.cpp).
+  double variation;
 };
 
-//! Output of the flatten pass, located in the transient scratch buffer.
-struct BLD3D12FlattenOutput {
-  //! Segments (`float4`: a.xy, b.xy), `capacity` entries.
-  BLD3D12TransientBlock segments;
-  //! One `uint32_t`: number of segments the dispatch tried to emit, it exceeds `capacity` on overflow.
-  BLD3D12TransientBlock counter;
-  //! Number of segments that fit into `segments`.
-  uint32_t capacity;
-  //! Number of curve records that were uploaded (zero means nothing was recorded).
-  uint32_t record_count;
-};
-
-//! Creates the root signature and the pipelines, the device must outlive `self`.
-BL_HIDDEN BLResult bl_d3d12_flatten_pipeline_init(BLD3D12FlattenPipeline* self, BLD3D12Device* device) noexcept;
-
-//! Converts `path` into curve records (see `bl_d3d12_flatten_path()`) written to the upload ring of `mem`.
-//! `records` receives the block, `count` the number of records (zero for an empty path, then nothing is allocated).
-//! Returns `BL_ERROR_INVALID_GEOMETRY` for malformed or non-finite path data and `BL_ERROR_NOT_IMPLEMENTED` for conics.
+//! Converts `path` into curve records written to the upload ring of `mem` (no subdivision happens on the CPU).
+//! `records` receives the block, `count` the number of records (zero for an empty path, then nothing is allocated),
+//! `bounds` the bounds of the GPU work for `tolerance` (the flatten tolerance the records are drawn with).
+//! Returns `BL_ERROR_INVALID_GEOMETRY` for malformed or non-finite path data. A conic (`[CONIC, WEIGHT, ON]`) becomes
+//! the quad record of its points with the weight ignored, like the CPU's edge builder (Task 6.13).
 BL_HIDDEN BLResult bl_d3d12_flatten_upload_records(
   BLD3D12TransientMemory* mem,
   const BLPathView* path,
+  float tolerance,
   BLD3D12TransientBlock* records,
-  uint32_t* count) noexcept;
+  uint32_t* count,
+  BLD3D12FlattenBounds* bounds) noexcept;
 
-//! Records the flatten pass of `path` into the open command list `list`.
+//! Like `bl_d3d12_flatten_upload_records()`, but writes the records to host memory `dst` (room for `capacity` records;
+//! `BL_ERROR_OUT_OF_MEMORY` when the path might need more, `path->size + 1` records are required) for the glyph
+//! cache (Task 6.10), which copies them into the upload ring later with a translation added.
 //!
-//! The CPU only converts the path into curve records (one per line, quad or cubic, with every open subpath closed
-//! implicitly as a fill requires), no subdivision happens on the CPU. Records are staged in the upload ring, the
-//! segments and the counter are allocated from the scratch ring of `mem`. A UAV barrier on the scratch buffer is
-//! recorded at the end, so later passes can read the output.
-//!
-//! The caller submits `list` and calls `bl_d3d12_transient_end_frame()`. After execution the counter holds the number
-//! of produced segments, the caller must treat a counter above `output->capacity` as `BL_ERROR_OUT_OF_MEMORY`.
-//! Segments are not stored in path order.
-//!
-//! Returns `BL_ERROR_INVALID_GEOMETRY` for malformed or non-finite path data and `BL_ERROR_NOT_IMPLEMENTED` for conic
-//! segments. An empty path succeeds with `record_count == 0` and records nothing.
-BL_HIDDEN BLResult bl_d3d12_flatten_path(
-  const BLD3D12FlattenPipeline* pipeline,
-  BLD3D12TransientMemory* mem,
-  ID3D12GraphicsCommandList* list,
+//! `margin` is added to every second difference before the segment bound of a curve is computed, so that the bound
+//! also holds for the records once translated: the translated float points differ from the cached ones by rounding,
+//! which changes a second difference by at most `margin` (see d3d12glyphcache_p.h). The variation needs no margin,
+//! its rounding is covered by the bin entry bound's slack.
+BL_HIDDEN BLResult bl_d3d12_flatten_build_records(
   const BLPathView* path,
   float tolerance,
-  uint32_t max_segments,
-  BLD3D12FlattenOutput* output) noexcept;
+  double margin,
+  void* dst,
+  uint32_t capacity,
+  uint32_t* count,
+  BLD3D12FlattenBounds* bounds) noexcept;
 
 //! \}
 //! \endcond

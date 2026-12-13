@@ -1,0 +1,8 @@
+workload,fine_exit_at_start_ms,fine_box_loop_only_ms
+rects-aligned,0.0194,0.6006
+circles-small,0.0345,1.1479
+glyph-paths,0.0259,0.6343
+buttons,0.0186,0.5415
+text-labels,0.0120,0.3624
+ui-frame,0.0083,0.2767
+large-paths,0.0068,0.0619

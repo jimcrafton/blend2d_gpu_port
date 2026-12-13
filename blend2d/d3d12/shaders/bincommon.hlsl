@@ -1,6 +1,9 @@
-// Shared tile walk of the binning pass (Task 6.9b): included by binning.hlsl (one draw per dispatch) and merged.hlsl
-// (all draws of a batch), so both visit exactly the same tiles. Moved here from binning.hlsl unchanged, the grid box
-// is a parameter instead of root constants.
+// Tile walk of the binning (Task 3.2), used by the `segment_pass` (count) and `bin_fill` steps of merged.hlsl, so both
+// visit exactly the same tiles. Written for the per-draw binning.hlsl, moved here unchanged in Task 6.9b (the grid box
+// is a parameter instead of root constants) and kept when binning.hlsl was removed (Task 6.9b-3).
+//
+// Overflow: counts and the total keep counting, entries past the capacity are not stored; the host maps total >
+// capacity to an out of memory error.
 //
 // The includer defines, before including this file:
 //   void bin_visit(uint segment_index, uint tile_base, uint local_tile, bool fill)
@@ -8,7 +11,7 @@
 //
 // Rules of the walk (count and fill always visit the same tiles):
 //   - Rows are the 16 pixel bands the segment touches. Tiles are CLOSED boxes: a segment that ends exactly on a band
-//     border is listed in the next band too (Task 3.3: raster.hlsl needs the tile that a segment enters or touches
+//     border is listed in the next band too (Task 3.3: the fine pass needs the tile that a segment enters or touches
 //     exactly at its top-left corner, see docs/design-notes-task-3.3.md).
 //   - Inside a band the x range of the segment clipped to that band is covered: [floor(xmin / 16), floor(xmax / 16)],
 //     so a segment that ends exactly on a column border is listed in the next column too.

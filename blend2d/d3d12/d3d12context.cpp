@@ -34,19 +34,6 @@ static BLContextVirt d3d12_impl_virt;
 //! Used by `save()` for states that were saved without a cookie.
 static constexpr uint64_t kNoStateId = ~uint64_t(0);
 
-// bl::D3D12Engine - ContextImpl - Not Implemented
-// ===============================================
-
-// Entries that have no D3D12 implementation yet (text and masks are planned work, see plan.md). The stubs are templates so that a single definition covers every signature in `BLContextVirt`.
-BL_DIAGNOSTIC_PUSH(BL_DIAGNOSTIC_NO_UNUSED_PARAMETERS)
-
-template<typename... Args>
-static BLResult BL_CDECL not_implemented_impl(BLContextImpl* impl, Args...) noexcept {
-  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-}
-
-BL_DIAGNOSTIC_POP
-
 // bl::D3D12Engine - ContextImpl - Utilities
 // =========================================
 
@@ -285,7 +272,7 @@ static bool is_pixel_aligned(const BLMatrix2D& m) noexcept {
 //! Prepares `out` to sample `area` of `image`, `forward` maps image pixels (relative to `area`) to device pixels.
 //!
 //! Sets `nop` when nothing can be drawn (empty area, singular matrix). Returns `BL_ERROR_NOT_IMPLEMENTED` for what the
-//! shader can't do yet: formats other than PRGB32 / XRGB32 (and bicubic quality, which Blend2D doesn't have yet).
+//! shader can't do yet: formats other than PRGB32 / XRGB32 / A8 (and bicubic quality, which Blend2D doesn't have yet).
 static BLResult make_image_source(const BLD3D12ContextImpl* ci, Source* out, const BLImageCore* image, const BLRectI& area, BLExtendMode extend, const BLMatrix2D& forward, bool* nop) noexcept {
   *nop = true;
 
@@ -300,7 +287,8 @@ static BLResult make_image_source(const BLD3D12ContextImpl* ci, Source* out, con
   if (area.x < 0 || area.y < 0 || int64_t(area.x) + area.w > data.size.w || int64_t(area.y) + area.h > data.size.h)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
-  if (data.format != BL_FORMAT_PRGB32 && data.format != BL_FORMAT_XRGB32)
+  // A8 images (Task 6.15) are read as premultiplied white, like the CPU.
+  if (data.format != BL_FORMAT_PRGB32 && data.format != BL_FORMAT_XRGB32 && data.format != BL_FORMAT_A8)
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   if (uint32_t(extend) > BL_EXTEND_MODE_COMPLEX_MAX_VALUE)
@@ -334,7 +322,7 @@ static BLResult make_image_source(const BLD3D12ContextImpl* ci, Source* out, con
 
   bl_image_assign_weak(&out->image, image);
   out->is_image = true;
-  out->desc.pixels = static_cast<const uint8_t*>(data.pixel_data) + intptr_t(area.y) * data.stride + size_t(area.x) * 4u;
+  out->desc.pixels = static_cast<const uint8_t*>(data.pixel_data) + intptr_t(area.y) * data.stride + size_t(area.x) * bl_d3d12_bytes_per_pixel(data.format);
   out->desc.stride = size_t(data.stride);
   out->desc.width = uint32_t(area.w);
   out->desc.height = uint32_t(area.h);
@@ -347,6 +335,7 @@ static BLResult make_image_source(const BLD3D12ContextImpl* ci, Source* out, con
   out->desc.m[3] = float(inv.m11);
   out->desc.m[4] = float(inv.m20);
   out->desc.m[5] = float(inv.m21);
+  out->desc.identity = image->_d.impl;
   *nop = false;
   return BL_SUCCESS;
 }
@@ -417,6 +406,7 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
   g.lut = lut->data();
   g.lut_size = lut_size;
   g.dither = dither ? 1u : 0u;
+  g.opaque = info.format == uint8_t(bl::FormatExt::kFRGB32) ? 1u : 0u;
   g.extend = uint32_t(extend_mode);
   g.maxi = extend_mode == BL_EXTEND_MODE_REFLECT ? lut_size * 2u - 1u : lut_size - 1u;
   g.rori = extend_mode == BL_EXTEND_MODE_REFLECT ? g.maxi : 0u;
@@ -547,10 +537,22 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
   return BL_SUCCESS;
 }
 
+//! True when the clip box is empty and no draw can change a pixel. Every draw checks it before its geometry work
+//! (Task 6.9c), like the no-op flags of the raster context: a repaint of one list row of a UI shaped, outlined and
+//! flattened ~120 labels of the other rows just to find their draws clipped away.
+static BL_INLINE bool clip_is_empty(const BLD3D12ContextImpl* ci) noexcept {
+  return ci->clip_box.x0 >= ci->clip_box.x1 || ci->clip_box.y0 >= ci->clip_box.y1;
+}
+
 //! Resolves the source of an operation. The style alpha is not applied here, it is a draw parameter.
 //!
-//! Sets `nop` when the operation draws nothing (disabled style).
+//! Sets `nop` when the operation draws nothing (disabled style, or an empty clip box).
 static BLResult resolve_style(const BLD3D12ContextImpl* ci, uint32_t slot, Source* out, bool* nop) noexcept {
+  if (clip_is_empty(ci)) {
+    *nop = true;
+    return BL_SUCCESS;
+  }
+
   BLObjectType type = BLObjectType(ci->internal_state.style_type[slot]);
   if (type == BL_OBJECT_TYPE_PATTERN)
     return make_pattern_source(ci, out, &ci->style[slot].pattern, ci->style[slot].transform_mode, nop);
@@ -567,13 +569,18 @@ static BLResult resolve_style(const BLD3D12ContextImpl* ci, uint32_t slot, Sourc
   return BL_SUCCESS;
 }
 
-static BLResult resolve_style(const BLD3D12ContextImpl*, uint32_t, Source* out, bool* nop, uint32_t rgba32) noexcept {
-  *nop = false;
+static BLResult resolve_style(const BLD3D12ContextImpl* ci, uint32_t, Source* out, bool* nop, uint32_t rgba32) noexcept {
+  *nop = clip_is_empty(ci);
   out->color = premultiply_argb32(rgba32);
   return BL_SUCCESS;
 }
 
 static BLResult resolve_style(const BLD3D12ContextImpl* ci, uint32_t, Source* out, bool* nop, const BLObjectCore* style) noexcept {
+  if (clip_is_empty(ci)) {
+    *nop = true;
+    return BL_SUCCESS;
+  }
+
   BLObjectType type = style->_d.get_type();
   BLD3D12Style solid;
 
@@ -613,37 +620,14 @@ static BLResult resolve_style(const BLD3D12ContextImpl* ci, uint32_t, Source* ou
 // bl::D3D12Engine - ContextImpl - Draw
 // ====================================
 
-//! Segments the flatten pass splits a curve into, plus one: the same Wang's formula as `segment_count()` in
-//! flatten.hlsl (`n = ceil(sqrt(k * M / tolerance))`, k = 1/4 for quads and 3/4 for cubics, M = the largest second
-//! difference of the control polygon), evaluated in double. The shader evaluates it in float, the extra segment covers
-//! the rounding difference at a boundary. Never more than the shader's limit (+1).
-static uint64_t curve_segment_bound(double k, double m, double tolerance) noexcept {
-  const double n = Math::ceil(Math::sqrt(k * m / tolerance));
-  if (!(n < double(BL_D3D12_FLATTEN_MAX_SUBDIVISIONS)))
-    return BL_D3D12_FLATTEN_MAX_SUBDIVISIONS + 1u;
-  return uint64_t(n < 1.0 ? 1.0 : n) + 1u;
-}
-
-static double second_difference(const BLPoint& a, const BLPoint& b, const BLPoint& c) noexcept {
-  const double x = a.x - 2.0 * b.x + c.x;
-  const double y = a.y - 2.0 * b.y + c.y;
-  return Math::sqrt(x * x + y * y);
-}
-
-//! Upper bound of the segments the flatten pass emits for `view` with `tolerance`: one per line and per implicit or
-//! explicit closing line, and per curve the count of `curve_segment_bound()`. Never smaller than the real count, so
-//! the capacity can't overflow. (Before Task 6.7 every curve reserved the 256 segment limit, which made a line of
-//! text reserve ~128k segments.)
-//!
-//! `bbox` receives the bounding box of the vertices (the curves are inside their control polygons), empty when the
-//! path has no finite vertex.
-static uint32_t segment_bound(const BLPathView& view, double tolerance, BLBox* bbox) noexcept {
+//! Bounding box of the vertices of `view` (the curves are inside their control polygons), empty when the path has no
+//! finite vertex. It decides whether a draw is visible at all, before its records are written (the segment bound is
+//! computed while they are written, see `bl_d3d12_flatten_upload_records()`; before Task 6.9c it was a second walk
+//! over the path here).
+static BLBox path_bbox(const BLPathView& view) noexcept {
   const uint8_t* cmd = view.command_data;
   const BLPoint* vtx = view.vertex_data;
   const size_t n = view.size;
-
-  // The shader gets the tolerance as a float.
-  tolerance = double(float(tolerance));
 
   double x0 = Math::inf<double>(), y0 = Math::inf<double>();
   double x1 = -Math::inf<double>(), y1 = -Math::inf<double>();
@@ -655,60 +639,7 @@ static uint32_t segment_bound(const BLPathView& view, double tolerance, BLBox* b
       y1 = bl_max(y1, vtx[i].y);
     }
   }
-  *bbox = BLBox(x0, y0, x1, y1);
-
-  uint64_t bound = 0;
-  BLPoint cur {};
-  BLPoint start {};
-  for (size_t i = 0; i < n; i++) {
-    switch (cmd[i]) {
-      case BL_PATH_CMD_MOVE:
-        // Also covers the implicit close of the previous subpath.
-        bound += 1;
-        cur = vtx[i];
-        start = cur;
-        break;
-
-      case BL_PATH_CMD_QUAD:
-        if (i + 1 < n) {
-          bound += curve_segment_bound(0.25, second_difference(cur, vtx[i], vtx[i + 1]), tolerance);
-          cur = vtx[i + 1];
-          i += 1;
-        }
-        else {
-          bound += BL_D3D12_FLATTEN_MAX_SUBDIVISIONS;
-        }
-        break;
-
-      case BL_PATH_CMD_CUBIC:
-        if (i + 2 < n) {
-          const double m = bl_max(second_difference(cur, vtx[i], vtx[i + 1]), second_difference(vtx[i], vtx[i + 1], vtx[i + 2]));
-          bound += curve_segment_bound(0.75, m, tolerance);
-          cur = vtx[i + 2];
-          i += 2;
-        }
-        else {
-          bound += BL_D3D12_FLATTEN_MAX_SUBDIVISIONS;
-        }
-        break;
-
-      case BL_PATH_CMD_CLOSE:
-        bound += 1;
-        cur = start;
-        break;
-
-      case BL_PATH_CMD_WEIGHT:
-        break;
-
-      default:
-        bound += 1;
-        cur = vtx[i];
-        break;
-    }
-    if (bound >= BL_D3D12_CONTEXT_MAX_SEGMENTS)
-      return BL_D3D12_CONTEXT_MAX_SEGMENTS;
-  }
-  return bound ? uint32_t(bound) : 1u;
+  return BLBox(x0, y0, x1, y1);
 }
 
 // bl::D3D12Engine - ContextImpl - Batches
@@ -759,25 +690,81 @@ static bool draw_tile_box(const BLD3D12ContextImpl* ci, const BLBox& bbox, BLD3D
   return true;
 }
 
-//! Capacity of the bin entries of a draw with `segments` segments binned into `box`: a segment touches at most
-//! `2 * (tiles_x + tiles_y) + 4` tiles of it (closed tiles count a segment through a corner in four of them), so a
-//! small path doesn't reserve the 32MB that `BL_D3D12_CONTEXT_MAX_BIN_ENTRIES` stands for and many draws fit in a
-//! batch. Overflow of the (capped) estimate is still detected by the counter check. (Task 6.7 limited this to the
-//! path's bounding box; since 6.9a the binning grid itself is that box.)
-static uint32_t bin_entry_capacity(uint32_t segments, const BLD3D12TileBox& box) noexcept {
+//! Capacity of the bin entries of a draw with `segments` segments and the `variation` of its records (see
+//! `BLD3D12FlattenBounds`) binned into `box`. The smaller of two bounds, both never below the real count:
+//!
+//!   * Per tile walked (Task 6.9c): the walk of bincommon.hlsl lists a segment from a to b in fewer than
+//!     `|dx| / 16 + |dy| / 16 + 3` tiles. Its rows are fewer than `|dy| / 16 + 2`; inside them the column ranges join
+//!     up (the x where a row ends is the x where the next one starts, the same float expression), so the column steps
+//!     of all rows add up to fewer than `|dx| / 16 + 1`. The segments' `|dx| + |dy|` sum is at most `variation` (plus
+//!     the float error of the evaluated points, which the fourth entry per segment covers many times over).
+//!   * Per segment: at most `2 * (tiles_x + tiles_y) + 4` tiles of the box. This was the only bound before 6.9c and
+//!     made long curves reserve ~100x what they used (text-paragraph: 26.5M entries for 0.15M, 129 MB of scratch).
+//!
+//! Capped at `BL_D3D12_CONTEXT_MAX_BIN_ENTRIES`; an overflow of the cap is detected by the counter check.
+static uint32_t bin_entry_capacity(uint32_t segments, double variation, const BLD3D12TileBox& box) noexcept {
   const uint64_t tiles_x = box.x1 - box.x0;
   const uint64_t tiles_y = box.y1 - box.y0;
-  const uint64_t bound = uint64_t(segments) * (2u * (tiles_x + tiles_y) + 4u);
-  return bound < BL_D3D12_CONTEXT_MAX_BIN_ENTRIES ? uint32_t(bound) : BL_D3D12_CONTEXT_MAX_BIN_ENTRIES;
+  const double cap = double(BL_D3D12_CONTEXT_MAX_BIN_ENTRIES);
+
+  const double walked = 4.0 * double(segments) + Math::ceil(variation / double(BL_D3D12_BINNING_TILE_SIZE));
+  const double per_segment = double(segments) * double(2u * (tiles_x + tiles_y) + 4u);
+  const double bound = bl_min(walked, per_segment);
+  return bound < cap ? uint32_t(bound) : BL_D3D12_CONTEXT_MAX_BIN_ENTRIES;
 }
 
-//! Records the passes of one draw into the open batch (no-op for an empty path).
-static BLResult record_draw(BLD3D12ContextImpl* ci, const BLPathView& view, uint32_t fill_rule, uint32_t comp_op, const Source& src, uint32_t slot) noexcept {
-  BLD3D12SurfaceImpl* sf = ci->surface;
-  ID3D12GraphicsCommandList* list = sf->list.Get();
+// A single draw must never exceed the limits of a group except for its record count (see d3d12merge_p.h).
+static_assert(BL_D3D12_CONTEXT_MAX_SEGMENTS <= BL_D3D12_MERGE_MAX_SEGMENTS, "A draw's segment bound must fit a group");
+static_assert(BL_D3D12_CONTEXT_MAX_BIN_ENTRIES <= BL_D3D12_MERGE_MAX_ENTRIES, "A draw's entry bound must fit a group");
+static_assert((16384u / BL_D3D12_BINNING_TILE_SIZE) * (16384u / BL_D3D12_BINNING_TILE_SIZE) <= BL_D3D12_MERGE_MAX_DRAW_TILES, "A tile box of the largest target must fit a group");
+static_assert(16384u / BL_D3D12_BINNING_TILE_SIZE <= BL_D3D12_MERGE_MAX_ROWS, "A tile box of the largest target must fit a group");
 
-  BLD3D12FlattenOutput flat {};
-  BLD3D12BinningOutput bins {};
+//! Geometry of a draw: a path in device space. Its records and bounds are computed while they are uploaded.
+struct PathGeometry {
+  const BLPathView& view;
+
+  BL_INLINE bool is_empty() const noexcept { return view.size == 0; }
+  BL_INLINE BLBox bbox() const noexcept { return path_bbox(view); }
+
+  BL_INLINE BLResult upload(BLD3D12SurfaceImpl* sf, float tolerance, BLD3D12TransientBlock* records, uint32_t* count, BLD3D12FlattenBounds* bounds) const noexcept {
+    return bl_d3d12_flatten_upload_records(&sf->transient, &view, tolerance, records, count, bounds);
+  }
+};
+
+//! Geometry of a draw: a glyph run prepared by the glyph cache (Task 6.10). Its box and bounds are known; uploading
+//! copies the cached records with every glyph's translation added.
+struct GlyphRunGeometry {
+  const BLD3D12GlyphRunPrepared& prepared;
+  const BLFontCore* font;
+  const BLGlyphRun* glyph_run;
+  const BLMatrix2D& transform;
+
+  BL_INLINE bool is_empty() const noexcept { return prepared.record_count == 0; }
+  BL_INLINE BLBox bbox() const noexcept { return prepared.bbox; }
+
+  BL_INLINE BLResult upload(BLD3D12SurfaceImpl* sf, float tolerance, BLD3D12TransientBlock* records, uint32_t* count, BLD3D12FlattenBounds* bounds) const noexcept {
+    bl_unused(tolerance); // The run was prepared with the same tolerance (part of the cache key).
+    *count = 0;
+    BL_PROPAGATE(bl_d3d12_glyph_cache_upload(&sf->glyph_cache, &prepared, font, glyph_run, &transform, &sf->transient, records));
+    *count = prepared.record_count;
+    *bounds = prepared.bounds;
+    return BL_SUCCESS;
+  }
+};
+
+//! The mask of a `fill_mask()` draw (Task 6.15): the A8 bytes of its visible part and the target pixel of the first.
+struct MaskSource {
+  BLD3D12ImageSource desc {};
+  int32_t x = 0;
+  int32_t y = 0;
+};
+
+//! Adds one draw to the open batch's group (no-op for an empty path or a draw outside the clip). The group's passes
+//! are recorded when it is closed (Task 6.9b).
+template<typename Geometry>
+static BLResult record_draw(BLD3D12ContextImpl* ci, const Geometry& geometry, uint32_t fill_rule, uint32_t comp_op, const Source& src, uint32_t slot, const MaskSource* mask) noexcept {
+  BLD3D12SurfaceImpl* sf = ci->surface;
+
   uint32_t alpha = 255u;
   if (slot == kGlobalAlphaSlot)
     alpha = quantize_alpha(ci->internal_state.global_alpha);
@@ -791,63 +778,44 @@ static BLResult record_draw(BLD3D12ContextImpl* ci, const BLPathView& view, uint
   params.clip_y0 = uint32_t(ci->clip_box.y0);
   params.clip_x1 = uint32_t(ci->clip_box.x1);
   params.clip_y1 = uint32_t(ci->clip_box.y1);
+  params.clip_frac = ci->clip_frac;
+  if (mask) {
+    params.mask = &mask->desc;
+    params.mask_x = mask->x;
+    params.mask_y = mask->y;
+  }
   float tolerance = float(ci->internal_state.approximation_options.flatten_tolerance);
 
-  BLBox bbox;
-  const uint32_t segments = segment_bound(view, double(tolerance), &bbox);
-
   BLD3D12TileBox box;
-  if (!draw_tile_box(ci, bbox, &box))
+  if (!draw_tile_box(ci, geometry.bbox(), &box))
     return BL_SUCCESS; // Nothing of the draw is inside the clip.
 
-  const uint32_t entry_capacity = bin_entry_capacity(segments, box);
+  // The records go to the upload ring first, with the bounds of the draw.
+  BLD3D12TransientBlock records;
+  uint32_t record_count = 0;
+  BLD3D12FlattenBounds bounds;
+  BL_PROPAGATE(geometry.upload(sf, tolerance, &records, &record_count, &bounds));
+  if (!record_count)
+    return BL_SUCCESS;
 
-  // Merged draws (Task 6.9b): the draw joins the batch's open group and is recorded with it. A draw that is too large
-  // for a group on its own takes the per-draw passes below, after the group recorded so far (draw order).
-  if (sf->merge_draws) {
-    BLD3D12MergeDraw md { &view, tolerance, segments, entry_capacity, box, &params };
-    bool per_draw = false;
-    BL_PROPAGATE(bl_d3d12_merge_add_draw(sf, &md, &per_draw));
-    if (!per_draw)
-      return BL_SUCCESS;
-    BL_PROPAGATE(bl_d3d12_merge_close_group(sf));
-  }
+  const uint32_t segments = uint32_t(bl_clamp(bounds.segments, uint64_t(1), uint64_t(BL_D3D12_CONTEXT_MAX_SEGMENTS)));
+  const uint32_t entry_capacity = bin_entry_capacity(segments, bounds.variation, box);
 
-  // Profiling timestamps (no-op unless enabled, see d3d12profile_p.h) go to the slot of the check entry being recorded.
-  // When the draw records nothing or fails, the next one overwrites them.
-  BLD3D12BatchSlot* batch = &sf->batch[sf->batch_current];
-  const uint32_t stamp = batch->check_count * BL_D3D12_PROFILE_DRAW_STAMPS;
-
-  bl_d3d12_surface_timestamp(sf, stamp);
-  BL_PROPAGATE(bl_d3d12_flatten_path(&sf->flatten_pipeline, &sf->transient, list, &view, tolerance, segments, &flat));
-  bl_d3d12_surface_timestamp(sf, stamp + 1u);
-  BL_PROPAGATE(bl_d3d12_bin_segments(&sf->binning_pipeline, &sf->transient, list, &flat, sf->target.width, sf->target.height, entry_capacity, &bins, &box));
-  bl_d3d12_surface_timestamp(sf, stamp + 2u);
-  BL_PROPAGATE(bl_d3d12_raster_tiles(&sf->raster_pipeline, &sf->transient, list, &flat, &bins, &sf->target, &params));
-  bl_d3d12_surface_timestamp(sf, stamp + 3u);
-
-  if (flat.record_count != 0) {
-    batch->draw_count++;
-    if (sf->profiler.enabled)
-      sf->profiler.data.per_draw_draws++;
-    BLD3D12DrawCheck& check = batch->draws[batch->check_count++];
-    check.counter_offset = flat.counter.offset;
-    check.total_offset = bins.total.offset;
-    check.segment_capacity = flat.capacity;
-    check.entry_capacity = bins.entry_capacity;
-  }
-  return BL_SUCCESS;
+  BLD3D12MergeDraw md { records, record_count, tolerance, segments, entry_capacity, box, &params };
+  return bl_d3d12_merge_add_draw(sf, &md);
 }
 
-//! Draws `ci->device_path` (device space, `final_transform` already applied) with the GPU pipeline.
+//! Draws `geometry` (device space) with the GPU pipeline: `ci->device_path` (see `render_device_path()`) or a glyph
+//! run prepared by the glyph cache.
 //!
-//! The flatten, bin and raster passes are appended to the open batch, the call returns without waiting for the GPU.
-//! The counters of the first two are inspected later (see `retire_batch()` in `d3d12surface.cpp`), an overflow of a capacity is then
+//! The draw joins the open batch's group of merged draws, the call returns without waiting for the GPU. The segment
+//! counter and bin entry total of its group are inspected later (see `retire_batch()` in `d3d12surface.cpp`), an
+//! overflow of a capacity is then
 //! reported by `flush()` as `BL_ERROR_OUT_OF_MEMORY` and the target contains what was stored, which is not a faithful
-//! rendering.
-static BLResult render_device_path(BLD3D12ContextImpl* ci, uint32_t fill_rule, uint32_t comp_op, const Source& src, uint32_t slot) noexcept {
-  const BLPathView view = ci->device_path.view();
-  if (view.size == 0)
+//! rendering. `mask` is the mask of a `fill_mask()` draw.
+template<typename Geometry>
+static BLResult render_geometry(BLD3D12ContextImpl* ci, const Geometry& geometry, uint32_t fill_rule, uint32_t comp_op, const Source& src, uint32_t slot, const MaskSource* mask = nullptr) noexcept {
+  if (geometry.is_empty())
     return BL_SUCCESS;
 
   if (!bl_d3d12_comp_op_supported(comp_op))
@@ -861,7 +829,7 @@ static BLResult render_device_path(BLD3D12ContextImpl* ci, uint32_t fill_rule, u
   BL_PROPAGATE(bl_d3d12_surface_open_batch(sf));
   const bool batch_had_work = bl_d3d12_surface_batch_has_work(sf);
 
-  BLResult result = record_draw(ci, view, fill_rule, comp_op, src, slot);
+  BLResult result = record_draw(ci, geometry, fill_rule, comp_op, src, slot, mask);
 
   // The transient memory is held by the whole batch. When it runs out, submit what was recorded so far and record the
   // draw again: the ring then waits for the oldest batch to complete. Whatever the failed attempt recorded only wrote
@@ -871,7 +839,7 @@ static BLResult render_device_path(BLD3D12ContextImpl* ci, uint32_t fill_rule, u
       sf->profiler.data.out_of_memory_submits++;
     BL_PROPAGATE(bl_d3d12_surface_submit_batch(sf));
     BL_PROPAGATE(bl_d3d12_surface_open_batch(sf));
-    result = record_draw(ci, view, fill_rule, comp_op, src, slot);
+    result = record_draw(ci, geometry, fill_rule, comp_op, src, slot, mask);
   }
 
   // A failed draw has no entry in the batch, so it is never executed on its own; what it recorded before failing stays
@@ -881,6 +849,12 @@ static BLResult render_device_path(BLD3D12ContextImpl* ci, uint32_t fill_rule, u
   if (sf->batch[sf->batch_current].draw_count >= BL_D3D12_CONTEXT_MAX_BATCH_DRAWS)
     return bl_d3d12_surface_submit_batch(sf);
   return BL_SUCCESS;
+}
+
+//! Draws `ci->device_path` (device space, `final_transform` already applied), see `render_geometry()`.
+static BLResult render_device_path(BLD3D12ContextImpl* ci, uint32_t fill_rule, uint32_t comp_op, const Source& src, uint32_t slot, const MaskSource* mask = nullptr) noexcept {
+  const BLPathView view = ci->device_path.view();
+  return render_geometry(ci, PathGeometry{view}, fill_rule, comp_op, src, slot, mask);
 }
 
 // bl::D3D12Engine - ContextImpl - Draw - Fill
@@ -958,6 +932,9 @@ static BLResult BL_CDECL clear_all_impl(BLContextImpl* impl) noexcept {
 }
 
 static BLResult clear_geometry(BLD3D12ContextImpl* ci, BLGeometryType type, const void* data) noexcept {
+  if (clip_is_empty(ci))
+    return BL_SUCCESS;
+
   ci->device_path.clear();
   BL_PROPAGATE(bl_path_add_geometry(&ci->device_path, type, data, &ci->internal_state.final_transform, BL_GEOMETRY_DIRECTION_CW));
   return render_device_path(ci, BL_FILL_RULE_NON_ZERO, BL_COMP_OP_CLEAR, Source {}, kNoStyleSlot);
@@ -1092,6 +1069,16 @@ static BLResult BL_CDECL fill_text_op_d_impl(BLContextImpl* impl, const BLPoint*
   BLMatrix2D m = ci->internal_state.final_transform;
   m.translate(origin->x, origin->y);
 
+  // Glyphs drawn before come from the surface's glyph cache (Task 6.10): their records are copied with a translation
+  // instead of decoded, converted and bounded again. Runs the cache can't take are drawn from their outlines.
+  BLD3D12SurfaceImpl* sf = ci->surface;
+  const float tolerance = float(ci->internal_state.approximation_options.flatten_tolerance);
+  BLD3D12GlyphRunPrepared prepared;
+  bool cached = false;
+  BL_PROPAGATE(bl_d3d12_glyph_cache_prepare(&sf->glyph_cache, font, glyph_run, &m, tolerance, &ci->device_path, &prepared, &cached));
+  if (cached)
+    return render_geometry(ci, GlyphRunGeometry{prepared, font, glyph_run, m}, BL_FILL_RULE_NON_ZERO, ci->internal_state.comp_op, src, BL_CONTEXT_STYLE_SLOT_FILL);
+
   ci->device_path.clear();
   BL_PROPAGATE(bl_font_get_glyph_run_outlines(font, glyph_run, &m, &ci->device_path, nullptr, nullptr));
   return render_device_path(ci, BL_FILL_RULE_NON_ZERO, ci->internal_state.comp_op, src, BL_CONTEXT_STYLE_SLOT_FILL);
@@ -1166,7 +1153,7 @@ static BLResult blit_area(const BLImageCore* img, const BLRectI* area, BLRectI* 
 //! Fills `dst` (user space) with `area` of `img`; `image_to_user` maps the pixels of the area to user space. Only the
 //! global alpha applies to a blit, like the raster context.
 static BLResult blit_impl(BLD3D12ContextImpl* ci, const BLImageCore* img, const BLRectI& area, const BLRect& dst, const BLMatrix2D& image_to_user) noexcept {
-  if (area.w <= 0 || area.h <= 0)
+  if (area.w <= 0 || area.h <= 0 || clip_is_empty(ci))
     return BL_SUCCESS;
 
   BLMatrix2D forward;
@@ -1216,6 +1203,91 @@ static BLResult BL_CDECL blit_scaled_image_d_impl(BLContextImpl* impl, const BLR
 static BLResult BL_CDECL blit_scaled_image_i_impl(BLContextImpl* impl, const BLRectI* rect, const BLImageCore* img, const BLRectI* img_area) noexcept {
   BLRect rect_d(double(rect->x), double(rect->y), double(rect->w), double(rect->h));
   return blit_scaled_image_d_impl(impl, &rect_d, img, img_area);
+}
+
+// bl::D3D12Engine - ContextImpl - Fill Mask
+// =========================================
+//
+// Task 6.15 (docs/design-proposal-fill-mask.md). The CPU context draws a mask only at a pixel aligned position under a
+// translation (`fill_unclipped_mask_d()` in rastercontext.cpp) and returns `BL_ERROR_NOT_IMPLEMENTED` otherwise, so
+// does this one. A mask draw is a box fill of the mask's target pixels whose coverage the fine pass multiplies by the
+// mask bytes. Two differences, both where the CPU has no defined result:
+//
+//   * A mask that isn't A8 is `BL_ERROR_NOT_IMPLEMENTED` (the CPU reads its bytes as if it were A8).
+//   * Fractional clip edges are honoured like by every other draw (Task 6.14); the CPU ignores them with a `BLPointI`
+//     origin and refuses a `BLPoint` one.
+
+template<typename... Style>
+static BLResult BL_CDECL fill_mask_d_impl(BLContextImpl* impl, const BLPoint* origin, const BLImageCore* mask, const BLRectI* mask_area, Style... style) noexcept {
+  BLD3D12ContextImpl* ci = ctx_of(impl);
+
+  // An invalid area is reported even when nothing would be drawn, like the CPU (`check_image_area()`).
+  BLRectI area;
+  BL_PROPAGATE(blit_area(mask, mask_area, &area));
+
+  Source src;
+  bool nop = false;
+  BL_PROPAGATE(resolve_style(ci, BL_CONTEXT_STYLE_SLOT_FILL, &src, &nop, style...));
+  if (nop)
+    return BL_SUCCESS;
+
+  // Only translations, like the CPU (scaled and rotated masks are its "TODO: Masking support").
+  const BLMatrix2D& m = ci->internal_state.final_transform;
+  if (m.type() > BL_TRANSFORM_TYPE_TRANSLATE)
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
+  // The position in the CPU's 24.8 fixed point. A mask clipped away draws nothing, whatever its position.
+  const double fx_d = origin->x * 256.0 + m.m20 * 256.0;
+  const double fy_d = origin->y * 256.0 + m.m21 * 256.0;
+  const BLBox& clip_d = ci->clip_box_d;
+  const double bx0 = bl_max(fx_d, clip_d.x0 * 256.0);
+  const double by0 = bl_max(fy_d, clip_d.y0 * 256.0);
+  const double bx1 = bl_min(fx_d + double(area.w) * 256.0, clip_d.x1 * 256.0);
+  const double by1 = bl_min(fy_d + double(area.h) * 256.0, clip_d.y1 * 256.0);
+  if (!((bx0 < bx1) & (by0 < by1)))
+    return BL_SUCCESS;
+
+  BLImageData data {};
+  BL_PROPAGATE(bl_image_get_data(mask, &data));
+  if (data.format != BL_FORMAT_A8)
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
+  // A position between pixels is refused, like the CPU (it would need a resampled mask).
+  const int64_t fx = Math::floor_to_int64(fx_d);
+  const int64_t fy = Math::floor_to_int64(fy_d);
+  if ((fx | fy) & 0xFF)
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
+  // The visible part: the mask's pixels inside the clip box (whole pixels; the fine pass applies the fractions).
+  const int64_t ox = fx >> 8;
+  const int64_t oy = fy >> 8;
+  const int64_t vx0 = bl_max(ox, int64_t(ci->clip_box.x0));
+  const int64_t vy0 = bl_max(oy, int64_t(ci->clip_box.y0));
+  const int64_t vx1 = bl_min(ox + area.w, int64_t(ci->clip_box.x1));
+  const int64_t vy1 = bl_min(oy + area.h, int64_t(ci->clip_box.y1));
+  if (vx0 >= vx1 || vy0 >= vy1)
+    return BL_SUCCESS;
+
+  MaskSource ms;
+  ms.desc.pixels = static_cast<const uint8_t*>(data.pixel_data) + intptr_t(area.y + (vy0 - oy)) * data.stride + size_t(area.x + (vx0 - ox));
+  ms.desc.stride = size_t(data.stride);
+  ms.desc.width = uint32_t(vx1 - vx0);
+  ms.desc.height = uint32_t(vy1 - vy0);
+  ms.desc.format = BL_FORMAT_A8;
+  ms.desc.identity = mask->_d.impl;
+  ms.x = int32_t(vx0);
+  ms.y = int32_t(vy0);
+
+  const BLBox box { double(vx0), double(vy0), double(vx1), double(vy1) };
+  ci->device_path.clear();
+  BL_PROPAGATE(bl_path_add_box_d(&ci->device_path, &box, BL_GEOMETRY_DIRECTION_CW));
+  return render_device_path(ci, BL_FILL_RULE_NON_ZERO, ci->internal_state.comp_op, src, BL_CONTEXT_STYLE_SLOT_FILL, &ms);
+}
+
+template<typename... Style>
+static BLResult BL_CDECL fill_mask_i_impl(BLContextImpl* impl, const BLPointI* origin, const BLImageCore* mask, const BLRectI* mask_area, Style... style) noexcept {
+  BLPoint origin_d(origin->x, origin->y);
+  return fill_mask_d_impl(impl, &origin_d, mask, mask_area, style...);
 }
 
 // bl::D3D12Engine - ContextImpl - Flush
@@ -1282,6 +1354,8 @@ static BLResult BL_CDECL save_impl(BLContextImpl* impl, BLContextCookie* cookie)
   saved.style[0] = ci->style[0];
   saved.style[1] = ci->style[1];
   saved.clip_box = ci->clip_box;
+  saved.clip_box_d = ci->clip_box_d;
+  saved.clip_frac = ci->clip_frac;
   BL_PROPAGATE(bl_stroke_options_init_weak(&saved.stroke_options, &s.stroke_options));
 
   if (cookie) {
@@ -1342,6 +1416,8 @@ static BLResult BL_CDECL restore_impl(BLContextImpl* impl, const BLContextCookie
   ci->style[0] = saved.style[0];
   ci->style[1] = saved.style[1];
   ci->clip_box = saved.clip_box;
+  ci->clip_box_d = saved.clip_box_d;
+  ci->clip_frac = saved.clip_frac;
   update_final_transform(ci);
 
   // Strong failure is impossible here, assigning weakly only shares the dash array.
@@ -1567,32 +1643,53 @@ static BLResult BL_CDECL set_stroke_options_impl(BLContextImpl* impl, const BLSt
 // bl::D3D12Engine - ContextImpl - Clipping
 // ========================================
 
-// The clip is a pixel aligned box in device space (`ci->clip_box`), applied by the fine rasterizer: pixels outside it are
-// not touched. Inside an aligned box the coverage of a shape is that of the shape itself, so nothing else changes.
-// Path based clips and boxes with fractional edges are not implemented (reported, the clip is left unchanged).
+// The clip is a box in device space, kept like the CPU context keeps it (`clip_to_final_box()` in rastercontext.cpp):
+// `clip_box_d` is the exact intersection of the clip rects, its edges are converted to 24.8 fixed point by truncation,
+// and the box is pixel aligned when the four fixed point edges are whole pixels. The fine rasterizer doesn't touch the
+// pixels outside `clip_box` (the pixels the clip touches); for a box with fractional edges (Task 6.14) the pixels on
+// its edges get the coverage of the part of the shape inside the box, the area the CPU's edge clipping gives.
+// Rotated rects clip to their bounding box in both contexts; path based clips are not part of Blend2D.
 
-//! Distance from an integer under which a clip edge is taken as pixel aligned (the CPU context keeps 1/256 pixel).
-static constexpr double kClipAlignTolerance = 1.0 / 512.0;
+//! Derives `clip_box` and `clip_frac` from `clip_box_d`, which is within the target or empty.
+static void update_clip(BLD3D12ContextImpl* ci) noexcept {
+  const BLBox& b = ci->clip_box_d;
+  // NaN edges fail the test: the CPU's intersection test fails on them too and its clip hides everything.
+  if (!(b.x0 < b.x1 && b.y0 < b.y1)) {
+    ci->clip_box_d.reset(0.0, 0.0, 0.0, 0.0);
+    ci->clip_box.reset(0, 0, 0, 0);
+    ci->clip_frac = 0;
+    return;
+  }
 
-static bool snap_clip_edge(double v, int* out) noexcept {
-  double r = Math::floor(v + 0.5);
-  if (!(bl_abs(v - r) <= kClipAlignTolerance) || !(r >= -1073741824.0 && r <= 1073741824.0))
-    return false;
-  *out = int(r);
-  return true;
+  // 24.8 fixed point by truncation (the edges are within the target, so they are positive and fit).
+  const int fx0 = int(b.x0 * 256.0);
+  const int fy0 = int(b.y0 * 256.0);
+  const int fx1 = int(b.x1 * 256.0);
+  const int fy1 = int(b.y1 * 256.0);
+
+  BLBoxI& c = ci->clip_box;
+  c.reset(fx0 >> 8, fy0 >> 8, (fx1 + 255) >> 8, (fy1 + 255) >> 8);
+  if (c.x0 >= c.x1 || c.y0 >= c.y1) {
+    c.reset(0, 0, 0, 0);
+    ci->clip_frac = 0;
+    return;
+  }
+
+  ci->clip_frac = uint32_t(fx0 & 255) | (uint32_t(fy0 & 255) << 8) |
+                  (uint32_t((c.x1 << 8) - fx1) << 16) | (uint32_t((c.y1 << 8) - fy1) << 24);
+}
+
+//! Sets the clip to the whole `w` x `h` target.
+static void reset_clip(BLD3D12ContextImpl* ci, int w, int h) noexcept {
+  ci->clip_box_d.reset(0.0, 0.0, double(w), double(h));
+  update_clip(ci);
 }
 
 //! Intersects the clip with `box` (device space). An empty result is a valid clip that hides everything.
 static BLResult clip_to_device_box(BLD3D12ContextImpl* ci, const BLBox& box) noexcept {
-  BLBoxI b {};
-  // NaN edges fail the snap and are rejected, a box with swapped edges is empty like in the CPU context.
-  if (!snap_clip_edge(box.x0, &b.x0) || !snap_clip_edge(box.y0, &b.y0) || !snap_clip_edge(box.x1, &b.x1) || !snap_clip_edge(box.y1, &b.y1))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-
-  BLBoxI& c = ci->clip_box;
-  c.reset(bl_max(c.x0, b.x0), bl_max(c.y0, b.y0), bl_min(c.x1, b.x1), bl_min(c.y1, b.y1));
-  if (c.x0 >= c.x1 || c.y0 >= c.y1)
-    c.reset(0, 0, 0, 0);
+  BLBox& c = ci->clip_box_d;
+  c.reset(bl_max(c.x0, box.x0), bl_max(c.y0, box.y0), bl_min(c.x1, box.x1), bl_min(c.y1, box.y1));
+  update_clip(ci);
   return BL_SUCCESS;
 }
 
@@ -1611,10 +1708,14 @@ static BLResult BL_CDECL clip_to_rect_i_impl(BLContextImpl* impl, const BLRectI*
 static BLResult BL_CDECL restore_clipping_impl(BLContextImpl* impl) noexcept {
   BLD3D12ContextImpl* ci = ctx_of(impl);
   const uint32_t count = ci->internal_state.saved_state_count;
-  if (count)
+  if (count) {
     ci->clip_box = ci->saved_states[count - 1].clip_box;
-  else
-    ci->clip_box.reset(0, 0, int(ci->surface->target.width), int(ci->surface->target.height));
+    ci->clip_box_d = ci->saved_states[count - 1].clip_box_d;
+    ci->clip_frac = ci->saved_states[count - 1].clip_frac;
+  }
+  else {
+    reset_clip(ci, int(ci->surface->target.width), int(ci->surface->target.height));
+  }
   return BL_SUCCESS;
 }
 
@@ -1743,13 +1844,13 @@ static void init_virt(BLContextVirt* virt) noexcept {
   virt->fill_text_op_d_rgba32       = fill_text_op_d_impl<uint32_t>;
   virt->fill_text_op_d_ext          = fill_text_op_d_impl<const BLObjectCore*>;
 
-  virt->fill_mask_i                 = not_implemented_impl;
-  virt->fill_mask_i_rgba32          = not_implemented_impl;
-  virt->fill_mask_i_ext             = not_implemented_impl;
+  virt->fill_mask_i                 = fill_mask_i_impl<>;
+  virt->fill_mask_i_rgba32          = fill_mask_i_impl<uint32_t>;
+  virt->fill_mask_i_ext             = fill_mask_i_impl<const BLObjectCore*>;
 
-  virt->fill_mask_d                 = not_implemented_impl;
-  virt->fill_mask_d_Rgba32          = not_implemented_impl;
-  virt->fill_mask_d_ext             = not_implemented_impl;
+  virt->fill_mask_d                 = fill_mask_d_impl<>;
+  virt->fill_mask_d_Rgba32          = fill_mask_d_impl<uint32_t>;
+  virt->fill_mask_d_ext             = fill_mask_d_impl<const BLObjectCore*>;
 
   virt->stroke_path_d               = stroke_path_d_impl<>;
   virt->stroke_path_d_rgba32        = stroke_path_d_impl<uint32_t>;
@@ -1847,7 +1948,7 @@ BLResult bl_d3d12_context_init_impl(BLContextCore* self, BLImageCore* image, con
   bl_atomic_fetch_add_relaxed(&image_impl->writer_count);
   ci->dst_image._d = image->_d;
 
-  ci->clip_box.reset(0, 0, image_data.size.w, image_data.size.h);
+  reset_clip(ci, image_data.size.w, image_data.size.h);
   ci->internal_state.target_image = &ci->dst_image;
   ci->internal_state.target_size.reset(double(image_data.size.w), double(image_data.size.h));
   return BL_SUCCESS;
@@ -1871,7 +1972,7 @@ BLResult bl_d3d12_context_init_surface_impl(BLContextCore* self, BLD3D12SurfaceC
 
   const uint32_t w = surface->target.width;
   const uint32_t h = surface->target.height;
-  ci->clip_box.reset(0, 0, int(w), int(h));
+  reset_clip(ci, int(w), int(h));
   ci->internal_state.target_size.reset(double(w), double(h));
   return BL_SUCCESS;
 }

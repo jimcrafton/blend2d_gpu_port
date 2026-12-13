@@ -67,6 +67,9 @@ BLResult bl_d3d12_render_target_init(BLD3D12RenderTarget* self, BLD3D12Device* d
     return bl_make_error(BL_ERROR_INVALID_VALUE);
   if (width == 0 || height == 0 || width > kMaxTextureSize || height > kMaxTextureSize)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
+  // A8 is a valid format the backend doesn't draw into (Task 6.13), anything else is not a format.
+  if (format == BL_FORMAT_A8)
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
   if (format != BL_FORMAT_PRGB32 && format != BL_FORMAT_XRGB32)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 

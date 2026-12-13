@@ -711,6 +711,8 @@ BL_API BLResult BL_CDECL bl_d3d12_surface_destroy(BLD3D12SurfaceCore* self) BL_N
 BL_API BLResult BL_CDECL bl_d3d12_surface_resize(BLD3D12SurfaceCore* self, uint32_t width, uint32_t height) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_d3d12_surface_get_resource(const BLD3D12SurfaceCore* self, void** resource_out) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_d3d12_surface_upload_rect(BLD3D12SurfaceCore* self, const BLRectI* rect, const BLImageCore* image) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_track_image(BLD3D12SurfaceCore* self, const BLImageCore* image, bool tracked) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_image_changed(BLD3D12SurfaceCore* self, const BLImageCore* image) BL_NOEXCEPT_C;
 
 BL_API BLResult BL_CDECL bl_context_flush(BLContextCore* self, BLContextFlushFlags flags) BL_NOEXCEPT_C;
 
@@ -4028,6 +4030,32 @@ public:
   //! of the render target. The pixels are copied immediately and the copy is queued with the other commands, so the
   //! call doesn't wait for the GPU and `image` can be reused as soon as it returns.
   BL_INLINE_NODEBUG BLResult upload_rect(const BLRectI& rect, const BLImageCore& image) noexcept { return bl_d3d12_surface_upload_rect(this, &rect, &image); }
+
+  //! \}
+
+  //! \name Image Cache
+  //! \{
+
+  //! Starts (`tracked` true) or stops tracking `image`.
+  //!
+  //! The surface caches the pixels of images it draws repeatedly in video memory. It finds an untracked image there by
+  //! a hash of its pixels, checked against a copy of them, so changes are always seen, at the cost of reading the
+  //! pixels on every draw. A tracked image skips that: its draws are found by the image and a version, which only
+  //! changes when `image_changed()` is called. In exchange:
+  //!
+  //!   - Call `image_changed()` after every change of its pixels, however they were written (a rendering context,
+  //!     the pointer of `BLImage::make_mutable()`, GDI or other code writing into external pixels). A change that is not
+  //!     reported draws the old pixels.
+  //!   - Stop tracking it before it is destroyed: an image created later at the same address would otherwise be taken
+  //!     for it.
+  //!
+  //! Tracking again gives the image a new version, like `image_changed()`. At most 768 images can be tracked by a
+  //! surface (`BL_ERROR_OUT_OF_MEMORY`). Can be called while a rendering context uses the surface.
+  BL_INLINE_NODEBUG BLResult track_image(const BLImageCore& image, bool tracked = true) noexcept { return bl_d3d12_surface_track_image(this, &image, tracked); }
+
+  //! Reports that the pixels of a tracked `image` changed: its next draws use the new pixels (draws recorded before
+  //! keep the pixels they had). Fails with `BL_ERROR_INVALID_VALUE` when `image` is not tracked by this surface.
+  BL_INLINE_NODEBUG BLResult image_changed(const BLImageCore& image) noexcept { return bl_d3d12_surface_image_changed(this, &image); }
 
   //! \}
 };

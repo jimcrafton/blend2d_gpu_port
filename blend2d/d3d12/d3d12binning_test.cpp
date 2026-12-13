@@ -6,7 +6,7 @@
 #include <blend2d/core/api-build_test_p.h>
 #if defined(BL_TEST) && defined(BL_BUILD_OPT_GPU_D3D12)
 
-#include <blend2d/d3d12/d3d12binning_p.h>
+#include <blend2d/d3d12/d3d12merge_test_p.h>
 
 #include <algorithm>
 #include <math.h>
@@ -14,8 +14,6 @@
 
 namespace bl {
 namespace Tests {
-
-using Microsoft::WRL::ComPtr;
 
 struct BinSegment {
   float a[2];
@@ -40,138 +38,60 @@ static uint64_t g_sorted_b[kMaxEntries];
 // bl::Tests - D3D12 Binning - Harness
 // ===================================
 
+// The binning steps of the merged passes (Task 6.9b-3, the only path): one draw per group, its segments, tiles and bin
+// entries read back.
 struct BinningHarness {
-  BLD3D12Device device;
-  BLD3D12TransientMemory mem;
-  BLD3D12FlattenPipeline flatten;
-  BLD3D12BinningPipeline binning;
-  ComPtr<ID3D12Resource> readback;
-  ComPtr<ID3D12CommandAllocator> allocator;
-  ComPtr<ID3D12GraphicsCommandList> list;
-
-  // Layout of the read-back buffer.
-  static constexpr uint64_t kCounterOffset = 0;
-  static constexpr uint64_t kTotalOffset = 256;
-  static constexpr uint64_t kCountsOffset = 512;
-  static constexpr uint64_t kOffsetsOffset = kCountsOffset + kMaxTiles * 4;
-  static constexpr uint64_t kEntriesOffset = kOffsetsOffset + kMaxTiles * 4;
-  static constexpr uint64_t kSegmentsOffset = kEntriesOffset + uint64_t(kMaxEntries) * 4;
-  static constexpr uint64_t kReadbackSize = kSegmentsOffset + uint64_t(kMaxSegments) * sizeof(BinSegment);
+  MergeTestHarness m;
 
   struct Result {
     uint32_t segment_count;  // Stored flatten segments.
+    uint32_t tile_x0;        // First column and row of the draw's tile box (the grid).
+    uint32_t tile_y0;
     uint32_t tiles_x;
     uint32_t tiles_y;
     uint32_t total;          // Entries the pass tried to emit.
     uint32_t stored;         // min(total, capacity).
+    double variation;        // Host bound of the segments' |dx| + |dy| sum (Task 6.9c, `BLD3D12FlattenBounds`).
     bool recorded;
   };
 
-  bool init() noexcept {
-    if (bl_d3d12_transient_init(&mem, &device, 16u * 1024u * 1024u, 16u * 1024u * 1024u) != BL_SUCCESS)
-      return false;
-    if (bl_d3d12_flatten_pipeline_init(&flatten, &device) != BL_SUCCESS)
-      return false;
-    if (bl_d3d12_binning_pipeline_init(&binning, &device) != BL_SUCCESS)
-      return false;
+  BLResult init() noexcept { return m.init(16, 16); }
 
-    D3D12_HEAP_PROPERTIES heap {};
-    heap.Type = D3D12_HEAP_TYPE_READBACK;
-    D3D12_RESOURCE_DESC desc {};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = kReadbackSize;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (FAILED(device.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
-      return false;
-    if (FAILED(device.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
-      return false;
-    if (FAILED(device.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))))
-      return false;
-    return SUCCEEDED(list->Close());
-  }
-
-  static D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
-    D3D12_RESOURCE_BARRIER b {};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = r;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = before;
-    b.Transition.StateAfter = after;
-    return b;
-  }
-
-  // Flattens and bins `view` on a `width` x `height` target and reads everything back into the g_* arrays.
-  BLResult run(const BLPathView& view, uint32_t width, uint32_t height, uint32_t entry_capacity, Result* r) noexcept {
+  // Flattens and bins `view` on a `width` x `height` target (on the tiles of `box`, by default all of them) and reads
+  // everything back into the g_* arrays. Returns `BL_ERROR_OUT_OF_MEMORY` (and the data) when the entries overflowed.
+  BLResult run(const BLPathView& view, uint32_t width, uint32_t height, uint32_t entry_capacity, Result* r, const BLD3D12TileBox* box = nullptr) noexcept {
     memset(r, 0, sizeof(*r));
 
-    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr)))
-      return bl_make_error(BL_ERROR_INVALID_STATE);
+    if (m.s->target.width != width || m.s->target.height != height)
+      BL_PROPAGATE(m.new_target(width, height));
 
-    BLD3D12FlattenOutput flat {};
-    BLD3D12BinningOutput bins {};
-    BLResult result = bl_d3d12_flatten_path(&flatten, &mem, list.Get(), &view, 0.25f, kMaxSegments, &flat);
-    if (result == BL_SUCCESS)
-      result = bl_d3d12_bin_segments(&binning, &mem, list.Get(), &flat, width, height, entry_capacity, &bins);
-
-    const bool recorded = result == BL_SUCCESS && flat.record_count != 0;
-    r->recorded = recorded;
-
-    if (recorded) {
-      ID3D12Resource* scratch = mem.scratch.resource.Get();
-      const uint64_t tiles = uint64_t(bins.tiles_x) * bins.tiles_y;
-      D3D12_RESOURCE_BARRIER to_copy = transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      list->ResourceBarrier(1, &to_copy);
-      ID3D12Resource* rb = readback.Get();
-      list->CopyBufferRegion(rb, kCounterOffset, scratch, flat.counter.offset, 4);
-      list->CopyBufferRegion(rb, kTotalOffset, scratch, bins.total.offset, 4);
-      list->CopyBufferRegion(rb, kCountsOffset, scratch, bins.tile_counts.offset, tiles * 4);
-      list->CopyBufferRegion(rb, kOffsetsOffset, scratch, bins.tile_offsets.offset, tiles * 4);
-      list->CopyBufferRegion(rb, kEntriesOffset, scratch, bins.entries.offset, uint64_t(entry_capacity) * 4);
-      list->CopyBufferRegion(rb, kSegmentsOffset, scratch, flat.segments.offset, uint64_t(flat.capacity) * sizeof(BinSegment));
-      D3D12_RESOURCE_BARRIER to_uav = transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      list->ResourceBarrier(1, &to_uav);
-    }
-
-    if (FAILED(list->Close()))
-      return bl_make_error(BL_ERROR_INVALID_STATE);
-    if (!recorded && result != BL_SUCCESS)
+    const BLD3D12TileBox grid = box ? *box : m.full_box();
+    const BLD3D12RasterParams params { BL_FILL_RULE_NON_ZERO, BL_COMP_OP_SRC_OVER, 0xFFFFFFFFu };
+    const MergeTestDraw draw { &view, 0.25f, kMaxSegments, entry_capacity, grid, &params };
+    const BLResult result = m.run(draw);
+    if (!m.mapped)
       return result;
 
-    ID3D12CommandList* lists[] = { list.Get() };
-    device.command_queue->ExecuteCommandLists(1, lists);
-    BL_PROPAGATE(bl_d3d12_transient_end_frame(&mem, nullptr));
-    BL_PROPAGATE(bl_d3d12_device_wait_idle(&device));
+    r->recorded = true;
+    r->segment_count = m.stored_segments();
+    r->tile_x0 = grid.x0;
+    r->tile_y0 = grid.y0;
+    r->tiles_x = grid.x1 - grid.x0;
+    r->tiles_y = grid.y1 - grid.y0;
+    r->total = m.entry_counter();
+    r->stored = m.stored_entries();
+    r->variation = m.bounds.variation;
 
-    if (!recorded)
-      return BL_SUCCESS;
-
-    void* mapped = nullptr;
-    D3D12_RANGE range { 0, size_t(kReadbackSize) };
-    if (FAILED(readback->Map(0, &range, &mapped)))
-      return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
-
-    const uint8_t* base = static_cast<const uint8_t*>(mapped);
-    const uint32_t tiles = bins.tiles_x * bins.tiles_y;
-    uint32_t counter;
-    memcpy(&counter, base + kCounterOffset, 4);
-    memcpy(&r->total, base + kTotalOffset, 4);
-    r->segment_count = counter < flat.capacity ? counter : flat.capacity;
-    r->tiles_x = bins.tiles_x;
-    r->tiles_y = bins.tiles_y;
-    r->stored = r->total < entry_capacity ? r->total : entry_capacity;
-
-    memcpy(g_counts, base + kCountsOffset, size_t(tiles) * 4);
-    memcpy(g_offsets, base + kOffsetsOffset, size_t(tiles) * 4);
-    memcpy(g_entries, base + kEntriesOffset, size_t(r->stored) * 4);
-    memcpy(g_bin_segments, base + kSegmentsOffset, size_t(r->segment_count) * sizeof(BinSegment));
-
-    D3D12_RANGE no_write { 0, 0 };
-    readback->Unmap(0, &no_write);
-    return BL_SUCCESS;
+    // One draw: its tiles are the first draw tiles and its segments the first segments.
+    for (uint32_t t = 0; t < r->tiles_x * r->tiles_y; t++) {
+      g_counts[t] = m.tile_count(t);
+      g_offsets[t] = m.tile_first_entry(t);
+    }
+    for (uint32_t i = 0; i < r->stored; i++)
+      g_entries[i] = m.entry(i);
+    for (uint32_t i = 0; i < r->segment_count; i++)
+      m.segment(i, &g_bin_segments[i]);
+    return result;
   }
 };
 
@@ -205,11 +125,11 @@ static bool segment_hits_rect(const float (&a)[2], const float (&b)[2], double x
   return true;
 }
 
-// Tile rectangle grown by `grow` pixels (negative shrinks). Column 0 extends to the left without bound, the binner
-// clamps everything left of the grid into it.
-static bool hits_tile(const BinSegment& s, uint32_t tx, uint32_t ty, double grow) noexcept {
+// Tile rectangle grown by `grow` pixels (negative shrinks). The grid's first column (`first_tx`) extends to the left
+// without bound, the binner clamps everything left of the grid into it.
+static bool hits_tile(const BinSegment& s, uint32_t tx, uint32_t ty, uint32_t first_tx, double grow) noexcept {
   const double size = BL_D3D12_BINNING_TILE_SIZE;
-  const double x0 = tx == 0 ? -1e12 : double(tx) * size - grow;
+  const double x0 = tx == first_tx ? -1e12 : double(tx) * size - grow;
   return segment_hits_rect(s.a, s.b, x0, double(ty) * size - grow, double(tx + 1) * size + grow, double(ty + 1) * size + grow);
 }
 
@@ -250,15 +170,48 @@ static uint32_t verify(const BinningHarness::Result& r) noexcept {
 
   for (uint32_t s = 0; s < r.segment_count; s++) {
     for (uint32_t t = 0; t < tiles; t++) {
-      const uint32_t tx = t % r.tiles_x, ty = t / r.tiles_x;
+      const uint32_t tx = r.tile_x0 + t % r.tiles_x, ty = r.tile_y0 + t / r.tiles_x;
       const bool listed = g_member[size_t(s) * tiles + t] != 0;
-      if (!listed && hits_tile(g_bin_segments[s], tx, ty, -kEps)) {
+      if (!listed && hits_tile(g_bin_segments[s], tx, ty, r.tile_x0, -kEps)) {
         if (errors++ < 5) INFO("Segment %u (%g,%g)-(%g,%g) missing from tile (%u,%u)", s, g_bin_segments[s].a[0], g_bin_segments[s].a[1], g_bin_segments[s].b[0], g_bin_segments[s].b[1], tx, ty);
       }
-      if (listed && !hits_tile(g_bin_segments[s], tx, ty, kEps)) {
+      if (listed && !hits_tile(g_bin_segments[s], tx, ty, r.tile_x0, kEps)) {
         if (errors++ < 5) INFO("Segment %u (%g,%g)-(%g,%g) wrongly in tile (%u,%u)", s, g_bin_segments[s].a[0], g_bin_segments[s].a[1], g_bin_segments[s].b[0], g_bin_segments[s].b[1], tx, ty);
       }
     }
+  }
+  return errors;
+}
+
+// Checks the two facts the host's bin entry bound rests on (Task 6.9c, `bin_entry_capacity()` in d3d12context.cpp)
+// against the GPU's own segments and entries (call after `verify()`, which fills `g_member`): every segment is listed
+// in fewer than |dx| / 16 + |dy| / 16 + 3 tiles, and the |dx| + |dy| sum of all segments stays within the variation of
+// the records (plus the float error of the evaluated points). Then the bound itself holds: total < 4 * segments +
+// variation / 16. Returns the number of violations.
+static uint32_t verify_entry_bound(const BinningHarness::Result& r) noexcept {
+  uint32_t errors = 0;
+  const uint32_t tiles = r.tiles_x * r.tiles_y;
+  const double ts = BL_D3D12_BINNING_TILE_SIZE;
+  double sum = 0.0;
+
+  for (uint32_t s = 0; s < r.segment_count; s++) {
+    const BinSegment& g = g_bin_segments[s];
+    const double d = fabs(double(g.b[0]) - double(g.a[0])) + fabs(double(g.b[1]) - double(g.a[1]));
+    sum += d;
+
+    uint32_t listed = 0;
+    for (uint32_t t = 0; t < tiles; t++)
+      listed += g_member[size_t(s) * tiles + t];
+    if (!(double(listed) < d / ts + 3.0)) {
+      if (errors++ < 5) INFO("Segment %u (%g,%g)-(%g,%g) is in %u tiles, more than |dx|/16 + |dy|/16 + 3", s, g.a[0], g.a[1], g.b[0], g.b[1], listed);
+    }
+  }
+
+  if (!(sum <= r.variation + 0.01 * r.segment_count)) {
+    if (errors++ < 5) INFO("|dx| + |dy| of the segments %g above the variation of the records %g", sum, r.variation);
+  }
+  if (!(double(r.total) < 4.0 * r.segment_count + ceil(r.variation / ts))) {
+    if (errors++ < 5) INFO("%u entries, above the host bound %g", r.total, 4.0 * r.segment_count + ceil(r.variation / ts));
   }
   return errors;
 }
@@ -295,12 +248,11 @@ static void build_polygon(BLPath& path, uint32_t vertices, uint32_t seed, double
 
 UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BinningHarness h;
-  BLResult dr = bl_d3d12_device_create(&h.device);
+  BLResult dr = h.init();
   if (dr != BL_SUCCESS) {
     INFO("Skipped, no usable D3D12 hardware adapter (error 0x%08X)", unsigned(dr));
     return;
   }
-  EXPECT_TRUE(h.init());
 
   BinningHarness::Result r;
 
@@ -330,6 +282,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(r.tiles_y, 7u);
     EXPECT_GT(r.total, 0u);
     EXPECT_EQ(verify(r), 0u);
+    EXPECT_EQ(verify_entry_bound(r), 0u);
   }
 
   INFO("Parts left of the target are binned into column 0, parts right of it are dropped");
@@ -342,6 +295,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_SUCCESS(h.run(left.view(), 100, 100, 4096, &r));
     EXPECT_GT(r.total, 0u);
     EXPECT_EQ(verify(r), 0u);
+    EXPECT_EQ(verify_entry_bound(r), 0u);
     for (uint32_t t = 0; t < r.tiles_x * r.tiles_y; t++) {
       if (t % r.tiles_x != 0)
         EXPECT_EQ(g_counts[t], 0u);
@@ -355,6 +309,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_SUCCESS(h.run(right.view(), 100, 100, 4096, &r));
     EXPECT_EQ(r.total, 0u);
     EXPECT_EQ(verify(r), 0u);
+    EXPECT_EQ(verify_entry_bound(r), 0u);
 
     BLPath above;
     above.move_to(10, -60);
@@ -385,6 +340,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
         EXPECT_SUCCESS(h.run(path.view(), size[0], size[1], kMaxEntries, &r));
         EXPECT_EQ(r.segment_count, 24u);
         EXPECT_EQ(verify(r), 0u);
+        EXPECT_EQ(verify_entry_bound(r), 0u);
       }
     }
   }
@@ -398,6 +354,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
       EXPECT_SUCCESS(h.run(path.view(), 500, 320, kMaxEntries, &r));
       EXPECT_EQ(r.segment_count, n + 1);
       EXPECT_EQ(verify(r), 0u);
+      EXPECT_EQ(verify_entry_bound(r), 0u);
     }
   }
 
@@ -413,6 +370,27 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     }
     EXPECT_SUCCESS(h.run(path.view(), 96, 96, kMaxEntries, &r));
     EXPECT_EQ(verify(r), 0u);
+    EXPECT_EQ(verify_entry_bound(r), 0u);
+  }
+
+  INFO("Curves (long, flat, looping, sharp) stay within the host bin entry bound (Task 6.9c)");
+  {
+    Lcg rng { 2024u };
+    for (uint32_t k = 0; k < 12; k++) {
+      BLPath path;
+      path.move_to(rng.range(-40, 640), rng.range(-40, 440));
+      for (uint32_t i = 0; i < 6; i++) {
+        if (i & 1)
+          path.quad_to(rng.range(-40, 640), rng.range(-40, 440), rng.range(-40, 640), rng.range(-40, 440));
+        else
+          path.cubic_to(rng.range(-40, 640), rng.range(-40, 440), rng.range(-40, 640), rng.range(-40, 440), rng.range(-40, 640), rng.range(-40, 440));
+      }
+      path.close();
+      path.add_circle(BLCircle(rng.range(0, 600), rng.range(0, 400), rng.range(1, 150)));
+      EXPECT_SUCCESS(h.run(path.view(), 600, 400, kMaxEntries, &r));
+      EXPECT_EQ(verify(r), 0u);
+      EXPECT_EQ(verify_entry_bound(r), 0u);
+    }
   }
 
   INFO("Results are identical as a set from run to run");
@@ -430,7 +408,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     }
   }
 
-  INFO("Overflow keeps counting but stores only what fits");
+  INFO("Overflow keeps counting but stores only what fits, the batch reports it");
   {
     BLPath path;
     build_polygon(path, 200, 9, 0, 0, 400, 400);
@@ -438,7 +416,7 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     const uint32_t full = r.total;
     EXPECT_GT(full, 100u);
 
-    EXPECT_SUCCESS(h.run(path.view(), 400, 400, 100, &r));
+    EXPECT_EQ(h.run(path.view(), 400, 400, 100, &r), bl_make_error(BL_ERROR_OUT_OF_MEMORY));
     EXPECT_EQ(r.total, full);
     EXPECT_EQ(r.stored, 100u);
     for (uint32_t i = 0; i < r.stored; i++)
@@ -451,39 +429,30 @@ UNIT(d3d12_binning, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_SUCCESS(h.run(empty, 100, 100, 16, &r));
     EXPECT_FALSE(r.recorded);
 
-    BLD3D12FlattenOutput flat {};
-    BLD3D12BinningOutput out;
     BLPath path;
-    build_polygon(path, 4, 1, 0, 0, 50, 50);
-    const BLPathView view = path.view();
-    EXPECT_TRUE(SUCCEEDED(h.allocator->Reset()));
-    EXPECT_TRUE(SUCCEEDED(h.list->Reset(h.allocator.Get(), nullptr)));
-    EXPECT_SUCCESS(bl_d3d12_flatten_path(&h.flatten, &h.mem, h.list.Get(), &view, 0.25f, 64, &flat));
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 0, 100, 16, &out), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 0, 16, &out), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 100, 0, &out), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(nullptr, &h.mem, h.list.Get(), &flat, 100, 100, 16, &out), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), nullptr, 100, 100, 16, &out), BL_ERROR_INVALID_VALUE);
+    build_polygon(path, 12, 1, -40, 0, 110, 110);
+    EXPECT_EQ(h.run(path.view(), 100, 100, 0, &r), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_FALSE(r.recorded);
 
     // Tile boxes (Task 6.9a): a 100x100 target has 7x7 tiles. Empty boxes and boxes outside the grid are rejected, a box
-    // inside it is used as the grid.
+    // inside it is used as the grid (parts left of it are clamped into its first column, the others are dropped).
     const BLD3D12TileBox empty_x { 3, 0, 3, 7 };
     const BLD3D12TileBox empty_y { 0, 4, 7, 4 };
     const BLD3D12TileBox too_wide { 0, 0, 8, 7 };
     const BLD3D12TileBox too_high { 2, 2, 7, 8 };
     const BLD3D12TileBox inner { 1, 2, 4, 7 };
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 100, 16, &out, &empty_x), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 100, 16, &out, &empty_y), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 100, 16, &out, &too_wide), BL_ERROR_INVALID_VALUE);
-    EXPECT_EQ(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 100, 16, &out, &too_high), BL_ERROR_INVALID_VALUE);
-    EXPECT_SUCCESS(bl_d3d12_bin_segments(&h.binning, &h.mem, h.list.Get(), &flat, 100, 100, 1024, &out, &inner));
-    EXPECT_EQ(out.tile_x0, 1u);
-    EXPECT_EQ(out.tile_y0, 2u);
-    EXPECT_EQ(out.tiles_x, 3u);
-    EXPECT_EQ(out.tiles_y, 5u);
-    h.list->Close();
-    EXPECT_SUCCESS(bl_d3d12_transient_end_frame(&h.mem, nullptr));
-    EXPECT_SUCCESS(bl_d3d12_device_wait_idle(&h.device));
+    EXPECT_EQ(h.run(path.view(), 100, 100, 1024, &r, &empty_x), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_EQ(h.run(path.view(), 100, 100, 1024, &r, &empty_y), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_EQ(h.run(path.view(), 100, 100, 1024, &r, &too_wide), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_EQ(h.run(path.view(), 100, 100, 1024, &r, &too_high), bl_make_error(BL_ERROR_INVALID_VALUE));
+    EXPECT_SUCCESS(h.run(path.view(), 100, 100, 1024, &r, &inner));
+    EXPECT_EQ(r.tile_x0, 1u);
+    EXPECT_EQ(r.tile_y0, 2u);
+    EXPECT_EQ(r.tiles_x, 3u);
+    EXPECT_EQ(r.tiles_y, 5u);
+    EXPECT_GT(r.total, 0u);
+    EXPECT_EQ(verify(r), 0u);
+    EXPECT_EQ(verify_entry_bound(r), 0u);
   }
 }
 

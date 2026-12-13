@@ -11,6 +11,8 @@
 #include <blend2d/d3d12/d3d12binning_p.h>
 #include <blend2d/d3d12/d3d12device_p.h>
 #include <blend2d/d3d12/d3d12flatten_p.h>
+#include <blend2d/d3d12/d3d12glyphcache_p.h>
+#include <blend2d/d3d12/d3d12imagecache_p.h>
 #include <blend2d/d3d12/d3d12merge_p.h>
 #include <blend2d/d3d12/d3d12profile_p.h>
 #include <blend2d/d3d12/d3d12raster_p.h>
@@ -31,9 +33,8 @@ static constexpr uint32_t BL_D3D12_CONTEXT_BATCH_SLOTS = 3u;
 
 static_assert(BL_D3D12_MERGE_MAX_DRAWS == BL_D3D12_CONTEXT_MAX_BATCH_DRAWS, "A full group must be a full batch");
 
-//! What a draw (per-draw path) or a group of merged draws (Task 6.9b) needs checked once the GPU is done: the segment
-//! counter and the bin entry total are compared with the capacities it was recorded with (`counter > capacity` means
-//! the pass overflowed).
+//! What a group of merged draws (Task 6.9b) needs checked once the GPU is done: the segment counter and the bin entry
+//! total are compared with the capacities it was recorded with (`counter > capacity` means the pass overflowed).
 struct BLD3D12DrawCheck {
   uint64_t counter_offset;
   uint64_t total_offset;
@@ -48,10 +49,11 @@ struct BLD3D12BatchSlot {
   Microsoft::WRL::ComPtr<ID3D12Resource> check_buffer;
   //! Fence value signaled by the submission, only meaningful while `submitted` is set.
   uint64_t fence_value = 0;
-  //! Number of draws recorded into the batch (merged or per-draw).
+  //! Number of draws added to the batch.
   uint32_t draw_count = 0;
-  //! Number of valid entries in `draws`: one per per-draw draw and one per closed group of merged draws. Each also owns
-  //! the four timestamps at `check index * BL_D3D12_PROFILE_DRAW_STAMPS` when profiling.
+  //! Number of valid entries in `draws`: one per closed group (a group has at least one draw, so there are never more
+  //! than `BL_D3D12_CONTEXT_MAX_BATCH_DRAWS`). Each also owns the four timestamps at `check index *
+  //! BL_D3D12_PROFILE_DRAW_STAMPS` when profiling.
   uint32_t check_count = 0;
   //! Number of texture uploads (`bl_d3d12_surface_upload_rect()`) recorded into the batch.
   uint32_t upload_count = 0;
@@ -62,9 +64,8 @@ struct BLD3D12BatchSlot {
   BLD3D12DrawCheck draws[BL_D3D12_CONTEXT_MAX_BATCH_DRAWS] {};
 };
 
-//! Timestamps a batch slot can hold: four per check entry and two for the batch itself (start, end). Per-draw path:
-//! before flatten, after flatten, after binning, after raster. Merged group: before the clear, after the flatten, after
-//! the bin fill (counts, backdrops, scans, fill), after the fine pass.
+//! Timestamps a batch slot can hold: four per group and two for the batch itself (start, end). Per group: before the
+//! clear, after the flatten, after the bin fill (counts, backdrops, scans, fill), after the fine pass.
 static constexpr uint32_t BL_D3D12_PROFILE_DRAW_STAMPS = 4u;
 static constexpr uint32_t BL_D3D12_PROFILE_BATCH_STAMP = BL_D3D12_CONTEXT_MAX_BATCH_DRAWS * BL_D3D12_PROFILE_DRAW_STAMPS;
 static constexpr uint32_t BL_D3D12_PROFILE_SLOT_STAMPS = BL_D3D12_PROFILE_BATCH_STAMP + 2u;
@@ -95,18 +96,16 @@ struct BLD3D12SurfaceImpl {
   //! GPU render target (`R32_UINT`, packed `0xAARRGGBB`), plus its read-back and upload staging buffers.
   BLD3D12RenderTarget target;
 
-  //! Compute pipelines.
-  BLD3D12FlattenPipeline flatten_pipeline;
-  BLD3D12BinningPipeline binning_pipeline;
-  BLD3D12RasterPipeline raster_pipeline;
+  //! Compute pipelines (merged.hlsl).
   BLD3D12MergePipeline merge_pipeline;
 
   //! Draws of the open batch that were not yet recorded into the command list (Task 6.9b).
   BLD3D12MergeGroup merge_group {};
 
-  //! True (the default) to merge the draws of a batch into shared passes, false to record every draw with its own
-  //! passes (the reference path; switched by `bl_d3d12_surface_set_merge_draws()`, see d3d12profile_p.h).
-  bool merge_draws = true;
+  //! Maximum number of draws of a group, `BL_D3D12_MERGE_MAX_DRAWS` by default. Lower values only exist for the tests,
+  //! which compare a scene drawn with one draw per group against the same scene with full groups (set by
+  //! `bl_d3d12_surface_set_group_draw_limit()`, see d3d12profile_p.h).
+  uint32_t group_draw_limit = BL_D3D12_MERGE_MAX_DRAWS;
 
   //! Command list shared by all batches (it is reset against the allocator of the batch being recorded).
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
@@ -129,6 +128,13 @@ struct BLD3D12SurfaceImpl {
 
   //! Optional GPU timestamp profiling, disabled by default.
   BLD3D12Profiler profiler;
+
+  //! Curve records of the glyphs drawn before (Task 6.10, see d3d12glyphcache_p.h). In the surface, so it survives
+  //! from one rendering context to the next.
+  BLD3D12GlyphCache glyph_cache;
+
+  //! Pixels of the images drawn before, in video memory (Task 6.11, see d3d12imagecache_p.h).
+  BLD3D12ImageCache image_cache;
 
   BLD3D12SurfaceImpl() noexcept = default;
   BL_NONCOPYABLE(BLD3D12SurfaceImpl)
@@ -170,7 +176,9 @@ static BL_INLINE void bl_d3d12_surface_timestamp(BLD3D12SurfaceImpl* self, uint3
 
 BL_HIDDEN BLResult bl_d3d12_surface_set_profiling_impl(BLD3D12SurfaceCore* self, bool enabled) noexcept;
 BL_HIDDEN BLResult bl_d3d12_surface_get_profile_impl(BLD3D12SurfaceCore* self, BLD3D12SurfaceProfile* out, bool reset) noexcept;
-BL_HIDDEN BLResult bl_d3d12_surface_set_merge_draws_impl(BLD3D12SurfaceCore* self, bool enabled) noexcept;
+BL_HIDDEN BLResult bl_d3d12_surface_set_group_draw_limit_impl(BLD3D12SurfaceCore* self, uint32_t limit) noexcept;
+BL_HIDDEN BLResult bl_d3d12_surface_set_image_cache_limit_impl(BLD3D12SurfaceCore* self, uint64_t byte_limit, uint32_t entry_limit) noexcept;
+BL_HIDDEN BLResult bl_d3d12_surface_set_glyph_cache_limit_impl(BLD3D12SurfaceCore* self, uint32_t record_limit, uint32_t entry_limit) noexcept;
 
 //! \}
 //! \endcond
