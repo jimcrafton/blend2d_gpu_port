@@ -1,0 +1,159 @@
+// Scratch tool (not part of the repo): renders the Task 6.7 text scenes on the CPU and the D3D12 context, writes
+// screenshots (CPU | GPU | diff x32), per-scene diff stats, a zoom of the worst pixel, then times text workloads.
+#include <blend2d/blend2d.h>
+#include <chrono>
+#include <stdio.h>
+#include <string>
+
+static BLFontFace g_face;
+static BLImage g_pattern_image;
+
+static const char* kNames[] = {
+  "small sizes", "large sizes", "rotated + scaled", "gradient", "pattern", "clipped + global alpha",
+  "stroke", "stroke BEFORE + scaled", "utf16 + utf32", "glyph run", "paragraph", "fractional + integer origins"
+};
+
+static void draw_scene(BLContext& ctx, unsigned which) {
+  static const char kText[] = "The quick brown fox jumps over the lazy dog 0123456789";
+  BLFont f8, f11, f14, f20, f36, f72;
+  f8.create_from_face(g_face, 8.0f); f11.create_from_face(g_face, 11.0f); f14.create_from_face(g_face, 14.0f);
+  f20.create_from_face(g_face, 20.0f); f36.create_from_face(g_face, 36.0f); f72.create_from_face(g_face, 72.0f);
+  ctx.set_flatten_tolerance(0.01);
+  ctx.set_comp_op(BL_COMP_OP_SRC_COPY);
+  ctx.fill_all(BLRgba32(0xFFF4F4F0u));
+  ctx.set_comp_op(BL_COMP_OP_SRC_OVER);
+  ctx.set_fill_style(BLRgba32(0xFF101820u));
+  switch (which) {
+    case 0: ctx.fill_utf8_text(BLPoint(4, 20), f8, kText); ctx.fill_utf8_text(BLPoint(4, 45), f11, kText); ctx.fill_utf8_text(BLPoint(4, 75), f14, kText); ctx.fill_utf8_text(BLPoint(4, 110), f20, kText); break;
+    case 1: ctx.fill_utf8_text(BLPoint(4, 50), f36, "Blend2D gpq"); ctx.fill_utf8_text(BLPoint(4, 160), f72, "Ag&@"); break;
+    case 2: ctx.translate(30, 40); ctx.rotate(0.3); ctx.scale(1.5, 1.2); ctx.fill_utf8_text(BLPoint(0, 0), f14, "Rotated and scaled text"); break;
+    case 3: { BLGradient g(BLLinearGradientValues(0, 40, 300, 160)); g.add_stop(0.0, BLRgba32(0xFFFF0000u)); g.add_stop(0.5, BLRgba32(0xFF00A000u)); g.add_stop(1.0, BLRgba32(0xFF0000FFu));
+              ctx.fill_utf8_text(BLPoint(4, 80), f36, "Gradient", SIZE_MAX, g); ctx.fill_utf8_text(BLPoint(4, 150), f36, "text fill", SIZE_MAX, g); break; }
+    case 4: { BLPattern p(g_pattern_image, BL_EXTEND_MODE_REPEAT); ctx.fill_utf8_text(BLPoint(4, 120), f72, "Pat", SIZE_MAX, p); break; }
+    case 5: ctx.clip_to_rect(20, 30, 200, 90); ctx.set_global_alpha(0.6); ctx.fill_utf8_text(BLPoint(4, 70), f36, "Clipped text"); ctx.fill_utf8_text(BLPoint(4, 110), f20, kText, SIZE_MAX, BLRgba32(0xC0A02020u)); break;
+    case 6: ctx.set_stroke_width(1.5); ctx.stroke_utf8_text(BLPoint(4, 60), f36, "Stroked", SIZE_MAX, BLRgba32(0xFF2040A0u)); ctx.set_stroke_width(0.8); ctx.stroke_utf8_text(BLPoint(4, 120), f20, "thin stroke text", SIZE_MAX, BLRgba32(0xFF802020u)); break;
+    case 7: { BLStrokeOptions so; so.width = 1.2; so.transform_order = BL_STROKE_TRANSFORM_ORDER_BEFORE; ctx.set_stroke_options(so); ctx.scale(2.0, 1.4); ctx.stroke_utf8_text(BLPoint(4, 50), f20, "Before", SIZE_MAX, BLRgba32(0xFF206020u)); break; }
+    case 8: { static const uint16_t u16[] = { 'U','T','F','-','1','6',' ',0x00C5,0x00E9 }; static const uint32_t u32[] = { 'U','T','F','-','3','2',' ',0x00D8,0x00FC };
+              ctx.fill_utf16_text(BLPoint(4, 60), f36, u16, 9); ctx.fill_utf32_text(BLPoint(4, 130), f36, u32, 9); break; }
+    case 9: { BLGlyphBuffer gb; gb.set_utf8_text("Glyph run"); f36.shape(gb); ctx.fill_glyph_run(BLPoint(10, 80), f36, gb.glyph_run()); ctx.stroke_glyph_run(BLPoint(10, 150), f36, gb.glyph_run(), BLRgba32(0xFF0000A0u)); break; }
+    case 10: for (int line = 0; line < 13; line++) ctx.fill_utf8_text(BLPoint(4, 14 + line * 14.5), f11, kText); break;
+    default: ctx.fill_utf8_text(BLPoint(4.3, 40.7), f14, "fractional origin"); ctx.fill_utf8_text(BLPointI(4, 80), f14, "integer origin"); ctx.fill_utf8_text(BLPointI(4, 120), f14, "integer origin rgba32", SIZE_MAX, BLRgba32(0xFF0080FFu)); break;
+  }
+}
+
+static BLResult begin(BLContext& ctx, BLImage& img, bool gpu) {
+  BLContextCreateInfo cci {};
+  if (gpu) cci.flags = BL_CONTEXT_CREATE_FLAG_GPU_D3D12;
+  return ctx.begin(img, cci);
+}
+
+int main(int argc, char** argv) {
+  std::string out = argc > 1 ? argv[1] : ".";
+  if (g_face.create_from_file("ABeeZee-Regular.ttf") != BL_SUCCESS) { printf("font missing\n"); return 1; }
+  g_pattern_image.create(32, 32, BL_FORMAT_XRGB32);
+  { BLContext c(g_pattern_image); c.fill_all(BLRgba32(0xFF3060C0u)); c.fill_rect(0, 0, 16, 16, BLRgba32(0xFFE0A020u)); c.fill_rect(16, 16, 16, 16, BLRgba32(0xFF20A060u)); }
+
+  const int W = 320, H = 200, Z = 2;
+  const unsigned N = sizeof(kNames) / sizeof(kNames[0]);
+  BLImage sheet(3 * W * Z + 40, N * (H * Z + 24) + 30, BL_FORMAT_PRGB32);
+  BLContext sc(sheet);
+  sc.fill_all(BLRgba32(0xFF101010u));
+  BLFont label; label.create_from_face(g_face, 15.0f);
+  sc.fill_utf8_text(BLPoint(10, 20), label, "CPU (Blend2D JIT)", SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+  sc.fill_utf8_text(BLPoint(10 + W * Z + 10, 20), label, "GPU (D3D12 compute)", SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+  sc.fill_utf8_text(BLPoint(10 + 2 * (W * Z + 10), 20), label, "|difference| x32", SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+
+  printf("scene                          max_diff  pixels>0  pixels>2  pixels>5  worst(x,y)\n");
+  for (unsigned which = 0; which < N; which++) {
+    BLImage cpu(W, H, BL_FORMAT_PRGB32), gpu(W, H, BL_FORMAT_PRGB32), diff(W, H, BL_FORMAT_PRGB32);
+    { BLContext c; begin(c, cpu, false); draw_scene(c, which); c.end(); }
+    { BLContext c; if (begin(c, gpu, true)) { printf("D3D12 begin failed\n"); return 1; } draw_scene(c, which); c.end(); }
+    BLImageData a, b, d;
+    cpu.get_data(&a); gpu.get_data(&b); diff.make_mutable(&d);
+    unsigned maxd = 0, n0 = 0, n2 = 0, n5 = 0; int wx = 0, wy = 0;
+    for (int y = 0; y < H; y++) {
+      const uint32_t* ra = (const uint32_t*)((const uint8_t*)a.pixel_data + y * a.stride);
+      const uint32_t* rb = (const uint32_t*)((const uint8_t*)b.pixel_data + y * b.stride);
+      uint32_t* rd = (uint32_t*)((uint8_t*)d.pixel_data + y * d.stride);
+      for (int x = 0; x < W; x++) {
+        unsigned worst = 0;
+        for (int s = 0; s < 32; s += 8) { int ca = (ra[x] >> s) & 255, cb = (rb[x] >> s) & 255; unsigned df = unsigned(ca > cb ? ca - cb : cb - ca); if (df > worst) worst = df; }
+        if (worst > maxd) { maxd = worst; wx = x; wy = y; }
+        n0 += worst > 0; n2 += worst > 2; n5 += worst > 5;
+        unsigned v = worst * 32u > 255u ? 255u : worst * 32u;
+        rd[x] = 0xFF000000u | (v << 16) | ((v / 3) << 8);
+      }
+    }
+    printf("%-30s %8u  %8u  %8u  %8u  (%d,%d)\n", kNames[which], maxd, n0, n2, n5, wx, wy);
+    std::string base = out + "/text" + std::to_string(which);
+    cpu.write_to_file((base + "_cpu.png").c_str());
+    gpu.write_to_file((base + "_gpu.png").c_str());
+
+    if (which == 9 && maxd > 5) {
+      // 12x zoom around the worst pixel: CPU | GPU.
+      const int R = 12, S = 12;
+      BLImage zoom(2 * (2 * R + 1) * S + 10, (2 * R + 1) * S, BL_FORMAT_PRGB32);
+      BLContext zc(zoom);
+      zc.fill_all(BLRgba32(0xFF000000u));
+      zc.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST);
+      BLRectI area(wx - R, wy - R, 2 * R + 1, 2 * R + 1);
+      zc.blit_image(BLRect(0, 0, (2 * R + 1) * S, (2 * R + 1) * S), cpu, area);
+      zc.blit_image(BLRect((2 * R + 1) * S + 10, 0, (2 * R + 1) * S, (2 * R + 1) * S), gpu, area);
+      zc.end();
+      zoom.write_to_file((out + "/text9_zoom.png").c_str());
+    }
+
+    double y0 = 30 + which * (H * Z + 24);
+    sc.fill_utf8_text(BLPoint(10, y0 + 16), label, (std::string(kNames[which]) + "   max diff " + std::to_string(maxd)).c_str(), SIZE_MAX, BLRgba32(0xFFC0C0C0u));
+    sc.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST);
+    sc.blit_image(BLRect(10, y0 + 22, W * Z, H * Z), cpu);
+    sc.blit_image(BLRect(10 + W * Z + 10, y0 + 22, W * Z, H * Z), gpu);
+    sc.blit_image(BLRect(10 + 2 * (W * Z + 10), y0 + 22, W * Z, H * Z), diff);
+  }
+  sc.end();
+  sheet.write_to_file((out + "/text_cpu_gpu.png").c_str());
+
+  struct Perf { const char* name; int w, h; void (*draw)(BLContext&); };
+  static Perf perf[] = {
+    { "1280x800 400 labels 11px (1 draw each)", 1280, 800, [](BLContext& c) { BLFont f; f.create_from_face(g_face, 11.0f); for (int i = 0; i < 400; i++) c.fill_utf8_text(BLPoint((i % 10) * 125 + 4, (i / 10) * 20 + 14), f, "Label text 42", SIZE_MAX, BLRgba32(0xFF202020u)); } },
+    { "1280x800 50 lines 11px paragraph", 1280, 800, [](BLContext& c) { BLFont f; f.create_from_face(g_face, 11.0f); for (int i = 0; i < 50; i++) c.fill_utf8_text(BLPoint(4, 14 + i * 15.5), f, "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. 0123456789 The quick brown fox jumps over the lazy dog.", SIZE_MAX, BLRgba32(0xFF202020u)); } },
+    { "1920x1080 10 lines 72px", 1920, 1080, [](BLContext& c) { BLFont f; f.create_from_face(g_face, 72.0f); for (int i = 0; i < 10; i++) c.fill_utf8_text(BLPoint(10, 80 + i * 100), f, "Large headline text Ag&@ 123", SIZE_MAX, BLRgba32(0xFF202020u)); } },
+    { "1920x1080 1 line 400px", 1920, 1080, [](BLContext& c) { BLFont f; f.create_from_face(g_face, 400.0f); c.fill_utf8_text(BLPoint(10, 600), f, "Ag&@Q", SIZE_MAX, BLRgba32(0xFF202020u)); } },
+  };
+  printf("\nworkload                                 CPU ms/frame   GPU ms/frame   CPU/GPU\n");
+  int perf_index = 0;
+  for (const Perf& p : perf) {
+    double ms[2];
+    BLImage frames_out[2];
+    for (int gpu = 0; gpu < 2; gpu++) {
+      BLImage& img = frames_out[gpu];
+      img.create(p.w, p.h, BL_FORMAT_PRGB32);
+      BLContext c; begin(c, img, gpu != 0);
+      const int warm = 3, frames = 20;
+      for (int i = 0; i < warm; i++) { c.save(); p.draw(c); c.restore(); c.flush(BL_CONTEXT_FLUSH_SYNC); }
+      auto t0 = std::chrono::high_resolution_clock::now();
+      for (int i = 0; i < frames; i++) { c.save(); p.draw(c); c.restore(); c.flush(BL_CONTEXT_FLUSH_SYNC); }
+      auto t1 = std::chrono::high_resolution_clock::now();
+      ms[gpu] = std::chrono::duration<double, std::milli>(t1 - t0).count() / frames;
+      c.end();
+    }
+    printf("%-40s %12.3f   %12.3f   %6.2fx\n", p.name, ms[0], ms[1], ms[0] / ms[1]);
+
+    // CPU | GPU frame side by side at half size, with the timings as a caption.
+    const int hw = p.w / 2, hh = p.h / 2;
+    BLImage shot(2 * hw + 30, hh + 40, BL_FORMAT_PRGB32);
+    BLContext c(shot);
+    c.fill_all(BLRgba32(0xFF101010u));
+    char cap[256];
+    snprintf(cap, sizeof(cap), "%s   CPU %.2f ms   |   GPU %.2f ms   (frame = draws + flush SYNC incl. readback)", p.name, ms[0], ms[1]);
+    c.fill_utf8_text(BLPoint(10, 22), label, cap, SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+    // The frames are dark text on a transparent image: show them over a light background (screenshot only).
+    c.fill_rect(BLRect(10, 32, hw, hh), BLRgba32(0xFFF4F4F0u));
+    c.fill_rect(BLRect(20 + hw, 32, hw, hh), BLRgba32(0xFFF4F4F0u));
+    c.blit_image(BLRect(10, 32, hw, hh), frames_out[0]);
+    c.blit_image(BLRect(20 + hw, 32, hw, hh), frames_out[1]);
+    c.end();
+    shot.write_to_file((out + "/perf_text" + std::to_string(perf_index++) + ".png").c_str());
+  }
+  return 0;
+}

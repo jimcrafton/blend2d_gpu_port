@@ -2,3 +2,7 @@
 /build
 /build_*
 /3rdparty
+/out/
+.vs/
+.claude/settings.local.json
+.mcp.json

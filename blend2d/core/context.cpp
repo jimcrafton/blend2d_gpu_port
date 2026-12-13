@@ -11,6 +11,10 @@
 #include <blend2d/core/runtime_p.h>
 #include <blend2d/raster/rastercontext_p.h>
 
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  #include <blend2d/d3d12/d3d12context_p.h>
+#endif
+
 namespace bl::ContextInternal {
 
 // bl::Context - Globals
@@ -322,9 +326,94 @@ BL_API_IMPL BLResult bl_context_begin(BLContextCore* self, BLImageCore* image, c
     cci = &bl::ContextInternal::no_create_info;
 
   BLContextCore newO;
+
+  if (cci->flags & BL_CONTEXT_CREATE_FLAG_GPU_D3D12) {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+    // No fallback to the raster context - a failed GPU context is reported to the caller.
+    BL_PROPAGATE(bl_d3d12_context_init_impl(&newO, image, nullptr));
+    return bl::ObjectInternal::replace_virtual_instance(self, &newO);
+#else
+    return bl_make_error(BL_ERROR_INVALID_CREATE_FLAGS);
+#endif
+  }
+
   BL_PROPAGATE(bl_raster_context_init_impl(&newO, image, cci));
 
   return bl::ObjectInternal::replace_virtual_instance(self, &newO);
+}
+
+BL_API_IMPL BLResult bl_context_begin_d3d12(BLContextCore* self, BLImageCore* image, const BLD3D12ContextCreateInfo* d3d12_cci) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  // Reject empty images.
+  if (image->dcast().is_empty())
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  BLContextCore newO;
+  BL_PROPAGATE(bl_d3d12_context_init_impl(&newO, image, d3d12_cci));
+
+  return bl::ObjectInternal::replace_virtual_instance(self, &newO);
+#else
+  bl_unused(self, image, d3d12_cci);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
+BL_API_IMPL BLResult bl_context_begin_d3d12_surface(BLContextCore* self, BLD3D12SurfaceCore* surface) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  BLContextCore newO;
+  BL_PROPAGATE(bl_d3d12_context_init_surface_impl(&newO, surface));
+
+  return bl::ObjectInternal::replace_virtual_instance(self, &newO);
+#else
+  bl_unused(self, surface);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_create(BLD3D12SurfaceCore* self, const BLD3D12SurfaceCreateInfo* info) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_create_impl(self, info);
+#else
+  bl_unused(self, info);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_destroy(BLD3D12SurfaceCore* self) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_destroy_impl(self);
+#else
+  // Nothing can have been created, so there is nothing to destroy.
+  bl_unused(self);
+  return BL_SUCCESS;
+#endif
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_resize(BLD3D12SurfaceCore* self, uint32_t width, uint32_t height) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_resize_impl(self, width, height);
+#else
+  bl_unused(self, width, height);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_get_resource(const BLD3D12SurfaceCore* self, void** resource_out) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_get_resource_impl(self, resource_out);
+#else
+  bl_unused(self, resource_out);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
+}
+
+BL_API_IMPL BLResult bl_d3d12_surface_upload_rect(BLD3D12SurfaceCore* self, const BLRectI* rect, const BLImageCore* image) noexcept {
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  return bl_d3d12_surface_upload_rect_impl(self, rect, image);
+#else
+  bl_unused(self, rect, image);
+  return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+#endif
 }
 
 BL_API_IMPL BLResult bl_context_end(BLContextCore* self) noexcept {
@@ -1760,4 +1849,8 @@ void bl_context_rt_init(BLRuntimeContext* rt) noexcept {
 
   // Initialize built-in rendering context implementations.
   bl_raster_context_on_init(rt);
+
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  bl_d3d12_context_on_init(rt);
+#endif
 }

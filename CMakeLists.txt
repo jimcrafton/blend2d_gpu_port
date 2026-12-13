@@ -39,6 +39,7 @@ option(BLEND2D_NO_TLS          "Disable 'blend2d' use of TLS (development)" OFF)
 option(BLEND2D_NO_FUTEX        "Disable 'blend2d' use of futexes (development)" OFF)
 option(BLEND2D_NO_INSTALL      "Disable 'blend2d' install support for cmake (development/deployment)" OFF)
 option(BLEND2D_EXTERNAL_ASMJIT "Enable support for external asmjit library (no support by upstream)" OFF)
+option(BL_BUILD_OPT_GPU_D3D12  "Enable experimental Direct3D 12 compute backend (Windows only)" OFF)
 
 # Avoid linking to the C++ stdlib by default if blend2d is being built as a shared library with bundled asmjit.
 if (NOT BLEND2D_STATIC AND NOT BLEND2D_EXTERNAL_ASMJIT)
@@ -839,6 +840,137 @@ else()
   endif()
 endif()
 
+# Dependency: Direct3D 12 (optional GPU compute backend).
+if (BL_BUILD_OPT_GPU_D3D12)
+  if (NOT WIN32)
+    message(FATAL_ERROR "[blend2d] BL_BUILD_OPT_GPU_D3D12 requires Windows")
+  endif()
+
+  # d3d12.lib and dxgi.lib come from the Windows SDK, so check that its headers are reachable.
+  include(CheckIncludeFileCXX)
+  check_include_file_cxx("d3d12.h" BLEND2D_HAS_D3D12_HEADER)
+  check_include_file_cxx("dxgi1_6.h" BLEND2D_HAS_DXGI1_6_HEADER)
+  if (NOT BLEND2D_HAS_D3D12_HEADER OR NOT BLEND2D_HAS_DXGI1_6_HEADER)
+    message(FATAL_ERROR "[blend2d] Windows SDK with Direct3D 12 headers not found")
+  endif()
+
+  list(APPEND BLEND2D_LIBS d3d12 dxgi)
+  list(APPEND BLEND2D_PRIVATE_CFLAGS -DBL_BUILD_OPT_GPU_D3D12)
+  list(APPEND BLEND2D_SRC_LIST
+    blend2d/d3d12/d3d12context.cpp
+    blend2d/d3d12/d3d12context_p.h
+    blend2d/d3d12/d3d12binning.cpp
+    blend2d/d3d12/d3d12binning_p.h
+    blend2d/d3d12/d3d12binning_test.cpp
+    blend2d/d3d12/d3d12composition_p.h
+    blend2d/d3d12/d3d12context_test.cpp
+    blend2d/d3d12/d3d12contextimpl_p.h
+    blend2d/d3d12/d3d12device.cpp
+    blend2d/d3d12/d3d12device_p.h
+    blend2d/d3d12/d3d12flatten.cpp
+    blend2d/d3d12/d3d12flatten_p.h
+    blend2d/d3d12/d3d12flatten_test.cpp
+    blend2d/d3d12/d3d12merge.cpp
+    blend2d/d3d12/d3d12merge_p.h
+    blend2d/d3d12/d3d12profile_p.h
+    blend2d/d3d12/d3d12raster.cpp
+    blend2d/d3d12/d3d12raster_p.h
+    blend2d/d3d12/d3d12raster_test.cpp
+    blend2d/d3d12/d3d12surface.cpp
+    blend2d/d3d12/d3d12surface_p.h
+    blend2d/d3d12/d3d12surface_test.cpp
+    blend2d/d3d12/d3d12readback.cpp
+    blend2d/d3d12/d3d12readback_p.h
+    blend2d/d3d12/d3d12readback_test.cpp
+    blend2d/d3d12/d3d12transient.cpp
+    blend2d/d3d12/d3d12transient_p.h
+    blend2d/d3d12/d3d12transient_test.cpp)
+  message(STATUS "[blend2d] Direct3D 12 backend enabled ('BL_BUILD_OPT_GPU_D3D12=${BL_BUILD_OPT_GPU_D3D12}')")
+
+  # dxc.exe is required to compile HLSL shaders at build time.
+  file(GLOB BLEND2D_DXC_HINTS "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64")
+  list(SORT BLEND2D_DXC_HINTS ORDER DESCENDING)
+  find_program(BLEND2D_DXC_EXECUTABLE dxc HINTS ${BLEND2D_DXC_HINTS})
+  if (NOT BLEND2D_DXC_EXECUTABLE)
+    message(FATAL_ERROR "[blend2d] dxc.exe not found (required to compile HLSL shaders, set BLEND2D_DXC_EXECUTABLE)")
+  endif()
+  message(STATUS "[blend2d] DXC found: ${BLEND2D_DXC_EXECUTABLE}")
+
+  # blend2d_add_hlsl_shader(<name> <source.hlsl> [ENTRY <fn>] [PROFILE <profile>])
+  #
+  # Compiles <source.hlsl> with dxc into "${BLEND2D_SHADER_GEN_DIR}/<name>.h" which defines
+  # `const unsigned char g_<name>_cs[]`. The output is appended to BLEND2D_SHADER_HEADERS.
+  set(BLEND2D_SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/d3d12")
+  set(BLEND2D_SHADER_HEADERS "")
+  set(BLEND2D_SHADER_SOURCES "")
+  file(MAKE_DIRECTORY "${BLEND2D_SHADER_GEN_DIR}")
+
+  function(blend2d_add_hlsl_shader name source)
+    cmake_parse_arguments(ARG "" "ENTRY;PROFILE" "DEPENDS" ${ARGN})
+    if (NOT ARG_ENTRY)
+      set(ARG_ENTRY main)
+    endif()
+    if (NOT ARG_PROFILE)
+      set(ARG_PROFILE cs_6_0)
+    endif()
+
+    set(src "${CMAKE_CURRENT_LIST_DIR}/${source}")
+    set(out "${BLEND2D_SHADER_GEN_DIR}/${name}.h")
+    add_custom_command(
+      OUTPUT  "${out}"
+      COMMAND "${BLEND2D_DXC_EXECUTABLE}" -nologo -T ${ARG_PROFILE} -E ${ARG_ENTRY} -Vn g_${name}_cs -Fh "${out}" "${src}"
+      DEPENDS "${src}" ${ARG_DEPENDS}
+      COMMENT "dxc ${source} -> ${name}.h"
+      VERBATIM)
+    # Keep the VS generator from compiling the .hlsl with its own (fxc) HLSL item type.
+    set_source_files_properties("${src}" PROPERTIES HEADER_FILE_ONLY TRUE VS_TOOL_OVERRIDE "None")
+
+    set(BLEND2D_SHADER_HEADERS ${BLEND2D_SHADER_HEADERS} "${out}" PARENT_SCOPE)
+    set(BLEND2D_SHADER_SOURCES ${BLEND2D_SHADER_SOURCES} "${src}" PARENT_SCOPE)
+  endfunction()
+
+  blend2d_add_hlsl_shader(smoke blend2d/d3d12/shaders/smoke.hlsl)
+  blend2d_add_hlsl_shader(fill_test blend2d/d3d12/shaders/fill_test.hlsl)
+  # Shader libraries (no resources of their own, no entry points), included by the shaders below (Task 6.9b: the code
+  # shared by the per-draw passes and merged.hlsl). Every shader that includes one depends on it.
+  set(BLEND2D_COMPOSITION_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/composition.hlsl")
+  set(BLEND2D_FLATTENCOMMON_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/flattencommon.hlsl")
+  set(BLEND2D_BINCOMMON_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/bincommon.hlsl")
+  set(BLEND2D_RASTERCOMMON_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/rastercommon.hlsl")
+  set(BLEND2D_HLSL_LIBRARIES
+    "${BLEND2D_COMPOSITION_HLSL}"
+    "${BLEND2D_FLATTENCOMMON_HLSL}"
+    "${BLEND2D_BINCOMMON_HLSL}"
+    "${BLEND2D_RASTERCOMMON_HLSL}")
+  set_source_files_properties(${BLEND2D_HLSL_LIBRARIES} PROPERTIES HEADER_FILE_ONLY TRUE VS_TOOL_OVERRIDE "None")
+  set(BLEND2D_SHADER_SOURCES ${BLEND2D_SHADER_SOURCES} ${BLEND2D_HLSL_LIBRARIES})
+
+  blend2d_add_hlsl_shader(flatten blend2d/d3d12/shaders/flatten.hlsl DEPENDS "${BLEND2D_FLATTENCOMMON_HLSL}")
+  blend2d_add_hlsl_shader(flatten_clear blend2d/d3d12/shaders/flatten.hlsl ENTRY clear_counter DEPENDS "${BLEND2D_FLATTENCOMMON_HLSL}")
+  blend2d_add_hlsl_shader(bin_clear blend2d/d3d12/shaders/binning.hlsl ENTRY bin_clear DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
+  blend2d_add_hlsl_shader(bin_count blend2d/d3d12/shaders/binning.hlsl ENTRY bin_count DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
+  blend2d_add_hlsl_shader(bin_scan blend2d/d3d12/shaders/binning.hlsl ENTRY bin_scan DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
+  blend2d_add_hlsl_shader(bin_fill blend2d/d3d12/shaders/binning.hlsl ENTRY bin_fill DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
+
+  set(BLEND2D_RASTER_HLSL_DEPS "${BLEND2D_COMPOSITION_HLSL}" "${BLEND2D_RASTERCOMMON_HLSL}")
+  blend2d_add_hlsl_shader(raster_clear blend2d/d3d12/shaders/raster.hlsl ENTRY raster_clear DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
+  blend2d_add_hlsl_shader(raster_delta blend2d/d3d12/shaders/raster.hlsl ENTRY raster_delta DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
+  blend2d_add_hlsl_shader(raster_scan blend2d/d3d12/shaders/raster.hlsl ENTRY raster_scan DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
+  blend2d_add_hlsl_shader(raster_fine blend2d/d3d12/shaders/raster.hlsl ENTRY raster DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
+
+  # Merged draws (Task 6.9b): all draws of a group in shared passes.
+  blend2d_add_hlsl_shader(merged_clear blend2d/d3d12/shaders/merged.hlsl ENTRY group_clear DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_flatten blend2d/d3d12/shaders/merged.hlsl ENTRY flatten DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_segments blend2d/d3d12/shaders/merged.hlsl ENTRY segment_pass DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_scan_blocks blend2d/d3d12/shaders/merged.hlsl ENTRY tile_scan_blocks DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_scan_backdrop blend2d/d3d12/shaders/merged.hlsl ENTRY backdrop_scan DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_scan_top blend2d/d3d12/shaders/merged.hlsl ENTRY tile_scan_top DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_bin_fill blend2d/d3d12/shaders/merged.hlsl ENTRY bin_fill DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  blend2d_add_hlsl_shader(merged_fine blend2d/d3d12/shaders/merged.hlsl ENTRY fine DEPENDS ${BLEND2D_HLSL_LIBRARIES})
+  add_custom_target(blend2d_shaders DEPENDS ${BLEND2D_SHADER_HEADERS} SOURCES ${BLEND2D_SHADER_SOURCES})
+  list(APPEND BLEND2D_SRC_LIST blend2d/d3d12/d3d12shaders_p.h)
+endif()
+
 # Find asmjit dependency if building with JIT.
 if (BLEND2D_BUILD_WITH_JIT)
   if (BLEND2D_EXTERNAL_ASMJIT)
@@ -992,6 +1124,12 @@ target_include_directories(blend2d BEFORE PUBLIC $<BUILD_INTERFACE:${BLEND2D_INC
                                                  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 add_library(blend2d::blend2d ALIAS blend2d)
 
+if (BL_BUILD_OPT_GPU_D3D12)
+  # Generated shader headers must exist before the library is compiled.
+  add_dependencies(blend2d blend2d_shaders)
+  target_include_directories(blend2d BEFORE PRIVATE ${BLEND2D_SHADER_GEN_DIR})
+endif()
+
 # Add Blend2D install instructions (library and public headers).
 if (NOT BLEND2D_NO_INSTALL)
   message(STATUS "[blend2d] Enabling install support ('BLEND2D_NO_INSTALL=OFF')")
@@ -1063,6 +1201,12 @@ if (BLEND2D_TEST)
       INCLUDE_DIRS ${ASMJIT_INCLUDE_DIRS} ${BLEND2D_INCLUDE_DIRS})
   endif()
 
+  if (BL_BUILD_OPT_GPU_D3D12)
+    # The runner compiles the D3D12 sources (and unit tests) itself, so it needs the generated shader headers too.
+    add_dependencies(bl_test_runner blend2d_shaders)
+    target_include_directories(bl_test_runner PRIVATE ${BLEND2D_SHADER_GEN_DIR})
+  endif()
+
   # bl_test_context_xxx are all based on the same base-app.
   foreach(app bl_test_context_simple bl_test_context_mt bl_test_context_jit)
     blend2d_add_target(${app} TEST
@@ -1082,6 +1226,34 @@ if (BLEND2D_TEST)
     CFLAGS     ${BLEND2D_PRIVATE_CFLAGS}
     CFLAGS_DBG ${BLEND2D_PRIVATE_CFLAGS_DBG}
     CFLAGS_REL ${BLEND2D_PRIVATE_CFLAGS_REL})
+
+  if (BL_BUILD_OPT_GPU_D3D12)
+    blend2d_add_target(bl_test_context_d3d12 TEST
+      SOURCES    blend2d-testing/tests/bl_test_context_d3d12.cpp
+                 blend2d-testing/tests/bl_test_context_baseapp.cpp
+                 blend2d-testing/tests/bl_test_context_baseapp.h
+                 blend2d-testing/tests/bl_test_context_utilities.h
+      LIBRARIES  blend2d::blend2d
+      CFLAGS     ${BLEND2D_PRIVATE_CFLAGS}
+      CFLAGS_DBG ${BLEND2D_PRIVATE_CFLAGS_DBG}
+      CFLAGS_REL ${BLEND2D_PRIVATE_CFLAGS_REL})
+
+    blend2d_add_target(bl_test_d3d12_device EXECUTABLE
+      SOURCES    blend2d-testing/tests/bl_test_d3d12_device.cpp
+      LIBRARIES  blend2d::blend2d d3d12 dxgi
+      CFLAGS     ${BLEND2D_PRIVATE_CFLAGS}
+      CFLAGS_DBG ${BLEND2D_PRIVATE_CFLAGS_DBG}
+      CFLAGS_REL ${BLEND2D_PRIVATE_CFLAGS_REL})
+
+    # D3D12 vs CPU benchmark (Task 6.9), uses the debug profiling interface in blend2d/d3d12/d3d12profile_p.h.
+    blend2d_add_target(bl_bench_d3d12 EXECUTABLE
+      SOURCES      blend2d-testing/bench/bl_bench_d3d12.cpp
+      LIBRARIES    blend2d::blend2d
+      CFLAGS       ${BLEND2D_PRIVATE_CFLAGS}
+      CFLAGS_DBG   ${BLEND2D_PRIVATE_CFLAGS_DBG}
+      CFLAGS_REL   ${BLEND2D_PRIVATE_CFLAGS_REL}
+      INCLUDE_DIRS ${CMAKE_CURRENT_LIST_DIR})
+  endif()
 
   # Add a limited version of 'bl_bench' in case we are building tests, but not demos.
   if (NOT BLEND2D_DEMOS)

@@ -1,0 +1,5 @@
+workload,width,height,draw_calls,cpu_ms,cpu_min_ms,gpu_rec_ms,gpu_wait_ms,gpu_frame_ms,gpu_frame_min_ms,gpu_frame_profiled_ms,gpu_batch_ms,gpu_flatten_ms,gpu_bin_ms,gpu_raster_ms,batches,oom_submits,gpu_draws,uploads,upload_kb,scratch_kb,segments_reserved,segments_used,entries_reserved,entries_used,max_diff
+rects-aligned,320,200,1001,0.0082,0.0081,0.3903,1.2159,1.6117,1.5901,1.6770,1.1395,0.2133,0.4723,0.4396,1.00,0.00,78.0,0.0,39.0,180.0,390,312,7370,573,0
+rects-aligned,640,400,1001,0.0183,0.0181,1.6495,4.0762,5.6541,5.2446,5.6700,4.0643,0.7731,1.6700,1.5739,2.00,0.00,274.0,0.0,137.0,633.2,1370,1096,26690,2065,0
+rects-aligned,1280,800,1001,0.0557,0.0545,6.3586,9.6109,16.0019,15.7610,16.3366,14.8215,2.6851,6.1525,5.8110,4.00,0.00,1001.0,0.0,500.5,2319.0,5005,4004,100020,8130,0
+rects-aligned,2560,1600,1001,0.2559,0.2430,6.5161,9.6017,16.1376,15.8187,16.3620,14.7690,2.6453,6.1291,5.8291,4.00,0.00,1001.0,0.0,500.5,2511.0,5005,4004,101970,8260,0

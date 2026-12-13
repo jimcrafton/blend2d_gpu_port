@@ -1,0 +1,159 @@
+// Scratch tool (not part of the repo): renders the Task 6.8c gradient scenes on the CPU and the D3D12 context, writes
+// screenshots (CPU | GPU | diff x32) and per-scene max diffs, then times a few gradient workloads on both contexts.
+#include <blend2d/blend2d.h>
+#include <chrono>
+#include <stdio.h>
+#include <string>
+#include <vector>
+
+static void add_stops(BLGradient& g) {
+  g.add_stop(0.00, BLRgba32(0xFFFF0000u));
+  g.add_stop(0.30, BLRgba32(0x8000FF00u));
+  g.add_stop(0.65, BLRgba32(0xFF0000FFu));
+  g.add_stop(1.00, BLRgba32(0xC0FFFF80u));
+}
+
+static const char* kNames[] = {
+  "linear PAD", "linear REPEAT", "linear REFLECT",
+  "radial PAD", "radial REPEAT", "radial REFLECT",
+  "conic", "conic repeat 2.5 rotated",
+  "linear grad+user transform", "radial focal radius sheared",
+  "stroke global alpha", "linear DITHER REFLECT", "radial DITHER", "conic DITHER",
+  "SMOOTH quality", "solid + empty", "radial focal near border", "SRC_COPY clipped"
+};
+
+// Same scenes as d3d12context_test.cpp "Gradient styles".
+static void draw_scene(BLContext& ctx, unsigned which) {
+  ctx.set_flatten_tolerance(0.01);
+  ctx.set_comp_op(BL_COMP_OP_SRC_COPY);
+  ctx.fill_all(BLRgba32(0xFF203040u));
+  ctx.set_comp_op(BL_COMP_OP_SRC_OVER);
+  BLExtendMode extend = BLExtendMode(which % 3u);
+  if (which < 3) { BLGradient g(BLLinearGradientValues(40.3, 30.7, 95.2, 70.1), extend); add_stops(g); ctx.fill_rect(10, 10, 180, 130, g); }
+  else if (which < 6) { BLGradient g(BLRadialGradientValues(100.0, 75.0, 82.5, 60.25, 38.0), extend); add_stops(g); ctx.fill_rect(10, 10, 180, 130, g); }
+  else if (which == 6) { BLGradient g(BLConicGradientValues(97.5, 72.3, 0.7)); add_stops(g); ctx.fill_circle(100, 75, 70, g); }
+  else if (which == 7) { BLGradient g(BLConicGradientValues(0.0, 0.0, -0.3, 2.5)); add_stops(g); ctx.translate(100.0, 75.0); ctx.rotate(0.45); ctx.set_fill_style(g); ctx.fill_rect(-90, -65, 180, 130); }
+  else if (which == 8) { BLGradient g(BLLinearGradientValues(0.0, 0.0, 30.0, 0.0), BL_EXTEND_MODE_REFLECT); add_stops(g); g.rotate(0.8); g.scale(1.3, 0.7); ctx.translate(20.5, 15.25); ctx.scale(1.1); ctx.fill_round_rect(BLRoundRect(0, 0, 150, 110, 15), g); }
+  else if (which == 9) { BLGradient g(BLRadialGradientValues(0.0, 0.0, 12.0, -6.0, 45.0, 9.0), BL_EXTEND_MODE_REPEAT); add_stops(g); g.set_transform(BLMatrix2D(1.0, 0.2, -0.35, 0.9, 100.0, 75.0)); ctx.fill_rect(10, 10, 180, 130, g); }
+  else if (which == 10) { BLGradient g(BLLinearGradientValues(20.0, 20.0, 180.0, 130.0)); add_stops(g); ctx.set_global_alpha(0.6); ctx.set_stroke_width(14.0); ctx.set_stroke_style(g); ctx.stroke_circle(100, 75, 50); ctx.set_stroke_alpha(0.5); ctx.stroke_line(15, 140, 185, 15); }
+  else if (which <= 13) {
+    ctx.set_gradient_quality(BL_GRADIENT_QUALITY_DITHER);
+    BLGradient g;
+    if (which == 11) g.create(BLLinearGradientValues(10.0, 0.0, 120.0, 40.0), BL_EXTEND_MODE_REFLECT);
+    else if (which == 12) g.create(BLRadialGradientValues(90.0, 70.0, 110.0, 80.0, 90.0), BL_EXTEND_MODE_PAD);
+    else g.create(BLConicGradientValues(100.0, 75.0, 1.1));
+    g.add_stop(0.0, BLRgba32(0xFF102030u)); g.add_stop(0.5, BLRgba32(0xC0283848u)); g.add_stop(1.0, BLRgba32(0xFF182838u));
+    ctx.fill_rect(10, 10, 180, 130, g);
+  }
+  else if (which == 14) { ctx.set_gradient_quality(BL_GRADIENT_QUALITY_SMOOTH); BLGradient g(BLRadialGradientValues(70.0, 60.0, 80.0, 70.0, 60.0), BL_EXTEND_MODE_REFLECT); add_stops(g); ctx.fill_circle(100, 75, 65, g); }
+  else if (which == 15) { BLGradient s(BLLinearGradientValues(0, 0, 100, 0)); s.add_stop(0.5, BLRgba32(0x80FF8040u)); ctx.fill_rect(20, 20, 80, 60, s); BLGradient e(BLLinearGradientValues(0, 0, 100, 0)); ctx.fill_rect(60, 50, 100, 80, e); }
+  else if (which == 16) { BLGradient g(BLRadialGradientValues(100.0, 75.0, 149.8, 75.0, 50.0), BL_EXTEND_MODE_PAD); add_stops(g); ctx.fill_rect(10, 10, 180, 130, g); }
+  else { BLGradient g(BLLinearGradientValues(0.0, 150.0, 200.0, 0.0), BL_EXTEND_MODE_REPEAT); add_stops(g); ctx.clip_to_rect(30, 20, 120, 100); ctx.set_comp_op(BL_COMP_OP_SRC_COPY); ctx.fill_circle(100, 75, 60, g); }
+}
+
+static BLResult begin(BLContext& ctx, BLImage& img, bool gpu) {
+  BLContextCreateInfo cci {};
+  if (gpu) cci.flags = BL_CONTEXT_CREATE_FLAG_GPU_D3D12;
+  return ctx.begin(img, cci);
+}
+
+int main(int argc, char** argv) {
+  std::string out = argc > 1 ? argv[1] : ".";
+  const int W = 200, H = 150, Z = 2;
+
+  // Contact sheet: one row per scene, CPU | GPU | diff x32, each scaled 2x.
+  BLImage sheet(3 * W * Z + 40, int(sizeof(kNames) / sizeof(kNames[0])) * (H * Z + 24) + 30, BL_FORMAT_PRGB32);
+  BLContext sc(sheet);
+  sc.fill_all(BLRgba32(0xFF101010u));
+  BLFontFace face; BLFont font;
+  bool has_font = face.create_from_file("ABeeZee-Regular.ttf") == BL_SUCCESS && font.create_from_face(face, 15.0f) == BL_SUCCESS;
+  if (has_font) {
+    sc.fill_utf8_text(BLPoint(10, 20), font, "CPU (Blend2D JIT)", SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+    sc.fill_utf8_text(BLPoint(10 + W * Z + 20, 20), font, "GPU (D3D12 compute)", SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+    sc.fill_utf8_text(BLPoint(10 + 2 * (W * Z + 20) - 20, 20), font, "|difference| x32", SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+  }
+
+  printf("scene                              max_diff  pixels>0  pixels>2\n");
+  for (unsigned which = 0; which < sizeof(kNames) / sizeof(kNames[0]); which++) {
+    BLImage cpu(W, H, BL_FORMAT_PRGB32), gpu(W, H, BL_FORMAT_PRGB32), diff(W, H, BL_FORMAT_PRGB32);
+    { BLContext c; begin(c, cpu, false); draw_scene(c, which); c.end(); }
+    { BLContext c; BLResult r = begin(c, gpu, true); if (r) { printf("D3D12 begin failed %08X\n", r); return 1; } draw_scene(c, which); c.end(); }
+
+    BLImageData a, b, d;
+    cpu.get_data(&a); gpu.get_data(&b); diff.make_mutable(&d);
+    unsigned maxd = 0, n0 = 0, n2 = 0;
+    for (int y = 0; y < H; y++) {
+      const uint32_t* ra = (const uint32_t*)((const uint8_t*)a.pixel_data + y * a.stride);
+      const uint32_t* rb = (const uint32_t*)((const uint8_t*)b.pixel_data + y * b.stride);
+      uint32_t* rd = (uint32_t*)((uint8_t*)d.pixel_data + y * d.stride);
+      for (int x = 0; x < W; x++) {
+        unsigned worst = 0;
+        for (int s = 0; s < 32; s += 8) { int ca = (ra[x] >> s) & 255, cb = (rb[x] >> s) & 255; unsigned df = unsigned(ca > cb ? ca - cb : cb - ca); if (df > worst) worst = df; }
+        if (worst > maxd) maxd = worst;
+        n0 += worst > 0; n2 += worst > 2;
+        unsigned v = worst * 32u > 255u ? 255u : worst * 32u;
+        rd[x] = 0xFF000000u | (v << 16) | ((v / 3) << 8);
+      }
+    }
+    printf("%-34s %8u  %8u  %8u\n", kNames[which], maxd, n0, n2);
+
+    std::string base = out + "/scene" + std::to_string(which);
+    cpu.write_to_file((base + "_cpu.png").c_str());
+    gpu.write_to_file((base + "_gpu.png").c_str());
+
+    double y0 = 30 + which * (H * Z + 24);
+    if (has_font) sc.fill_utf8_text(BLPoint(10, y0 + 16), font, (std::string(kNames[which]) + "   max diff " + std::to_string(maxd)).c_str(), SIZE_MAX, BLRgba32(0xFFC0C0C0u));
+    sc.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST);
+    sc.blit_image(BLRect(10, y0 + 22, W * Z, H * Z), cpu);
+    sc.blit_image(BLRect(10 + W * Z + 10, y0 + 22, W * Z, H * Z), gpu);
+    sc.blit_image(BLRect(10 + 2 * (W * Z + 10), y0 + 22, W * Z, H * Z), diff);
+  }
+  sc.end();
+  sheet.write_to_file((out + "/gradients_cpu_gpu.png").c_str());
+
+  // Timing. One frame = the draws + flush(SYNC); the GPU context also copies the target back into the image in flush.
+  struct Perf { const char* name; int w, h; void (*draw)(BLContext&); };
+  static Perf perf[] = {
+    { "1920x1080 fill_all linear", 1920, 1080, [](BLContext& c) { BLGradient g(BLLinearGradientValues(0, 0, 1920, 1080)); add_stops(g); c.fill_all(g); } },
+    { "1920x1080 fill_all radial", 1920, 1080, [](BLContext& c) { BLGradient g(BLRadialGradientValues(960, 540, 900, 500, 700)); add_stops(g); c.fill_all(g); } },
+    { "1920x1080 fill_all conic", 1920, 1080, [](BLContext& c) { BLGradient g(BLConicGradientValues(960, 540, 0.3)); add_stops(g); c.fill_all(g); } },
+    { "1920x1080 fill_all linear DITHER", 1920, 1080, [](BLContext& c) { c.set_gradient_quality(BL_GRADIENT_QUALITY_DITHER); BLGradient g(BLLinearGradientValues(0, 0, 1920, 1080)); add_stops(g); c.fill_all(g); } },
+    { "1920x1080 10 big radial circles", 1920, 1080, [](BLContext& c) { for (int i = 0; i < 10; i++) { BLGradient g(BLRadialGradientValues(200 + i * 160, 540, 180 + i * 160, 500, 400)); add_stops(g); c.fill_circle(200 + i * 160, 540, 400, g); } } },
+    { "1280x800 400 UI buttons (linear)", 1280, 800, [](BLContext& c) { for (int i = 0; i < 400; i++) { double x = (i % 10) * 125 + 5, y = (i / 10) * 20; BLGradient g(BLLinearGradientValues(0, y, 0, y + 18)); g.add_stop(0, BLRgba32(0xFFF0F0F0u)); g.add_stop(1, BLRgba32(0xFFC8C8D0u)); c.fill_round_rect(BLRoundRect(x, y, 118, 18, 4), g); } } },
+    { "1280x800 400 UI buttons (solid)", 1280, 800, [](BLContext& c) { for (int i = 0; i < 400; i++) { double x = (i % 10) * 125 + 5, y = (i / 10) * 20; c.fill_round_rect(BLRoundRect(x, y, 118, 18, 4), BLRgba32(0xFFE0E0E8u)); } } },
+  };
+
+  printf("\nworkload                              CPU ms/frame   GPU ms/frame   CPU/GPU\n");
+  int perf_index = 0;
+  for (const Perf& p : perf) {
+    double ms[2];
+    BLImage frames_out[2];
+    for (int gpu = 0; gpu < 2; gpu++) {
+      BLImage& img = frames_out[gpu];
+      img.create(p.w, p.h, BL_FORMAT_PRGB32);
+      BLContext c; begin(c, img, gpu != 0);
+      const int warm = 3, frames = 30;
+      for (int i = 0; i < warm; i++) { c.save(); p.draw(c); c.restore(); c.flush(BL_CONTEXT_FLUSH_SYNC); }
+      auto t0 = std::chrono::high_resolution_clock::now();
+      for (int i = 0; i < frames; i++) { c.save(); p.draw(c); c.restore(); c.flush(BL_CONTEXT_FLUSH_SYNC); }
+      auto t1 = std::chrono::high_resolution_clock::now();
+      ms[gpu] = std::chrono::duration<double, std::milli>(t1 - t0).count() / frames;
+      c.end();
+    }
+    printf("%-36s %12.3f   %12.3f   %6.2fx\n", p.name, ms[0], ms[1], ms[0] / ms[1]);
+
+    // CPU | GPU frame side by side at half size, with the timings as a caption.
+    const int hw = p.w / 2, hh = p.h / 2;
+    BLImage shot(2 * hw + 30, hh + 40, BL_FORMAT_PRGB32);
+    BLContext c(shot);
+    c.fill_all(BLRgba32(0xFF101010u));
+    char cap[256];
+    snprintf(cap, sizeof(cap), "%s   CPU %.2f ms   |   GPU %.2f ms   (frame = draws + flush SYNC incl. readback)", p.name, ms[0], ms[1]);
+    if (has_font) c.fill_utf8_text(BLPoint(10, 22), font, cap, SIZE_MAX, BLRgba32(0xFFFFFFFFu));
+    c.blit_image(BLRect(10, 32, hw, hh), frames_out[0]);
+    c.blit_image(BLRect(20 + hw, 32, hw, hh), frames_out[1]);
+    c.end();
+    shot.write_to_file((out + "/perf_gradient" + std::to_string(perf_index++) + ".png").c_str());
+  }
+  return 0;
+}

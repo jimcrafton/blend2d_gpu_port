@@ -39,8 +39,11 @@ BL_DEFINE_ENUM(BLContextType) {
   //! Software-accelerated rendering context.
   BL_CONTEXT_TYPE_RASTER = 3,
 
+  //! GPU-accelerated rendering context (Direct3D 12 compute, experimental).
+  BL_CONTEXT_TYPE_D3D12 = 4,
+
   //! Maximum value of `BLContextType`.
-  BL_CONTEXT_TYPE_MAX_VALUE = 3
+  BL_CONTEXT_TYPE_MAX_VALUE = 4
 
   BL_FORCE_ENUM_UINT32(BL_CONTEXT_TYPE)
 };
@@ -148,7 +151,12 @@ BL_DEFINE_ENUM(BLContextCreateFlags) {
   BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_LOGGING = 0x04000000u,
 
   //! Override CPU features when creating isolated context.
-  BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES = 0x08000000u
+  BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES = 0x08000000u,
+
+  //! Requests the experimental Direct3D 12 compute rendering context. Creates its own device unless the context is
+  //! created by ef bl_context_begin_d3d12(). Fails with ef BL_ERROR_INVALID_CREATE_FLAGS when Blend2D was not built
+  //! with `BL_BUILD_OPT_GPU_D3D12`. Never falls back to the raster context.
+  BL_CONTEXT_CREATE_FLAG_GPU_D3D12 = 0x10000000u
 
   BL_FORCE_ENUM_UINT32(BL_CONTEXT_CREATE_FLAG)
 };
@@ -365,6 +373,56 @@ struct BLContextCreateInfo {
 #ifdef __cplusplus
   BL_INLINE_NODEBUG void reset() noexcept { *this = BLContextCreateInfo{}; }
 #endif
+};
+
+//! Direct3D 12 context creation info, used by ef bl_context_begin_d3d12().
+//!
+//! The pointers are `void*` so that the public headers don't depend on D3D12 headers. Both objects are AddRef'd by the
+//! context and released when it is destroyed, the caller keeps its own references.
+struct BLD3D12ContextCreateInfo {
+  //! `ID3D12Device*` to adopt, or null to let Blend2D create its own device (then `command_queue` must be null).
+  void* device;
+  //! `ID3D12CommandQueue*` of type `D3D12_COMMAND_LIST_TYPE_DIRECT` created from `device`, or null to create a queue.
+  void* command_queue;
+  //! Reserved for future use, must be zero.
+  uint32_t flags;
+  //! Reserved for future use, must be zero.
+  uint32_t reserved[1];
+
+#ifdef __cplusplus
+  BL_INLINE_NODEBUG void reset() noexcept { *this = BLD3D12ContextCreateInfo{}; }
+#endif
+};
+
+//! Direct3D 12 surface creation info, used by ef bl_d3d12_surface_create().
+//!
+//! A surface owns the device, the queue, the transient memory, the compute pipelines and the render target, which are
+//! expensive to create. Rendering contexts borrow it (see ef bl_context_begin_d3d12_surface()) one at a time, and the
+//! pixels stay in the surface from one context to the next.
+struct BLD3D12SurfaceCreateInfo {
+  //! `ID3D12Device*` to adopt, or null to let Blend2D create its own device (then `command_queue` must be null).
+  void* device;
+  //! `ID3D12CommandQueue*` of type `D3D12_COMMAND_LIST_TYPE_DIRECT` created from `device`, or null to create a queue.
+  void* command_queue;
+  //! Width of the render target in pixels, must be greater than zero.
+  uint32_t width;
+  //! Height of the render target in pixels, must be greater than zero.
+  uint32_t height;
+  //! Reserved for future use, must be zero.
+  uint32_t flags;
+  //! Reserved for future use, must be zero.
+  uint32_t reserved[1];
+
+#ifdef __cplusplus
+  BL_INLINE_NODEBUG void reset() noexcept { *this = BLD3D12SurfaceCreateInfo{}; }
+#endif
+};
+
+//! Opaque handle of a Direct3D 12 surface, see \ref BLD3D12Surface for the C++ wrapper.
+//!
+//! The target is `R32_UINT` holding premultiplied `0xAARRGGBB` pixels, the memory layout of `BL_FORMAT_PRGB32`.
+struct BLD3D12SurfaceCore {
+  void* impl;
 };
 
 //! Holds an arbitrary 128-bit value (cookie) that can be used to match other cookies. Blend2D uses cookies in places
@@ -644,7 +702,15 @@ BL_API BLResult BL_CDECL bl_context_get_target_size(const BLContextCore* self, B
 BL_API BLImageCore* BL_CDECL bl_context_get_target_image(const BLContextCore* self) BL_NOEXCEPT_C;
 
 BL_API BLResult BL_CDECL bl_context_begin(BLContextCore* self, BLImageCore* image, const BLContextCreateInfo* cci) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_context_begin_d3d12(BLContextCore* self, BLImageCore* image, const BLD3D12ContextCreateInfo* d3d12_cci) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_context_begin_d3d12_surface(BLContextCore* self, BLD3D12SurfaceCore* surface) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_context_end(BLContextCore* self) BL_NOEXCEPT_C;
+
+BL_API BLResult BL_CDECL bl_d3d12_surface_create(BLD3D12SurfaceCore* self, const BLD3D12SurfaceCreateInfo* info) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_destroy(BLD3D12SurfaceCore* self) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_resize(BLD3D12SurfaceCore* self, uint32_t width, uint32_t height) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_get_resource(const BLD3D12SurfaceCore* self, void** resource_out) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_upload_rect(BLD3D12SurfaceCore* self, const BLRectI* rect, const BLImageCore* image) BL_NOEXCEPT_C;
 
 BL_API BLResult BL_CDECL bl_context_flush(BLContextCore* self, BLContextFlushFlags flags) BL_NOEXCEPT_C;
 
@@ -1187,6 +1253,14 @@ public:
   //! \overload
   BL_INLINE_NODEBUG BLResult begin(BLImageCore& image, const BLContextCreateInfo* create_info) noexcept {
     return bl_context_begin(this, &image, create_info);
+  }
+
+  //! Begins rendering to a Direct3D 12 `surface` (experimental, see \ref BLD3D12Surface).
+  //!
+  //! The context borrows the surface and keeps its pixels, so drawing composites over what earlier contexts left in
+  //! it. Fails with `BL_ERROR_INVALID_STATE` when the surface is not created or already used by another context.
+  BL_INLINE_NODEBUG BLResult begin(BLD3D12SurfaceCore& surface) noexcept {
+    return bl_context_begin_d3d12_surface(this, &surface);
   }
 
   //! Waits for completion of all render commands and detaches the rendering context from the rendering target.
@@ -3900,6 +3974,62 @@ public:
 
   #undef BL_CONTEXT_CALL_RETURN
   #undef BL_CONTEXT_IMPL
+};
+
+//! Direct3D 12 surface (C++ wrapper of \ref BLD3D12SurfaceCore).
+//!
+//! The surface owns the device, queue, transient memory, pipelines and render target of the experimental Direct3D 12
+//! backend and keeps them alive between rendering contexts. It must outlive every context that uses it, and only one
+//! context can use it at a time.
+//!
+//! The pixels stay in the surface from one context to the next. Ending a context (or `flush()` without
+//! `BL_CONTEXT_FLUSH_SYNC`) hands the recorded commands to the GPU queue without waiting, so a consumer that uses the
+//! same queue (for example a copy to a swap chain back buffer) is ordered after the drawing. Call `flush()` with
+//! `BL_CONTEXT_FLUSH_SYNC` before `end()` to wait for the GPU and to learn about failures found after the fact; those
+//! that are not collected that way are reported by the next `flush()` of the next context.
+//!
+//! Blend2D must have been built with `BL_BUILD_OPT_GPU_D3D12`, otherwise every function fails with
+//! `BL_ERROR_NOT_IMPLEMENTED`.
+class BLD3D12Surface : public BLD3D12SurfaceCore {
+public:
+  BLD3D12Surface(const BLD3D12Surface&) = delete;
+  BLD3D12Surface& operator=(const BLD3D12Surface&) = delete;
+
+  //! \name Construction & Destruction
+  //! \{
+
+  BL_INLINE_NODEBUG BLD3D12Surface() noexcept { impl = nullptr; }
+  BL_INLINE_NODEBUG ~BLD3D12Surface() noexcept { bl_d3d12_surface_destroy(this); }
+
+  //! \}
+
+  //! \name Surface Management
+  //! \{
+
+  //! Tests whether the surface was created.
+  BL_INLINE_NODEBUG bool is_valid() const noexcept { return impl != nullptr; }
+
+  //! Creates the surface, see \ref BLD3D12SurfaceCreateInfo. Fails with `BL_ERROR_INVALID_STATE` when it already exists.
+  BL_INLINE_NODEBUG BLResult create(const BLD3D12SurfaceCreateInfo& info) noexcept { return bl_d3d12_surface_create(this, &info); }
+
+  //! Destroys the surface. Fails with `BL_ERROR_INVALID_STATE` while a rendering context uses it.
+  BL_INLINE_NODEBUG BLResult destroy() noexcept { return bl_d3d12_surface_destroy(this); }
+
+  //! Changes the size of the render target. Waits for the GPU, the pixels are undefined afterwards. Fails with
+  //! `BL_ERROR_INVALID_STATE` while a rendering context uses the surface.
+  BL_INLINE_NODEBUG BLResult resize(uint32_t width, uint32_t height) noexcept { return bl_d3d12_surface_resize(this, width, height); }
+
+  //! Returns the `ID3D12Resource*` of the render target in `resource_out`. The resource is not AddRef'd, it stays valid
+  //! until `resize()` or `destroy()`. Outside of recorded commands it is in the `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`
+  //! state, and a consumer must leave it there.
+  BL_INLINE_NODEBUG BLResult get_resource(void** resource_out) const noexcept { return bl_d3d12_surface_get_resource(this, resource_out); }
+
+  //! Copies the top-left `rect.w x rect.h` pixels of `image` (`BL_FORMAT_PRGB32` or `BL_FORMAT_XRGB32`) into `rect`
+  //! of the render target. The pixels are copied immediately and the copy is queued with the other commands, so the
+  //! call doesn't wait for the GPU and `image` can be reused as soon as it returns.
+  BL_INLINE_NODEBUG BLResult upload_rect(const BLRectI& rect, const BLImageCore& image) noexcept { return bl_d3d12_surface_upload_rect(this, &rect, &image); }
+
+  //! \}
 };
 
 //! \}

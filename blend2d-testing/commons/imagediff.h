@@ -229,6 +229,155 @@ static BLImage diff_image(const BLImage& a_image, const BLImage& b_image) noexce
   return result;
 }
 
+//! Per-pixel difference helper used by the error-map utilities below: returns the maximum channel difference of
+//! pixel `x` in the two lines (PRGB32/XRGB32 compare all four channels with alpha forced opaque for XRGB32).
+static inline uint32_t pixel_max_diff(BLFormat format, const uint8_t* a_line, const uint8_t* b_line, size_t x) noexcept {
+  if (format == BL_FORMAT_A8)
+    return uint32_t(bl_abs(int(a_line[x]) - int(b_line[x])));
+
+  uint32_t mask = format == BL_FORMAT_XRGB32 ? 0xFF000000u : 0u;
+  uint32_t a_val = reinterpret_cast<const uint32_t*>(a_line)[x] | mask;
+  uint32_t b_val = reinterpret_cast<const uint32_t*>(b_line)[x] | mask;
+  uint32_t m = 0;
+  for (uint32_t shift = 0; shift < 32; shift += 8)
+    m = bl_max(m, uint32_t(bl_abs(int((a_val >> shift) & 0xFF) - int((b_val >> shift) & 0xFF))));
+  return m;
+}
+
+//! Statistics of the pixels whose difference is above a threshold.
+struct DiffStats {
+  uint32_t max_diff {};
+  uint64_t over_count {};     //!< Number of pixels with a difference greater than the threshold.
+  int min_x {}, min_y {}, max_x {}, max_y {}; //!< Bounding box (inclusive) of the pixels over the threshold.
+  int worst_x {}, worst_y {}; //!< Location of the pixel with the largest difference.
+  uint32_t worst_a {}, worst_b {}; //!< Raw pixel values of A and B at the worst location.
+  bool valid {};              //!< False when the images cannot be compared (size / format).
+};
+
+[[maybe_unused]]
+static DiffStats diff_stats(const BLImage& a_image, const BLImage& b_image, uint32_t threshold) noexcept {
+  DiffStats s {};
+  BLImageData a_data, b_data;
+  if (a_image.size() != b_image.size() ||
+      a_image.get_data(&a_data) != BL_SUCCESS || b_image.get_data(&b_data) != BL_SUCCESS ||
+      a_data.format != b_data.format)
+    return s;
+
+  s.valid = true;
+  s.min_x = int(a_image.width());
+  s.min_y = int(a_image.height());
+  s.max_x = s.max_y = -1;
+
+  for (int y = 0; y < a_image.height(); y++) {
+    const uint8_t* a_line = static_cast<const uint8_t*>(a_data.pixel_data) + intptr_t(y) * a_data.stride;
+    const uint8_t* b_line = static_cast<const uint8_t*>(b_data.pixel_data) + intptr_t(y) * b_data.stride;
+    for (int x = 0; x < a_image.width(); x++) {
+      uint32_t d = pixel_max_diff(BLFormat(a_data.format), a_line, b_line, size_t(x));
+      if (d > s.max_diff) {
+        s.max_diff = d;
+        s.worst_x = x;
+        s.worst_y = y;
+        s.worst_a = a_data.format == BL_FORMAT_A8 ? a_line[x] : reinterpret_cast<const uint32_t*>(a_line)[x];
+        s.worst_b = a_data.format == BL_FORMAT_A8 ? b_line[x] : reinterpret_cast<const uint32_t*>(b_line)[x];
+      }
+      if (d > threshold) {
+        s.over_count++;
+        s.min_x = bl_min(s.min_x, x);
+        s.min_y = bl_min(s.min_y, y);
+        s.max_x = bl_max(s.max_x, x);
+        s.max_y = bl_max(s.max_y, y);
+      }
+    }
+  }
+  return s;
+}
+
+//! Error map: black = identical, dark blue..cyan..yellow..red = increasing difference up to 32 levels, magenta =
+//! above `threshold` (a real failure). Differences within the threshold stay visible in the cool colors.
+[[maybe_unused]]
+static BLImage error_map_image(const BLImage& a_image, const BLImage& b_image, uint32_t threshold) noexcept {
+  BLImage result;
+  BLImageData a_data, b_data, r_data;
+  if (a_image.size() != b_image.size() ||
+      a_image.get_data(&a_data) != BL_SUCCESS || b_image.get_data(&b_data) != BL_SUCCESS ||
+      a_data.format != b_data.format ||
+      result.create(a_image.width(), a_image.height(), BL_FORMAT_XRGB32) != BL_SUCCESS ||
+      result.get_data(&r_data) != BL_SUCCESS)
+    return BLImage();
+
+  for (int y = 0; y < a_image.height(); y++) {
+    const uint8_t* a_line = static_cast<const uint8_t*>(a_data.pixel_data) + intptr_t(y) * a_data.stride;
+    const uint8_t* b_line = static_cast<const uint8_t*>(b_data.pixel_data) + intptr_t(y) * b_data.stride;
+    uint32_t* d_ptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(r_data.pixel_data) + intptr_t(y) * r_data.stride);
+    for (int x = 0; x < a_image.width(); x++) {
+      uint32_t d = pixel_max_diff(BLFormat(a_data.format), a_line, b_line, size_t(x));
+      uint32_t c;
+      if (d == 0)
+        c = 0xFF000000u;
+      else if (d > threshold)
+        c = 0xFFFF00FFu;
+      else {
+        // 1..32 maps to a blue -> cyan -> yellow -> red ramp.
+        uint32_t t = bl_min<uint32_t>(d, 32u) - 1u; // 0..31
+        uint32_t r = t < 16u ? 0u : (t - 16u) * 16u + 15u;
+        uint32_t g = t < 16u ? t * 16u + 15u : 255u - (t - 16u) * 8u;
+        uint32_t b = t < 16u ? 255u - t * 8u : 0u;
+        c = 0xFF000000u | (r << 16) | (g << 8) | b;
+      }
+      d_ptr[x] = c;
+    }
+  }
+  return result;
+}
+
+//! Converts any supported image to XRGB32 (A8 is shown as gray) and returns a [A | B | error map] strip.
+[[maybe_unused]]
+static BLImage side_by_side_image(const BLImage& a_image, const BLImage& b_image, uint32_t threshold) noexcept {
+  BLImage map = error_map_image(a_image, b_image, threshold);
+  if (map.is_empty())
+    return BLImage();
+
+  int w = a_image.width();
+  int h = a_image.height();
+  BLImage out;
+  if (out.create(w * 3 + 8, h, BL_FORMAT_XRGB32) != BL_SUCCESS)
+    return BLImage();
+
+  BLContext ctx;
+  BLContextCreateInfo cci {};
+  cci.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+  if (ctx.begin(out, cci) != BL_SUCCESS)
+    return BLImage();
+  ctx.set_fill_style(BLRgba32(0xFF404040u));
+  ctx.fill_all();
+
+  auto draw = [&](const BLImage& src, int x) {
+    if (src.format() == BL_FORMAT_A8) {
+      // Show coverage as gray on black.
+      BLImage tmp;
+      BLImageData sd, td;
+      if (src.get_data(&sd) == BL_SUCCESS && tmp.create(w, h, BL_FORMAT_XRGB32) == BL_SUCCESS && tmp.get_data(&td) == BL_SUCCESS) {
+        for (int y = 0; y < h; y++) {
+          const uint8_t* s = static_cast<const uint8_t*>(sd.pixel_data) + intptr_t(y) * sd.stride;
+          uint32_t* t = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(td.pixel_data) + intptr_t(y) * td.stride);
+          for (int i = 0; i < w; i++)
+            t[i] = 0xFF000000u | (uint32_t(s[i]) * 0x010101u);
+        }
+        ctx.blit_image(BLPointI(x, 0), tmp);
+      }
+    }
+    else {
+      ctx.blit_image(BLPointI(x, 0), src);
+    }
+  };
+
+  draw(a_image, 0);
+  draw(b_image, w + 4);
+  ctx.blit_image(BLPointI(2 * w + 8, 0), map);
+  ctx.end();
+  return out;
+}
+
 } // {ImageUtils}
 
 #endif // TESTING_COMMONS_IMAGEDIFF_H_INCLUDED
