@@ -1763,14 +1763,65 @@ static BLResult BL_CDECL destroy_impl(BLObjectImpl* impl) noexcept {
   return bl_object_free_impl(ci);
 }
 
+// bl::D3D12Engine - ContextImpl - Error Accumulation
+// ==================================================
+
+//! The `BLContextErrorFlags` of a failure, mapped like the raster context's `WorkData::accumulate_error()`.
+static uint32_t error_flags_of(BLResult result) noexcept {
+  switch (result) {
+    case BL_SUCCESS                    : return 0u;
+    case BL_ERROR_INVALID_VALUE        : return BL_CONTEXT_ERROR_FLAG_INVALID_VALUE;
+    case BL_ERROR_INVALID_GEOMETRY     : return BL_CONTEXT_ERROR_FLAG_INVALID_GEOMETRY;
+    case BL_ERROR_INVALID_GLYPH        : return BL_CONTEXT_ERROR_FLAG_INVALID_GLYPH;
+    case BL_ERROR_FONT_NOT_INITIALIZED : return BL_CONTEXT_ERROR_FLAG_INVALID_FONT;
+    case BL_ERROR_THREAD_POOL_EXHAUSTED: return BL_CONTEXT_ERROR_FLAG_THREAD_POOL_EXHAUSTED;
+    case BL_ERROR_OUT_OF_MEMORY        : return BL_CONTEXT_ERROR_FLAG_OUT_OF_MEMORY;
+    default                            : return BL_CONTEXT_ERROR_FLAG_UNKNOWN_ERROR;
+  }
+}
+
+//! Wraps a draw, clear or flush entry point of the virtual function table: a failure it returns is added to
+//! `accumulated_error_flags` before it's returned, so the entry points themselves stay as they are.
+template<auto Fn, typename Sig = decltype(Fn)>
+struct ErrorAccumulator;
+
+template<auto Fn, typename... Args>
+struct ErrorAccumulator<Fn, BLResult (BL_CDECL*)(BLContextImpl*, Args...) noexcept> {
+  static BLResult BL_CDECL call(BLContextImpl* impl, Args... args) noexcept {
+    BLResult result = Fn(impl, args...);
+    if (BL_UNLIKELY(result != BL_SUCCESS))
+      ctx_of(impl)->accumulated_error_flags |= error_flags_of(result);
+    return result;
+  }
+};
+
+template<auto Fn>
+static constexpr auto accumulating = &ErrorAccumulator<Fn>::call;
+
+//! `accumulated_error_flags`: what the draws, clears and flushes returned, plus a failure the GPU found in a retired
+//! batch that the next `flush()` hasn't reported yet (`deferred_result`, peeked, not taken). The raster context only
+//! reports the latter kind (failures of asynchronous rendering); see `BLD3D12ContextImpl::accumulated_error_flags`.
+static BLResult BL_CDECL get_property_impl(const BLObjectImpl* impl, const char* name, size_t name_size, BLVarCore* value_out) noexcept {
+  const BLD3D12ContextImpl* ci = static_cast<const BLD3D12ContextImpl*>(impl);
+
+  if (bl_match_property(name, name_size, "accumulated_error_flags")) {
+    uint32_t value = ci->accumulated_error_flags;
+    if (ci->surface)
+      value |= error_flags_of(ci->surface->deferred_result);
+    return bl_var_assign_uint64(value_out, value);
+  }
+
+  return bl_object_impl_get_property(ci, name, name_size, value_out);
+}
+
 // bl::D3D12Engine - ContextImpl - Virtual Function Table
 // ======================================================
 
 static void init_virt(BLContextVirt* virt) noexcept {
   virt->base.destroy                = destroy_impl;
-  virt->base.get_property           = bl_object_impl_get_property;
+  virt->base.get_property           = get_property_impl;
   virt->base.set_property           = bl_object_impl_set_property;
-  virt->flush                       = flush_impl;
+  virt->flush                       = accumulating<&flush_impl>;
 
   virt->save                        = save_impl;
   virt->restore                     = restore_impl;
@@ -1812,67 +1863,68 @@ static void init_virt(BLContextVirt* virt) noexcept {
   virt->clip_to_rect_d              = clip_to_rect_d_impl;
   virt->restore_clipping            = restore_clipping_impl;
 
-  virt->clear_all                   = clear_all_impl;
-  virt->clear_recti                 = clear_recti_impl;
-  virt->clear_rectd                 = clear_rectd_impl;
+  // Draws and clears go through `accumulating<>`, which records a failure in `accumulated_error_flags`.
+  virt->clear_all                   = accumulating<&clear_all_impl>;
+  virt->clear_recti                 = accumulating<&clear_recti_impl>;
+  virt->clear_rectd                 = accumulating<&clear_rectd_impl>;
 
-  virt->fill_all                    = fill_all_impl<>;
-  virt->fill_all_rgba32             = fill_all_impl<uint32_t>;
-  virt->fill_all_ext                = fill_all_impl<const BLObjectCore*>;
+  virt->fill_all                    = accumulating<&fill_all_impl<>>;
+  virt->fill_all_rgba32             = accumulating<&fill_all_impl<uint32_t>>;
+  virt->fill_all_ext                = accumulating<&fill_all_impl<const BLObjectCore*>>;
 
-  virt->fill_rect_i                 = fill_rect_i_impl<>;
-  virt->fill_rect_i_rgba32          = fill_rect_i_impl<uint32_t>;
-  virt->fill_rect_i_ext             = fill_rect_i_impl<const BLObjectCore*>;
+  virt->fill_rect_i                 = accumulating<&fill_rect_i_impl<>>;
+  virt->fill_rect_i_rgba32          = accumulating<&fill_rect_i_impl<uint32_t>>;
+  virt->fill_rect_i_ext             = accumulating<&fill_rect_i_impl<const BLObjectCore*>>;
 
-  virt->fill_rect_d                 = fill_rect_d_impl<>;
-  virt->fill_rect_d_rgba32          = fill_rect_d_impl<uint32_t>;
-  virt->fill_rect_d_ext             = fill_rect_d_impl<const BLObjectCore*>;
+  virt->fill_rect_d                 = accumulating<&fill_rect_d_impl<>>;
+  virt->fill_rect_d_rgba32          = accumulating<&fill_rect_d_impl<uint32_t>>;
+  virt->fill_rect_d_ext             = accumulating<&fill_rect_d_impl<const BLObjectCore*>>;
 
-  virt->fill_path_d                 = fill_path_d_impl<>;
-  virt->fill_path_d_rgba32          = fill_path_d_impl<uint32_t>;
-  virt->fill_path_d_ext             = fill_path_d_impl<const BLObjectCore*>;
+  virt->fill_path_d                 = accumulating<&fill_path_d_impl<>>;
+  virt->fill_path_d_rgba32          = accumulating<&fill_path_d_impl<uint32_t>>;
+  virt->fill_path_d_ext             = accumulating<&fill_path_d_impl<const BLObjectCore*>>;
 
-  virt->fill_geometry               = fill_geometry_impl<>;
-  virt->fill_geometry_rgba32        = fill_geometry_impl<uint32_t>;
-  virt->fill_geometry_ext           = fill_geometry_impl<const BLObjectCore*>;
+  virt->fill_geometry               = accumulating<&fill_geometry_impl<>>;
+  virt->fill_geometry_rgba32        = accumulating<&fill_geometry_impl<uint32_t>>;
+  virt->fill_geometry_ext           = accumulating<&fill_geometry_impl<const BLObjectCore*>>;
 
-  virt->fill_text_op_i              = fill_text_op_i_impl<>;
-  virt->fill_text_op_i_rgba32       = fill_text_op_i_impl<uint32_t>;
-  virt->fill_text_op_i_ext          = fill_text_op_i_impl<const BLObjectCore*>;
+  virt->fill_text_op_i              = accumulating<&fill_text_op_i_impl<>>;
+  virt->fill_text_op_i_rgba32       = accumulating<&fill_text_op_i_impl<uint32_t>>;
+  virt->fill_text_op_i_ext          = accumulating<&fill_text_op_i_impl<const BLObjectCore*>>;
 
-  virt->fill_text_op_d              = fill_text_op_d_impl<>;
-  virt->fill_text_op_d_rgba32       = fill_text_op_d_impl<uint32_t>;
-  virt->fill_text_op_d_ext          = fill_text_op_d_impl<const BLObjectCore*>;
+  virt->fill_text_op_d              = accumulating<&fill_text_op_d_impl<>>;
+  virt->fill_text_op_d_rgba32       = accumulating<&fill_text_op_d_impl<uint32_t>>;
+  virt->fill_text_op_d_ext          = accumulating<&fill_text_op_d_impl<const BLObjectCore*>>;
 
-  virt->fill_mask_i                 = fill_mask_i_impl<>;
-  virt->fill_mask_i_rgba32          = fill_mask_i_impl<uint32_t>;
-  virt->fill_mask_i_ext             = fill_mask_i_impl<const BLObjectCore*>;
+  virt->fill_mask_i                 = accumulating<&fill_mask_i_impl<>>;
+  virt->fill_mask_i_rgba32          = accumulating<&fill_mask_i_impl<uint32_t>>;
+  virt->fill_mask_i_ext             = accumulating<&fill_mask_i_impl<const BLObjectCore*>>;
 
-  virt->fill_mask_d                 = fill_mask_d_impl<>;
-  virt->fill_mask_d_Rgba32          = fill_mask_d_impl<uint32_t>;
-  virt->fill_mask_d_ext             = fill_mask_d_impl<const BLObjectCore*>;
+  virt->fill_mask_d                 = accumulating<&fill_mask_d_impl<>>;
+  virt->fill_mask_d_Rgba32          = accumulating<&fill_mask_d_impl<uint32_t>>;
+  virt->fill_mask_d_ext             = accumulating<&fill_mask_d_impl<const BLObjectCore*>>;
 
-  virt->stroke_path_d               = stroke_path_d_impl<>;
-  virt->stroke_path_d_rgba32        = stroke_path_d_impl<uint32_t>;
-  virt->stroke_path_d_ext           = stroke_path_d_impl<const BLObjectCore*>;
+  virt->stroke_path_d               = accumulating<&stroke_path_d_impl<>>;
+  virt->stroke_path_d_rgba32        = accumulating<&stroke_path_d_impl<uint32_t>>;
+  virt->stroke_path_d_ext           = accumulating<&stroke_path_d_impl<const BLObjectCore*>>;
 
-  virt->stroke_geometry             = stroke_geometry_impl<>;
-  virt->stroke_geometry_rgba32      = stroke_geometry_impl<uint32_t>;
-  virt->stroke_geometry_ext         = stroke_geometry_impl<const BLObjectCore*>;
+  virt->stroke_geometry             = accumulating<&stroke_geometry_impl<>>;
+  virt->stroke_geometry_rgba32      = accumulating<&stroke_geometry_impl<uint32_t>>;
+  virt->stroke_geometry_ext         = accumulating<&stroke_geometry_impl<const BLObjectCore*>>;
 
-  virt->stroke_text_op_i            = stroke_text_op_i_impl<>;
-  virt->stroke_text_op_i_rgba32     = stroke_text_op_i_impl<uint32_t>;
-  virt->stroke_text_op_i_ext        = stroke_text_op_i_impl<const BLObjectCore*>;
+  virt->stroke_text_op_i            = accumulating<&stroke_text_op_i_impl<>>;
+  virt->stroke_text_op_i_rgba32     = accumulating<&stroke_text_op_i_impl<uint32_t>>;
+  virt->stroke_text_op_i_ext        = accumulating<&stroke_text_op_i_impl<const BLObjectCore*>>;
 
-  virt->stroke_text_op_d            = stroke_text_op_d_impl<>;
-  virt->stroke_text_op_d_rgba32     = stroke_text_op_d_impl<uint32_t>;
-  virt->stroke_text_op_d_ext        = stroke_text_op_d_impl<const BLObjectCore*>;
+  virt->stroke_text_op_d            = accumulating<&stroke_text_op_d_impl<>>;
+  virt->stroke_text_op_d_rgba32     = accumulating<&stroke_text_op_d_impl<uint32_t>>;
+  virt->stroke_text_op_d_ext        = accumulating<&stroke_text_op_d_impl<const BLObjectCore*>>;
 
-  virt->blit_image_i                = blit_image_i_impl;
-  virt->blit_image_d                = blit_image_d_impl;
+  virt->blit_image_i                = accumulating<&blit_image_i_impl>;
+  virt->blit_image_d                = accumulating<&blit_image_d_impl>;
 
-  virt->blit_scaled_image_i         = blit_scaled_image_i_impl;
-  virt->blit_scaled_image_d         = blit_scaled_image_d_impl;
+  virt->blit_scaled_image_i         = accumulating<&blit_scaled_image_i_impl>;
+  virt->blit_scaled_image_d         = accumulating<&blit_scaled_image_d_impl>;
 }
 
 } // {bl::D3D12Engine}

@@ -77,6 +77,19 @@ struct BLD3D12SurfaceProfile {
   double gpu_flatten_ms;
   double gpu_bin_ms;
   double gpu_raster_ms;
+
+  //! The bin time split into its steps (Task 6.16, they add up to `gpu_bin_ms`): bin counts and backdrop deltas of
+  //! every segment; the scans (count blocks, backdrop rows, block sums); the bin fill.
+  double gpu_bin_count_ms;
+  double gpu_bin_scan_ms;
+  double gpu_bin_fill_ms;
+
+  //! Sizes of the groups' passes, summed over groups (Task 6.16): the draws' tile boxes (what the clear and the count
+  //! scans cover), the tiles of the union boxes (the fine pass's thread groups), and the segment threads of the count
+  //! and fill steps (they cover the reserved capacity, the used count is only known on the GPU).
+  uint64_t draw_tiles;
+  uint64_t fine_tiles;
+  uint64_t segment_threads;
 };
 
 BL_BEGIN_C_DECLS

@@ -28,6 +28,9 @@ static BLResult result_from_hresult(HRESULT hr) noexcept {
       return bl_make_error(BL_ERROR_INVALID_VALUE);
     case DXGI_ERROR_UNSUPPORTED:
     case DXGI_ERROR_NOT_FOUND:
+    case DXGI_ERROR_DEVICE_REMOVED:
+    case DXGI_ERROR_DEVICE_RESET:
+    case DXGI_ERROR_DEVICE_HUNG:
       return bl_make_error(BL_ERROR_NO_DEVICE);
     default:
       return bl_make_error(BL_ERROR_INVALID_STATE);
@@ -201,6 +204,11 @@ BLResult bl_d3d12_device_wait_value(BLD3D12Device* self, uint64_t value) noexcep
       return bl::D3D12Engine::result_from_hresult(hr);
     ::WaitForSingleObject(self->fence_event, INFINITE);
   }
+
+  // A removed device completes every fence value at once, so the wait above succeeds although the work was never done
+  // (Task 6.16). Reported as `BL_ERROR_NO_DEVICE`, so the owner knows to recreate the device and redraw.
+  if (self->fence->GetCompletedValue() == UINT64_MAX && self->device && FAILED(self->device->GetDeviceRemovedReason()))
+    return bl_make_error(BL_ERROR_NO_DEVICE);
 
   return BL_SUCCESS;
 }

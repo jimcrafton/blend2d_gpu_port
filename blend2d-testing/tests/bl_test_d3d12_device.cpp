@@ -117,6 +117,83 @@ int main() {
     ctx.end();
   }
 
+  // 4. A removed device (Task 6.16). Last, because D3D12 gives out one device per adapter: once removed, the device
+  //    of every later test in this process would be gone too (which is also why this isn't in bl_test_runner).
+  {
+    ComPtr<IDXGIFactory6> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<ID3D12Device5> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    CHECK(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))));
+    CHECK(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))));
+    if (!adapter || FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+      printf("SKIPPED: removed device case (ID3D12Device5 not available)\n");
+    }
+    else {
+      D3D12_COMMAND_QUEUE_DESC qd {};
+      qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+      CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+
+      BLD3D12SurfaceCreateInfo info {};
+      info.device = device.Get();
+      info.command_queue = queue.Get();
+      info.width = 64;
+      info.height = 48;
+
+      BLD3D12Surface surface;
+      CHECK(surface.create(info) == BL_SUCCESS);
+
+      // A back buffer stand-in.
+      D3D12_HEAP_PROPERTIES heap {};
+      heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC desc {};
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+      desc.Width = 64;
+      desc.Height = 48;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      ComPtr<ID3D12Resource> back_buffer;
+      CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&back_buffer))));
+
+      // Works before the removal.
+      {
+        BLContext ctx;
+        CHECK(ctx.begin(surface) == BL_SUCCESS);
+        CHECK(ctx.fill_all(BLRgba32(0xFF336699u)) == BL_SUCCESS);
+        CHECK(ctx.end() == BL_SUCCESS);
+      }
+      BLImage pixels;
+      CHECK(surface.copy_to_resource(back_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT) == BL_SUCCESS);
+      CHECK(surface.read_all(pixels) == BL_SUCCESS);
+      CHECK(pixels.width() == 64);
+
+      device->RemoveDevice();
+
+      // Afterwards every call that waits or presents reports BL_ERROR_NO_DEVICE, and nothing hangs.
+      BLResult draw_result, flush_result, end_result;
+      {
+        BLContext ctx;
+        BLResult begin_result = ctx.begin(surface);
+        CHECK(begin_result == BL_SUCCESS || begin_result == BL_ERROR_NO_DEVICE);
+        draw_result = ctx.fill_all(BLRgba32(0xFFFF0000u));
+        flush_result = ctx.flush(BL_CONTEXT_FLUSH_SYNC);
+        end_result = ctx.end();
+      }
+      const BLResult copy_result = surface.copy_to_resource(back_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT);
+      const BLResult read_result = surface.read_all(pixels);
+      printf("removed device: draw 0x%08X, flush(SYNC) 0x%08X, end 0x%08X, copy_to_resource 0x%08X, read_all 0x%08X\n",
+             unsigned(draw_result), unsigned(flush_result), unsigned(end_result), unsigned(copy_result), unsigned(read_result));
+      CHECK(flush_result == BL_ERROR_NO_DEVICE);
+      CHECK(copy_result == BL_ERROR_NO_DEVICE);
+      CHECK(read_result == BL_ERROR_NO_DEVICE);
+
+      // The surface can still be destroyed (the owner then creates a new device and surface).
+      CHECK(surface.destroy() == BL_SUCCESS);
+    }
+  }
+
   printf(failures ? "d3d12 device test: %d failure(s)\n" : "d3d12 device test: all passed\n", failures);
   return failures ? 1 : 0;
 }

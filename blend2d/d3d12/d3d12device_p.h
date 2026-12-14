@@ -50,7 +50,8 @@ BL_HIDDEN BLResult bl_d3d12_device_adopt(BLD3D12Device* self, void* device, void
 //! Signals the fence on the queue with the next value (returned in `value_out`) without waiting.
 BL_HIDDEN BLResult bl_d3d12_device_signal(BLD3D12Device* self, uint64_t* value_out) noexcept;
 
-//! Blocks until the fence reaches `value`.
+//! Blocks until the fence reaches `value`. Fails with `BL_ERROR_NO_DEVICE` when the device was removed (its fence then
+//! completes every value without doing the work).
 BL_HIDDEN BLResult bl_d3d12_device_wait_value(BLD3D12Device* self, uint64_t value) noexcept;
 
 //! Signals the fence on the queue and blocks until the GPU reaches it.

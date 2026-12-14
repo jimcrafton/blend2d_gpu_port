@@ -61,6 +61,10 @@ BL_HIDDEN BLResult bl_d3d12_render_target_read_back(BLD3D12RenderTarget* self, B
 //! the image as a writer can use it without triggering copy-on-write.
 BL_HIDDEN BLResult bl_d3d12_render_target_read_back_raw(BLD3D12RenderTarget* self, void* pixels, intptr_t stride) noexcept;
 
+//! Copies the `w x h` pixels at `x, y` of the target into `pixels` (rows `stride` bytes apart) and blocks until done.
+//! The rect must lie inside the target (`BL_ERROR_INVALID_VALUE`). Used by `bl_d3d12_surface_read_rect()` (Task 6.16).
+BL_HIDDEN BLResult bl_d3d12_render_target_read_back_rect(BLD3D12RenderTarget* self, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* pixels, intptr_t stride) noexcept;
+
 //! Copies `width x height` 32-bit pixels at `pixels` (rows `stride` bytes apart, same layout as the target) into the
 //! target and blocks until done.
 BL_HIDDEN BLResult bl_d3d12_render_target_upload_raw(BLD3D12RenderTarget* self, const void* pixels, intptr_t stride) noexcept;

@@ -711,6 +711,8 @@ BL_API BLResult BL_CDECL bl_d3d12_surface_destroy(BLD3D12SurfaceCore* self) BL_N
 BL_API BLResult BL_CDECL bl_d3d12_surface_resize(BLD3D12SurfaceCore* self, uint32_t width, uint32_t height) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_d3d12_surface_get_resource(const BLD3D12SurfaceCore* self, void** resource_out) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_d3d12_surface_upload_rect(BLD3D12SurfaceCore* self, const BLRectI* rect, const BLImageCore* image) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_copy_to_resource(BLD3D12SurfaceCore* self, void* resource, uint32_t state_before, uint32_t state_after) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_d3d12_surface_read_rect(BLD3D12SurfaceCore* self, const BLRectI* rect, BLImageCore* image) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_d3d12_surface_track_image(BLD3D12SurfaceCore* self, const BLImageCore* image, bool tracked) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_d3d12_surface_image_changed(BLD3D12SurfaceCore* self, const BLImageCore* image) BL_NOEXCEPT_C;
 
@@ -1306,6 +1308,11 @@ public:
   //! Queries accumulated errors as flags, see \ref BLContextErrorFlags.
   //!
   //! Errors may accumulate during the lifetime of the rendering context.
+  //!
+  //! \note The D3D12 context (\ref BL_CONTEXT_TYPE_D3D12) also accumulates the failures its draw, clear and flush
+  //! calls return, not only failures found while rendering, so a caller that ignores the results of its draws can
+  //! still find out that something wasn't drawn. A failure the GPU found that the next `flush()` will report is
+  //! included as well.
   [[nodiscard]]
   BL_INLINE_NODEBUG BLContextErrorFlags accumulated_error_flags() const noexcept {
     static const char property_name[] = "accumulated_error_flags";
@@ -4030,6 +4037,37 @@ public:
   //! of the render target. The pixels are copied immediately and the copy is queued with the other commands, so the
   //! call doesn't wait for the GPU and `image` can be reused as soon as it returns.
   BL_INLINE_NODEBUG BLResult upload_rect(const BLRectI& rect, const BLImageCore& image) noexcept { return bl_d3d12_surface_upload_rect(this, &rect, &image); }
+
+  //! Copies the whole render target into `resource`, an `ID3D12Resource*` texture of the surface's device with the
+  //! target's size and the format `DXGI_FORMAT_B8G8R8A8_UNORM` or `DXGI_FORMAT_B8G8R8A8_TYPELESS` (a swap-chain back
+  //! buffer, for example). The bytes are copied as they are (premultiplied B, G, R, A).
+  //!
+  //! `state_before` is the `D3D12_RESOURCE_STATES` value `resource` is in when the copy starts, `state_after` the one
+  //! it is left in (`D3D12_RESOURCE_STATE_PRESENT` for both with a back buffer). The copy is recorded after everything
+  //! drawn so far and submitted to the surface's queue without waiting, so work the caller submits to the same queue
+  //! afterwards (`Present()`) sees the copied pixels.
+  //!
+  //! Fails with `BL_ERROR_INVALID_VALUE` for a resource of another size, format or device, and with
+  //! `BL_ERROR_INVALID_STATE` while a rendering context uses the surface (call `end()` first). Allocates a copy buffer
+  //! of the target's size on the first call and after a `resize()`.
+  //!
+  //! Fails with `BL_ERROR_NO_DEVICE` once the device was removed (driver update or reset, GPU hang). So do `read_rect()`
+  //! and `flush(BL_CONTEXT_FLUSH_SYNC)` of a context on the surface; draws and `end()`, which don't wait for the GPU,
+  //! may still succeed. The pixels are lost then: destroy the surface, create it again (with a new device) and redraw
+  //! everything.
+  BL_INLINE_NODEBUG BLResult copy_to_resource(void* resource, uint32_t state_before, uint32_t state_after) noexcept { return bl_d3d12_surface_copy_to_resource(this, resource, state_before, state_after); }
+
+  //! Reads `rect` of the render target into `image`, which becomes a `rect.w x rect.h` `BL_FORMAT_PRGB32` image (it
+  //! is reused when it already has that size and format). Waits until everything drawn so far is done, so it is slow:
+  //! meant for screenshots and tests, not for every frame. Counter overflows found while waiting are still reported
+  //! by the next `flush()`.
+  //!
+  //! Fails with `BL_ERROR_INVALID_VALUE` when `rect` is not inside the target, and with `BL_ERROR_INVALID_STATE` while
+  //! a rendering context uses the surface.
+  BL_INLINE_NODEBUG BLResult read_rect(const BLRectI& rect, BLImageCore& image) noexcept { return bl_d3d12_surface_read_rect(this, &rect, &image); }
+
+  //! Reads the whole render target into `image`, see `read_rect()`.
+  BL_INLINE_NODEBUG BLResult read_all(BLImageCore& image) noexcept { return bl_d3d12_surface_read_rect(this, nullptr, &image); }
 
   //! \}
 

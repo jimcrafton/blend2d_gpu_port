@@ -567,6 +567,67 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(begin_d3d12(a8_ctx, a8), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
   }
 
+  INFO("accumulated_error_flags: refused draws are recorded (Task 6.16)");
+  {
+    // The same calls on both contexts, with the flags read after each step. Two failures both backends return: a
+    // scaled mask (NOT_IMPLEMENTED -> UNKNOWN_ERROR) and a font that was never created (INVALID_FONT).
+    //
+    // A deliberate difference: the raster context accumulates only failures found while rendering asynchronously (a
+    // draw that returns an error sets no flag, measured: all zero here), the D3D12 context also records the failures
+    // its draws return. Code that ignores draw results (newui's views) can find out that something wasn't drawn.
+    struct Flags { uint32_t fresh, after_draws, after_mask, after_font, after_more; };
+    auto run = [&](bool d3d12, Flags* out) -> BLResult {
+      BLImage target;
+      BL_PROPAGATE(target.create(16, 16, BL_FORMAT_PRGB32));
+      BLImage mask;
+      BL_PROPAGATE(mask.create(4, 4, BL_FORMAT_A8));
+      BLContext ctx;
+      BL_PROPAGATE(d3d12 ? begin_d3d12(ctx, target) : ctx.begin(target));
+      out->fresh = ctx.accumulated_error_flags();
+      ctx.clear_all();
+      ctx.fill_rect(BLRect(1, 1, 8, 8), BLRgba32(0xFF2060C0u));
+      ctx.stroke_circle(BLCircle(8, 8, 5), BLRgba32(0xFFFFFFFFu));
+      ctx.fill_mask(BLPointI(1, 1), mask, BLRgba32(0xFFFFFFFFu));
+      out->after_draws = ctx.accumulated_error_flags();
+      ctx.save();
+      ctx.scale(2.0);
+      ctx.fill_mask(BLPointI(1, 1), mask, BLRgba32(0xFFFFFFFFu));
+      ctx.restore();
+      out->after_mask = ctx.accumulated_error_flags();
+      BLFont invalid;
+      ctx.fill_utf8_text(BLPoint(0, 10), invalid, "x");
+      out->after_font = ctx.accumulated_error_flags();
+      ctx.fill_all(BLRgba32(0xFF000000u));
+      ctx.flush(BL_CONTEXT_FLUSH_SYNC);
+      out->after_more = ctx.accumulated_error_flags();
+      return ctx.end();
+    };
+
+    Flags cpu {}, gpu {};
+    EXPECT_SUCCESS(run(false, &cpu));
+    EXPECT_SUCCESS(run(true, &gpu));
+    INFO("  cpu %08X %08X %08X %08X %08X, d3d12 %08X %08X %08X %08X %08X",
+         cpu.fresh, cpu.after_draws, cpu.after_mask, cpu.after_font, cpu.after_more,
+         gpu.fresh, gpu.after_draws, gpu.after_mask, gpu.after_font, gpu.after_more);
+
+    const uint32_t mask_flags = BL_CONTEXT_ERROR_FLAG_UNKNOWN_ERROR;
+    const uint32_t both_flags = mask_flags | BL_CONTEXT_ERROR_FLAG_INVALID_FONT;
+    EXPECT_EQ(gpu.fresh, 0u);
+    EXPECT_EQ(gpu.after_draws, 0u);
+    EXPECT_EQ(gpu.after_mask, mask_flags);
+    EXPECT_EQ(gpu.after_font, both_flags);
+    EXPECT_EQ(gpu.after_more, both_flags);
+    EXPECT_EQ(cpu.fresh | cpu.after_draws | cpu.after_mask | cpu.after_font | cpu.after_more, 0u);
+
+    // A new context starts without flags.
+    BLImage target;
+    EXPECT_SUCCESS(target.create(16, 16, BL_FORMAT_PRGB32));
+    BLContext ctx;
+    EXPECT_SUCCESS(begin_d3d12(ctx, target));
+    EXPECT_EQ(ctx.accumulated_error_flags(), 0u);
+    EXPECT_SUCCESS(ctx.end());
+  }
+
   INFO("Large paths: many segments, off screen parts and an empty path");
   {
     // Tolerance 4: where edges of several circles meet in one pixel, the 8 bit coverage quantization of the CPU context

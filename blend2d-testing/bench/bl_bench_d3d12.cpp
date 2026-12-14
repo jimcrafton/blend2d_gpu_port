@@ -28,8 +28,12 @@
 // alternative), tracked (verify, and the bench's images are tracked with `BLD3D12Surface::track_image()`: keyed by
 // address + version, neither hashed nor compared) or off (no cache).
 //
+// `--interval=<ms>` sleeps that long between GPU frames (Task 6.16): a UI sends a frame now and then, not back to back,
+// and a GPU that gets work only now and then stays at a low clock. 0 (default) draws back to back.
+//
 // Usage: bl_bench_d3d12 [--workload=<name>|all] [--frames=N] [--warmup=N] [--cpu-threads=N] [--tolerance=<flatten>]
-//                       [--size=WxH] [--csv=<file>] [--save=<dir>] [--image-cache=verify|hash|tracked|off] [--list]
+//                       [--size=WxH] [--csv=<file>] [--save=<dir>] [--image-cache=verify|hash|tracked|off]
+//                       [--interval=<ms>] [--list]
 
 #include <blend2d/blend2d.h>
 #include <blend2d/d3d12/d3d12profile_p.h>
@@ -44,6 +48,7 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -363,6 +368,13 @@ static uint32_t draw_ui_frame(BLContext& ctx, const Resources& res) {
   return draw_ui(ctx, res);
 }
 
+//! The frame as newui paints it (Task 6.17): `clear_all()` first, then the tree. On the GPU the clear is a draw of the
+//! first group.
+static uint32_t draw_ui_frame_cleared(BLContext& ctx, const Resources& res) {
+  ctx.clear_all();
+  return 1u + draw_ui(ctx, res);
+}
+
 //! The same window at 125% DPI, scaled by the transform (Task 6.14): 1600x1000 pixels, and the whole-pixel clips of the
 //! list rows get fractional edges (row 1 ends at 99 * 1.25 = 123.75).
 static uint32_t draw_ui_frame_dpi(BLContext& ctx, const Resources& res) {
@@ -423,6 +435,7 @@ static const Workload kWorkloads[] = {
   { "panels-256"      , "15 blit_image of a 256x256 image"                  , 1280,  800, draw_panels_large     },
   { "blend-layers"    , "15 blits + MULTIPLY/SCREEN/OVERLAY/SOFT_LIGHT"     , 1280,  720, draw_blend_layers     },
   { "ui-frame"        , "newui-like window: toolbar, tree, list, buttons"   , 1280,  800, draw_ui_frame         },
+  { "ui-frame-cleared", "clear_all() then ui-frame, as newui paints"        , 1280,  800, draw_ui_frame_cleared },
   { "ui-frame-dpi"    , "ui-frame at 125% (scale 1.25): fractional clips"   , 1600, 1000, draw_ui_frame_dpi     },
   { "ui-dirty-row"    , "same frame clipped to one list row (dirty rect)"   , 1280,  800, draw_ui_dirty_rect    },
   { "large-paths"     , "20 full-screen 128-curve paths, alpha"             , 1920, 1080, draw_large_paths      },
@@ -466,6 +479,8 @@ struct Options {
   const char* save = nullptr;
   //! Image cache mode of the persistent surface: "verify", "hash", "tracked" or "off".
   const char* image_cache = "verify";
+  //! Milliseconds slept between GPU frames (`--interval`), 0 = back to back.
+  uint32_t interval_ms = 0;
 };
 
 //! Applies `--image-cache` to a new surface.
@@ -560,6 +575,8 @@ static void run_workload(const Workload& w, const Resources& res, const Options&
       return;
 
     for (uint32_t f = 0; f < total; f++) {
+      if (opt.interval_ms)
+        std::this_thread::sleep_for(std::chrono::milliseconds(opt.interval_ms));
       Clock::time_point t0 = Clock::now();
       BLContext ctx;
       BLResult e = ctx.begin(surface);
@@ -655,7 +672,8 @@ int main(int argc, char** argv) {
       opt.width = uint32_t(strtoul(a + 7, &end, 10));
       opt.height = (end && *end == 'x') ? uint32_t(strtoul(end + 1, nullptr, 10)) : 0u;
     }
-    else if (parse_uint(a, "--frames=", &opt.frames) || parse_uint(a, "--warmup=", &opt.warmup) || parse_uint(a, "--cpu-threads=", &opt.cpu_threads))
+    else if (parse_uint(a, "--frames=", &opt.frames) || parse_uint(a, "--warmup=", &opt.warmup) || parse_uint(a, "--cpu-threads=", &opt.cpu_threads) ||
+             parse_uint(a, "--interval=", &opt.interval_ms))
       continue;
     else if (strcmp(a, "--list") == 0) {
       for (const Workload& w : kWorkloads)
@@ -664,7 +682,8 @@ int main(int argc, char** argv) {
     }
     else {
       printf("Usage: bl_bench_d3d12 [--workload=<name>|all] [--frames=N] [--warmup=N] [--cpu-threads=N] [--tolerance=<flatten>]\n"
-             "                      [--size=WxH] [--csv=<file>] [--save=<dir>] [--image-cache=verify|hash|tracked|off] [--list]\n");
+             "                      [--size=WxH] [--csv=<file>] [--save=<dir>] [--image-cache=verify|hash|tracked|off]\n"
+             "                      [--interval=<ms>] [--list]\n");
       return strcmp(a, "--help") == 0 ? 0 : 1;
     }
   }
@@ -697,7 +716,8 @@ int main(int argc, char** argv) {
     fprintf(csv, "workload,width,height,draw_calls,cpu_ms,cpu_min_ms,gpu_rec_ms,gpu_wait_ms,gpu_frame_ms,gpu_frame_min_ms,gpu_frame_profiled_ms,"
                  "gpu_batch_ms,gpu_flatten_ms,gpu_bin_ms,gpu_raster_ms,batches,oom_submits,gpu_draws,uploads,upload_kb,scratch_kb,"
                  "segments_reserved,segments_used,entries_reserved,entries_used,max_diff,"
-                 "image_cache,image_hits,image_misses,image_inserts,image_verify_failures\n");
+                 "image_cache,image_hits,image_misses,image_inserts,image_verify_failures,"
+                 "gpu_bin_count_ms,gpu_bin_scan_ms,gpu_bin_fill_ms,draw_tiles,fine_tiles,segment_threads,groups,interval_ms\n");
 
   printf("Frames: %u (+%u warm-up), CPU threads: %u, image cache: %s. Times are medians per frame in ms; GPU time from timestamps (profiled run).\n\n",
          opt.frames, opt.warmup, opt.cpu_threads, opt.image_cache);
@@ -738,7 +758,7 @@ int main(int argc, char** argv) {
 
     if (csv) {
       fprintf(csv, "%s,%d,%d,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%u,"
-                   "%s,%.1f,%.1f,%.1f,%.1f\n",
+                   "%s,%.1f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%u\n",
               w.name, w.width, w.height, r.draw_calls, cpu, r.cpu.min(), rec, r.gpu_wait.median(), frame, r.gpu_frame.min(), r.gpu_frame_profiled.median(),
               gpu_ms, p.gpu_flatten_ms / nf, p.gpu_bin_ms / nf, p.gpu_raster_ms / nf,
               double(p.batches) / nf, double(p.out_of_memory_submits) / nf, double(p.draws) / nf, double(p.uploads) / nf,
@@ -746,7 +766,10 @@ int main(int argc, char** argv) {
               double(p.segments_reserved) / nf, double(p.segments_used) / nf, double(p.entries_reserved) / nf, double(p.entries_used) / nf,
               r.max_diff,
               opt.image_cache, double(p.image_hits) / nf, double(p.image_misses) / nf, double(p.image_inserts) / nf,
-              double(p.image_verify_failures) / nf);
+              double(p.image_verify_failures) / nf,
+              p.gpu_bin_count_ms / nf, p.gpu_bin_scan_ms / nf, p.gpu_bin_fill_ms / nf,
+              double(p.draw_tiles) / nf, double(p.fine_tiles) / nf, double(p.segment_threads) / nf,
+              double(p.merged_groups) / nf, opt.interval_ms);
     }
   }
 

@@ -21,6 +21,8 @@ namespace bl::D3D12Engine {
 static constexpr uint32_t kMaxTextureSize = 16384; // D3D12 2D texture dimension limit.
 
 static BLResult result_from_hresult(HRESULT hr) noexcept {
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG)
+    return bl_make_error(BL_ERROR_NO_DEVICE);
   return bl_make_error(hr == E_OUTOFMEMORY ? BL_ERROR_OUT_OF_MEMORY : BL_ERROR_INVALID_STATE);
 }
 
@@ -171,10 +173,19 @@ BLResult bl_d3d12_render_target_read_back(BLD3D12RenderTarget* self, BLImageCore
 }
 
 BLResult bl_d3d12_render_target_read_back_raw(BLD3D12RenderTarget* self, void* pixels, intptr_t stride) noexcept {
+  return bl_d3d12_render_target_read_back_rect(self, 0, 0, self->width, self->height, pixels, stride);
+}
+
+BLResult bl_d3d12_render_target_read_back_rect(BLD3D12RenderTarget* self, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* pixels, intptr_t stride) noexcept {
   using namespace bl::D3D12Engine;
 
   if (!self->device || !self->texture || !pixels)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
+  if (w == 0 || h == 0 || x > self->width || y > self->height || w > self->width - x || h > self->height - y)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // A narrower rect uses a smaller pitch, so it always fits the read-back buffer (`row_pitch * height` bytes).
+  const uint32_t pitch = (w * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
 
   // The previous read-back always waits for completion, so the allocator is idle and can be reset.
   if (FAILED(self->allocator->Reset()) || FAILED(self->command_list->Reset(self->allocator.Get(), nullptr)))
@@ -187,17 +198,18 @@ BLResult bl_d3d12_render_target_read_back_raw(BLD3D12RenderTarget* self, void* p
   dst.pResource = self->readback.Get();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_UINT;
-  dst.PlacedFootprint.Footprint.Width = self->width;
-  dst.PlacedFootprint.Footprint.Height = self->height;
+  dst.PlacedFootprint.Footprint.Width = w;
+  dst.PlacedFootprint.Footprint.Height = h;
   dst.PlacedFootprint.Footprint.Depth = 1;
-  dst.PlacedFootprint.Footprint.RowPitch = self->row_pitch;
+  dst.PlacedFootprint.Footprint.RowPitch = pitch;
 
   D3D12_TEXTURE_COPY_LOCATION src {};
   src.pResource = self->texture.Get();
   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   src.SubresourceIndex = 0;
 
-  self->command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  D3D12_BOX box { x, y, 0u, x + w, y + h, 1u };
+  self->command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 
   D3D12_RESOURCE_BARRIER to_uav = transition_barrier(self->texture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   self->command_list->ResourceBarrier(1, &to_uav);
@@ -210,18 +222,18 @@ BLResult bl_d3d12_render_target_read_back_raw(BLD3D12RenderTarget* self, void* p
   BL_PROPAGATE(bl_d3d12_device_wait_idle(self->device));
 
   void* mapped = nullptr;
-  D3D12_RANGE read_range { 0, size_t(self->row_pitch) * self->height };
+  D3D12_RANGE read_range { 0, size_t(pitch) * h };
   HRESULT hr = self->readback->Map(0, &read_range, &mapped);
   if (FAILED(hr))
     return result_from_hresult(hr);
 
   const uint8_t* src_row = static_cast<const uint8_t*>(mapped);
   uint8_t* dst_row = static_cast<uint8_t*>(pixels);
-  size_t row_bytes = size_t(self->width) * 4u;
+  size_t row_bytes = size_t(w) * 4u;
 
-  for (uint32_t y = 0; y < self->height; y++) {
+  for (uint32_t row = 0; row < h; row++) {
     memcpy(dst_row, src_row, row_bytes);
-    src_row += self->row_pitch;
+    src_row += pitch;
     dst_row += stride;
   }
 

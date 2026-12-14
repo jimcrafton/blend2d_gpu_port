@@ -409,6 +409,7 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s, BLD3D12MergeGroupOutp
   list->SetPipelineState(pipeline->segments.Get());
   list->Dispatch(segment_groups, 1, 1);
   list->ResourceBarrier(1, &scratch_barrier);
+  bl_d3d12_surface_timestamp(s, stamp + 2u);
 
   // 4. Scans of the counts (per block) and of the backdrops (per row), independent of each other.
   list->SetPipelineState(pipeline->scan_blocks.Get());
@@ -421,19 +422,20 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s, BLD3D12MergeGroupOutp
   list->SetPipelineState(pipeline->scan_top.Get());
   list->Dispatch(1, 1, 1);
   list->ResourceBarrier(1, &scratch_barrier);
+  bl_d3d12_surface_timestamp(s, stamp + 3u);
 
   // 6. Bin entries.
   list->SetPipelineState(pipeline->bin_fill.Get());
   list->Dispatch(segment_groups, 1, 1);
   list->ResourceBarrier(1, &scratch_barrier);
-  bl_d3d12_surface_timestamp(s, stamp + 2u);
+  bl_d3d12_surface_timestamp(s, stamp + 4u);
 
   // 7. Fine rasterization and composition of all draws, tile by tile.
   list->SetPipelineState(pipeline->fine.Get());
   list->Dispatch(group.union_box.x1 - group.union_box.x0, group.union_box.y1 - group.union_box.y0, 1);
   list->ResourceBarrier(1, &scratch_barrier);
   list->ResourceBarrier(1, &target_barrier);
-  bl_d3d12_surface_timestamp(s, stamp + 3u);
+  bl_d3d12_surface_timestamp(s, stamp + 5u);
 
   BLD3D12DrawCheck& check = slot->draws[slot->check_count++];
   check.counter_offset = counters.offset;
@@ -441,8 +443,13 @@ BLResult bl_d3d12_merge_close_group(BLD3D12SurfaceImpl* s, BLD3D12MergeGroupOutp
   check.segment_capacity = group.segment_capacity;
   check.entry_capacity = group.entry_capacity;
 
-  if (s->profiler.enabled)
-    s->profiler.data.merged_groups++;
+  if (s->profiler.enabled) {
+    BLD3D12SurfaceProfile& p = s->profiler.data;
+    p.merged_groups++;
+    p.draw_tiles += group.draw_tiles;
+    p.fine_tiles += uint64_t(group.union_box.x1 - group.union_box.x0) * (group.union_box.y1 - group.union_box.y0);
+    p.segment_threads += uint64_t(segment_groups) * kGroupSize;
+  }
 
   if (output) {
     output->counters = counters;

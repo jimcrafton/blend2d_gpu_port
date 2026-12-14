@@ -3,7 +3,14 @@
 Status: baseline measured 2026-12-09, **before** any 6.9 optimisation. This file records the method, the numbers and
 the conclusions, so the 6.9 work can be judged against them. The raw results are in `docs/bench/*.csv`. Sections 1-6
 describe that baseline; section 7 is the result of 6.9a and **section 8 the result of 6.9b (merged draws, 2026-12-12):
-the GPU is now faster than the CPU on 10 of 15 workloads, including the newui-like window frame.**
+the GPU is now faster than the CPU on 10 of 15 workloads, including the newui-like window frame.** Sections 9-11:
+6.9c, the glyph cache, the image cache. Section 12: tasks 6.12-6.15 and where all 18 workloads stand now (the GPU
+frame is faster on 13). **Section 13 (2026-12-13): newui's real demos on the three present backends. GDI is fastest
+end to end, and real frames cost the bin and raster passes 10-20x more than the synthetic `ui-frame`. 13.5: most of
+that is the GPU's clock. At a sparse UI pace (a frame about every 30 ms) the GPU stays at 255-480 MHz instead of 2625, and GPU
+times are about 4x the back-to-back figures of sections 7-12. The rest is group structure (more groups and fine
+tiles per frame). 13.6: those runs were really at ~33 fps (Windows' 15.6 ms sleep ticks). At a true 60 fps the GPU
+clocks up to 400-1000 MHz, and manyrows on D3D12 ties GDI end to end with a third less UI-thread time.**
 
 ## 1. Summary
 
@@ -572,3 +579,429 @@ Same settings, 3 runs, medians (`docs/bench/task-6.11-run1..3.csv`), compared wi
 * **Frames:** all 15 frames byte-identical to 6.10, except text-labels in some runs: one pixel by one level, which also
   varies between repeated runs of the same build (the atomic-order nondeterminism of 6.9b-1, no images involved).
 * ui-frame draws few images (16x16 icons, mostly drawn once): no measurable change.
+
+## 12. Tasks 6.12-6.15: features, checked for regressions (2026-12-13)
+
+These tasks added features, not speed. Each one was benchmarked to check that the shader didn't get slower and to
+add a workload for the new feature. Same machine and settings as above.
+
+| Task | What was measured | Result | Data |
+| :-- | :-- | :-- | :-- |
+| 6.12 blend modes | A/B of the fine pass with and without the blend branch, 3 runs each | raster time -1.0..+1.1% on all 15 workloads (under the 2% threshold), so a single shader was kept. New `blend-layers` (1280x720, 66 draws): CPU 2.09 ms, GPU frame 0.40 ms (5.3x faster), max diff 18 (edges) | `task-6.12-run1..3.csv` |
+| 6.13 conics | 3 runs, regression only | segments and max diffs unchanged. glyph-paths recording looked +14%, but a same-session A/B (6 interleaved rounds) showed noise: within ±3% everywhere | `task-6.13-run1..3.csv` |
+| 6.14 fractional clips | A/B, 6 interleaved rounds | raster of the 16 aligned-clip workloads +0.4..+1.4% (median), under 2%. New `ui-frame-dpi` (ui-frame at scale 1.25, 1600x1000): CPU 1.50 ms, GPU frame 0.56 ms (2.7x faster), max diff 32 | `task-6.14-run1..6.csv`, `task-6.14-baseline-run1..6.csv` |
+| 6.15 fill_mask, A8 sources | A/B, then a second A/B of three builds × 6 rounds | raster +0.5..+2.3% (typically +1.1% with the has-mask bit, max +1.9% on icons-scaled and panels-256), accepted. Frames within noise. New `mask-icons`: GPU frame 0.36 ms, CPU 0.10-0.23 ms, diff 0 | `task-6.15-run1..3.csv`, `task-6.15-ab-*`, `task-6.15-ab2-*` |
+
+### 12.1 Where every workload stands after 6.15
+
+Medians of `task-6.15-run1..3.csv`, in ms. CPU = single-threaded raster context. rec = recording the draws.
+frame = begin + draws + flush (sync) + end. GPU = timestamps of the batch, split into the flatten, bin and raster
+passes. diff = largest difference from the CPU frame over the three runs, at the default flatten tolerance.
+
+| Workload | Size | Draws | CPU | GPU rec | GPU frame | GPU time | flatten | bin | raster | diff |
+| :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| rects-aligned | 1280x800 | 1001 | 0.138 | 0.242 | 0.359 | 0.204 | 0.035 | 0.082 | 0.079 | 0 |
+| rects-fractional | 1280x800 | 1001 | 0.233 | 0.235 | 0.344 | 0.194 | 0.035 | 0.078 | 0.073 | 1 |
+| circles-small | 1280x800 | 1001 | 0.858 | 0.292 | **0.429** | 0.245 | 0.038 | 0.082 | 0.117 | 3 |
+| glyph-paths | 1280x800 | 2001 | 1.646 | 0.575 | **0.690** | 0.362 | 0.091 | 0.124 | 0.131 | 20 |
+| buttons | 1280x800 | 801 | 1.390 | 0.735 | **0.859** | 0.267 | 0.054 | 0.087 | 0.118 | 1 |
+| gradient-buttons | 1280x800 | 401 | 0.757 | 0.289 | **0.437** | 0.174 | 0.019 | 0.063 | 0.088 | 2 |
+| text-labels | 1280x800 | 401 | 3.198 | 0.548 | **0.775** | 0.348 | 0.164 | 0.069 | 0.111 | 26 |
+| text-paragraph | 1280x800 | 51 | 4.045 | 0.525 | **0.978** | 0.358 | 0.191 | 0.059 | 0.105 | 30 |
+| icons-32 | 1280x800 | 401 | 0.205 | 0.257 | 0.392 | 0.151 | 0.016 | 0.062 | 0.070 | 0 |
+| icons-scaled | 1280x800 | 401 | 1.368 | 0.239 | **0.383** | 0.150 | 0.016 | 0.062 | 0.068 | 2 |
+| mask-icons | 1280x800 | 401 | 0.225 | 0.225 | 0.368 | 0.145 | 0.016 | 0.062 | 0.062 | 0 |
+| panels-256 | 1280x800 | 16 | 0.440 | 0.144 | **0.345** | 0.117 | 0.006 | 0.051 | 0.058 | 0 |
+| blend-layers | 1280x720 | 66 | 2.439 | 0.155 | **0.412** | 0.166 | 0.009 | 0.049 | 0.105 | 18 |
+| ui-frame | 1280x800 | 233 | 1.436 | 0.236 | **0.548** | 0.204 | 0.061 | 0.054 | 0.086 | 29 |
+| ui-frame-dpi | 1600x1000 | 233 | 1.741 | 0.239 | **0.588** | 0.244 | 0.061 | 0.067 | 0.114 | 32 |
+| ui-dirty-row | 1280x800 | 233 | 0.100 | 0.043 | 0.168 | 0.043 | 0.007 | 0.022 | 0.012 | 28 |
+| large-paths | 1920x1080 | 21 | 3.460 | 0.034 | **0.389** | 0.275 | 0.012 | 0.073 | 0.188 | 10 |
+| large-strokes | 1920x1080 | 21 | 5.321 | 0.626 | **1.031** | 0.302 | 0.049 | 0.076 | 0.175 | 35 |
+
+* **Bold:** the GPU frame is faster than the CPU, on 13 of 18 workloads.
+* The CPU still wins on the cheapest frames: plain or aligned rects, unscaled icons and masks, and the one-row dirty
+  repaint. Each GPU frame has a fixed cost of about 0.1-0.15 ms (submit, sync), and these frames cost the CPU less
+  than that.
+
+## 13. Task 6.16: newui on the D3D12 backend, real applications (2026-12-13)
+
+Sections 1-12 measure Blend2D alone, with synthetic workloads. This section measures newui's real demos, sketch and
+manyrows, rendering through each of newui's three present backends. Design and context:
+`docs/design-proposal-newui-integration.md`, sections 12 and 12.1.
+
+### 13.1 Method
+
+* **Build:** newui-gpu (branch `gpu`) built against this Blend2D tree, MSVC Release. The same binaries run on all
+  three backends, chosen with `NEWUI_PRESENT=gdi|dxgi|d3d12`:
+  * GDI: CPU raster, blit through GDI.
+  * DXGI: CPU raster, uploaded to a D3D11 swap chain. newui's GPU-presenting default.
+  * D3D12: this backend, presenting from a DXGI swap chain on the same device.
+* **Machine:** as in section 2.
+* **Timing:** `NEWUI_PROFILE_REPAINT=<csv>` makes every repaint of a newui window append one line. Columns:
+  * `paint`: blank + tree. On D3D12 this is recording and submitting the draws.
+  * `present`: newui's present plus a synchronous `WM_PAINT`, so GDI's blit is counted too.
+  * `gpu_wait`: until the GPU has finished all of it (`PresentSurface::waitForGpu()`: the D3D12 fence, a D3D11 event
+    query for DXGI, nothing for GDI).
+  * On D3D12, the per-frame counters of section 3's debug profile are added
+    (`PresentSurface::takeGpuFrameStats()`).
+* **Input:** a driver posts window messages, so the desktop's real input isn't used. Each launch runs one app, one
+  backend, one window size and one scenario, and only the repaints after the scenario starts count:
+  * scroll: 150 wheel notches, half down and half back up. In sketch this pans the canvas, with
+    `docs/examples/showcase.svg` open.
+    * **Correction (13.6):** the driver asks for 16 ms between notches, but Windows sleeps in 15.6 ms ticks, so they
+      came about 30 ms apart (~33 fps), not 16. 13.6 repeats the scroll at a true ~60 fps.
+  * hover: 300 mouse moves across the window.
+  * resize: 40 window-size steps.
+* **Matrix:** 2 apps × 3 backends × 2 sizes (1200x800, 1920x1080) × 3 scenarios × 2 rounds, with backends alternated
+  within each case.
+* **Can't be driven this way:** sketch's zoom, because it reads Ctrl with `GetKeyState`. manyrows' hover hit nothing
+  that highlights, so it gives no usable data.
+* **Scripts and data:**
+  * `bench/task-6.16-drive.ps1` (one launch), `task-6.16-matrix.ps1` (the matrix), `task-6.16-analyze.py` (medians);
+  * `task-6.16-newui-run1-csv.zip` and `task-6.16-newui-run1-summary.txt` (the matrix);
+  * `task-6.16-newui-gpu-counters-csv.zip` (13.3).
+
+### 13.2 Results: ms per repaint, medians
+
+UI thread = paint + present, the time the window's thread is busy. total = UI thread + waiting for the GPU. GDI does
+no GPU work, so its two figures are the same.
+
+| Case | Area per frame | GDI | DXGI UI thread / total | D3D12 UI thread / total |
+| :-- | --: | --: | --: | --: |
+| manyrows scroll, 1200x800 | 0.78 Mpx | 2.9-3.1 | 2.9 / 4.5-4.8 | **2.0** / 4.0-4.3 |
+| manyrows scroll, 1920x1080 | 1.78 Mpx | 4.4 | 4.4 / 7.3 | 4.0-4.1 / 6.4-6.5 |
+| manyrows resize, 1200x800 | 0.72 Mpx | 3.5-3.6 | 3.9-4.0 / 5.1-5.4 | 3.8 / 5.1-5.7 |
+| manyrows resize, 1920x1080 | 1.71 Mpx | 5.4-5.5 | 5.6 / 8.2-9.7 | 5.4-5.5 / 7.5-7.8 |
+| sketch pan, 1200x800 | 0.57 Mpx | 2.0 | 1.9 / 3.3 | 1.9 / 3.3 |
+| sketch pan, 1920x1080 | 1.50 Mpx | 2.4 | 2.3 / 4.8 | 2.0 / 3.8 |
+| sketch resize, 1200x800 | 0.72 Mpx | 6.9 | 6.9 / 8.6 | 6.9 / 7.4-7.5 |
+| sketch resize, 1920x1080 | 0.73 Mpx | 4.3-4.4 | 4.5-4.6 / 6.6-6.9 | 4.8 / 5.9 |
+| sketch hover | tiny | 0.48-0.51 | 0.5 / 1.2-1.3 | 0.7 / 1.3-1.4 |
+
+* **Every backend stays far below a 60 Hz frame (16.7 ms).** None of these differences is visible.
+* **Counting the GPU's work, GDI is fastest in every case.** D3D12 beats DXGI in most of them.
+* **UI-thread time:** D3D12 is clearly lower only for manyrows scrolling at 1200x800 (-31%). Elsewhere it ties or
+  is 10-15% lower.
+* **sketch's paint is 1.8-1.9 ms on every backend.** Most of it is newui and sketch work outside rasterizing, so
+  moving the rasterizer to the GPU can't help much there.
+* **Outliers:** one GDI 1920x1080 manyrows scroll round coalesced to 56 repaints (p95 50 ms); its other round is
+  clean.
+
+### 13.3 Where the D3D12 frame's GPU time goes
+
+D3D12 only, scroll and pan, medians per repaint, with the debug profile on:
+
+| Case | Draws | Groups / batches | Upload KB | Image hit / miss | Glyph hit / miss | GPU flatten / bin / raster / rest (ms) |
+| :-- | --: | --: | --: | --: | --: | :-- |
+| manyrows scroll, 1200x800 | 379 | 3 / 4 | 1677 | 10 / 0 | 2006 / 0 | 0.56 / 1.15 / 1.37 / 0.14 = 3.22 |
+| manyrows scroll, 1920x1080 | 535 | 4 / 5 | 2338 | 10 / 0 | 2788 / 0 | 0.77 / 1.94 / 2.86 / 0.50 = 6.07 |
+| sketch pan, 1200x800 | 65 | 2 / 3 | 158 | 34 / 0 | 140 / 0 | 0.09 / 0.62 / 0.54 / 0.09 = 1.34 |
+| sketch pan, 1920x1080 | 78 | 2 / 3 | 198 | 34 / 0 | 183 / 0 | 0.11 / 0.87 / 1.20 / 0.37 = 2.55 |
+
+* **Not text uploads (a hypothesis, checked and wrong).**
+  * No frame uploads an image: 0 image-cache misses.
+  * sketch's DirectWrite text bitmaps hit the image cache.
+  * manyrows draws its cells as Blend2D glyph runs, all from the glyph cache.
+  * The upload bytes are path and draw data.
+* **The binning and fine raster passes are 78-87% of the GPU time.** They grow with the window area, because a
+  scroll or pan repaints the whole window.
+* **newui-side costs:**
+  * `RootView::repaint()` clears in a context of its own before painting. That's one extra batch per frame, which is
+    why batches are one more than groups.
+  * Present at 1920x1080 costs D3D12 1.4-1.8 ms, against 0.3-0.5 ms for GDI.
+
+### 13.4 The synthetic UI workloads don't represent real newui frames
+
+At about the same size, the real frames cost the bin and raster passes far more than `ui-frame` does:
+
+| Frame | Size | Draws | bin | raster |
+| :-- | :-- | --: | --: | --: |
+| `ui-frame` (12.1) | 1280x800 | 233 | 0.054 | 0.086 |
+| manyrows scroll | 1184x761 | 379 | 1.15 | 1.37 |
+| sketch pan | 1184x761 | 65 | 0.62 | 0.54 |
+
+* manyrows bins about 20x longer and rasterizes about 16x longer than `ui-frame`.
+* sketch has fewer draws than `ui-frame` and still bins 11x longer.
+* So the cost isn't the draw count. It is in what these draws contain: segments, tile boxes, entries. The bench's
+  `ui-frame` doesn't have it.
+* This is why section 8's conclusion (the GPU wins the newui-like frame) didn't carry over to newui.
+* **Next:** profile the bin sub-steps (counts, scans, bin fill) and the fine pass on these real frames, with the
+  segment, entry and tile-box figures per group. Then turn a captured real frame into a bench workload, so changes
+  can be measured against it. **Done in 13.5. Most of the gap turned out to be the GPU's clock, not the content.**
+
+### 13.5 Bin steps, pass sizes and the GPU clock (2026-12-13)
+
+**Instrumentation added** (debug interface only, off by default):
+* Two more timestamps per group, so the bin time splits into `gpu_bin_count_ms` (counts and backdrop deltas),
+  `gpu_bin_scan_ms` (the three scans) and `gpu_bin_fill_ms`. They add up to `gpu_bin_ms`.
+* Pass sizes per frame: `draw_tiles` (the tile boxes the clear and the count scan cover), `fine_tiles` (the fine
+  pass's thread groups), and `segment_threads` (the count and fill dispatches).
+* The bench writes all of these to its CSV, and gets `--interval=<ms>`, which sleeps between GPU frames.
+* `d3d12_surface` checks that the steps add up and that the sizes are filled in and reset.
+
+**Real frames split** (D3D12, median per repaint; `bench/task-6.16-newui-binsplit-csv.zip`):
+
+| Frame | Groups | Segments used / reserved | Entries used / reserved | Fine tiles | flatten | count | scan | fill | raster | GPU |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| manyrows scroll, 1200x800 | 3 | 46.6k / 77.7k | 54.5k / 322k | 9324 | 0.52 | 0.27 | 0.09 | 0.32 | 0.83 | 2.20 |
+| manyrows scroll, 1920x1080 | 4 | 65.0k / 108k | 74.7k / 448k | 28025 | 0.40 | 0.46 | 0.13 | 0.57 | 1.47 | 3.23 |
+| sketch pan, 1200x800 | 2 | 3.4k / 5.5k | 3.8k / 23.9k | 4664 | 0.08 | 0.18 | 0.06 | 0.21 | 0.41 | 1.05 |
+| sketch pan, 1920x1080 | 2 | 4.5k / 7.3k | 4.3k / 32.3k | 11956 | 0.10 | 0.27 | 0.09 | 0.35 | 0.97 | 2.15 |
+
+* **This run's GPU times are about a third lower than 13.3's** for the same scroll (manyrows 2.2 vs 3.2 ms). That
+  is the first sign of what follows.
+* **The times are far too long for the work.** sketch counts 5.5k segment threads in 0.18 ms. That is the GPU's
+  latency, not throughput.
+
+**The GPU clock** (`nvidia-smi`, every 100 ms during a manyrows scroll; `bench/task-6.16-gpu-clock-manyrows-scroll.txt`):
+* The GPU is at its 2625 MHz boost (P0) only while the app starts.
+* It drops off during the idle settle, then stays between 255 and 480 MHz (P5/P8) for the whole scroll, at 17-36%
+  utilization.
+* A frame about every 30 ms (13.6) isn't enough work for the driver to raise the clock.
+
+**The same effect in the bench** (`--interval=16` vs back to back, 60 frames, 2 rounds;
+`bench/task-6.16-interval-*.csv`). Corrected in 13.6: because of Windows' 15.6 ms sleep ticks, `--interval=16` gave a
+frame about every 31 ms, not every 16.
+
+| Workload | GPU time, back to back | GPU time, 16 ms apart | GPU frame (wall), back to back | GPU frame (wall), 16 ms apart |
+| :-- | --: | --: | --: | --: |
+| ui-frame | 0.205 | 0.78-0.84 | 0.53-0.56 | 0.89-0.93 |
+| large-paths | 0.275 | 1.12-1.16 | 0.41-0.43 | 0.67-0.68 |
+
+**Conclusions:**
+* **Sections 7-12 were measured with the GPU at full clock, which a UI doesn't get.**
+  * At a UI's pace, the GPU time is about 4x longer and the frame wall time 1.6-1.7x.
+  * `ui-frame`'s 0.55 ms becomes about 0.9 ms, still faster than the CPU's 1.4 ms on this synthetic frame.
+* **At the same pace, a real manyrows frame has about as much content as `ui-frame`,** but costs 2.7x its GPU time
+  (2.2 vs 0.8 ms). It has more groups and more fine tiles:
+  * 3 groups instead of 1. Each group is a chain of 7 dependent dispatches and barriers, and at a low clock the
+    fixed latency of each one dominates.
+  * 9324 fine tiles instead of 4000. Each group's fine pass covers its draws' union box, which is close to the
+    whole window.
+* **Where the groups come from (inferred from the counts, not yet measured separately):**
+  * newui's blank clear runs in its own context. That's a group whose fine pass covers the whole window just to
+    clear it.
+  * More than 256 draws (`BL_D3D12_MERGE_MAX_DRAWS`) split the rest into two groups.
+* **Reserved capacity is far above use:**
+  * entries 5.9-7.5x (manyrows 54k used, 322k reserved);
+  * segments 1.6x.
+  * The count and fill steps dispatch over the reserved segments.
+* **Candidates, to propose and measure, not done:**
+  1. newui: clear inside the paint context, or not at all when the root paints an opaque background. That removes
+     one group and its full-window fine pass per frame.
+  2. Blend2D: `clear_all` with no clip as a UAV clear instead of a fine pass.
+  3. Revisit `BL_D3D12_MERGE_MAX_DRAWS` (256). 6.9b chose it under back-to-back load, where overlap matters. At a
+     UI's pace, fewer groups may win.
+  4. Tighter reservations, or count and fill dispatched over the used count (indirect dispatch).
+  5. Measure with the GPU's power state pinned to maximum performance (an NVIDIA driver setting, per application;
+     not changed here), to see how much is clock and how much is structure.
+
+### 13.6 Does animating help? Frame pace vs GPU clock (2026-12-13)
+
+Asked: "would the speed start to kick in if you were animating things". Animation at 60 fps is a frame every 16.7 ms,
+so the question is how the GPU's clock and the frame times change with the frame rate.
+
+**Sleep granularity:**
+* On this machine, `Sleep`, `Thread.Sleep` and `std::this_thread::sleep_for` wake on the 15.6 ms timer tick.
+* Measured:
+  * `Start-Sleep -Milliseconds 16` takes 29.9 ms;
+  * `Start-Sleep -Milliseconds 10` takes 16.4 ms;
+  * the bench's `--interval` of 1-7 ms gives about a 16 ms period, 16 gives 31 ms, 33 gives 47 ms.
+* So every "16 ms" in 13.1-13.5 was really about 30 ms (~33 fps).
+* The tables below use the measured period.
+
+**Bench, `ui-frame` and `large-strokes` by pace** (200 frames + 20 warm-up, 2 rounds, clock from `nvidia-smi` every
+100 ms; `bench/task-6.16-bench-pace.zip`, scripts `task-6.16-bench-pace.{ps1,py}`):
+
+| Pace | ui-frame GPU frame | ui-frame clock | large-strokes GPU frame | large-strokes clock |
+| :-- | --: | --: | --: | --: |
+| ~21 fps (47 ms) | 2.73-2.76 | 210 MHz | 4.20-4.46 | 210-292 MHz |
+| ~32 fps (31 ms) | 1.75-1.92 | 270-375 MHz | 2.52-2.89 | 270-300 MHz |
+| ~60 fps (16 ms) | 0.82-0.87 | 630-1005 MHz | 1.42-1.61 | 650-795 MHz |
+| back to back (500+ fps) | 0.53 | 2625 MHz | 1.02 | 2625 MHz |
+
+The CPU draws the same frames in 1.4 ms (ui-frame) and 5.3 ms (large-strokes).
+
+**newui, scroll at ~33 and ~60 fps** (1200x800, 150 notches, 2 rounds, medians; `bench/task-6.16-newui-pace-csv.zip`,
+scripts `task-6.16-pace.{ps1,py}`, driver `task-6.16-drive.ps1 -StepMs`). Clock = median during the scroll:
+
+| App | Pace | Backend | UI thread | GPU wait | total | clock |
+| :-- | :-- | :-- | --: | --: | --: | --: |
+| manyrows | ~33 fps | GDI | 3.09-3.11 | - | 3.09-3.12 | 270-345 |
+| manyrows | ~33 fps | DXGI | 2.99 | 1.49-1.58 | 4.45-4.61 | 360-420 |
+| manyrows | ~33 fps | D3D12 | 2.13-2.18 | 1.34-1.76 | 3.54-3.93 | 300-405 |
+| manyrows | ~60 fps | GDI | 3.02-3.12 | - | 3.03-3.13 | 405-435 |
+| manyrows | ~60 fps | DXGI | 2.95-3.01 | 0.96 | 3.94-4.00 | 465-495 |
+| manyrows | ~60 fps | D3D12 | **2.03-2.08** | 0.92-1.15 | **2.99-3.26** | 412-502 |
+| sketch | ~33 fps | GDI | 2.07-2.12 | - | 2.07-2.12 | 300-315 |
+| sketch | ~33 fps | DXGI | 2.05-2.07 | 1.32-1.34 | 3.38-3.42 | 300-315 |
+| sketch | ~33 fps | D3D12 | 2.06-2.07 | 1.13-1.28 | 3.28-3.35 | 300-330 |
+| sketch | ~60 fps | GDI | 2.05-2.06 | - | 2.05-2.08 | 375-398 |
+| sketch | ~60 fps | DXGI | 2.00 | 0.85-1.26 | 2.85-3.27 | 360-420 |
+| sketch | ~60 fps | D3D12 | 1.98-2.08 | 0.06-0.83 | 2.16-2.87 | 465 / 2625 |
+
+**Reading:**
+* **Faster pacing helps, but only partly.** At 60 fps the GPU clocks up to about 400-1000 MHz, against 210-400 at
+  20-33 fps. It never reaches the 2625 MHz boost of back-to-back frames.
+  * The bench's `ui-frame` goes from 1.8 ms (33 fps) to 0.85 ms (60 fps). Back to back it's 0.53 ms. The CPU takes
+    1.4 ms.
+* **manyrows at 60 fps:** D3D12 now ties GDI end to end (3.0-3.3 vs 3.0-3.1 ms). It frees a third of the UI thread
+  (2.05 vs 3.1 ms), and beats DXGI by about 0.8 ms.
+* **sketch at 60 fps:** D3D12 is within 0.1-0.8 ms of GDI.
+  * One round's clock went to boost (2625 MHz median, cause unknown) and the GPU wait dropped to 0.06 ms. That's what
+    the frame costs at full clock.
+  * sketch's paint (2 ms) is the same on every backend, so the GPU can't win there by much.
+* **So the GPU's advantage grows with the frame rate and with the work per frame.** Sparse repaints get the worst
+  case.
+* **Untested:**
+  * 120/144 Hz animation, which needs a 1 ms timer (`timeBeginPeriod`) or a waitable timer in the driver;
+  * several animating windows at once;
+  * frames heavier than these demos'.
+
+## 14. Task 6.17: the repaint clear (2026-12-14)
+
+Proposal and verdicts: `docs/design-proposal-repaint-clear.md` section 7.
+
+### 14.1 Method
+
+* **newui:** the 13.1 driver (posted wheel messages, `NEWUI_PROFILE_REPAINT` with the GPU counters).
+  * manyrows scroll and sketch pan, at 1200x800 and 1920x1080, at about 60 fps and 33 fps (`-StepMs 10` / `16`).
+  * Builds interleaved in each round, 2 rounds, nvidia-smi sampling the SM clock every 100 ms.
+  * Run A: before vs fix 1, all three backends (96 runs). Run B: fix 1 vs fix 1+2, D3D12 (32 runs).
+  * Release builds of the newui-gpu demos; Blend2D built from source inside the newui tree.
+* **Bench:** `ui-frame-cleared` (new: `clear_all()` then ui-frame) and `ui-frame` as a control.
+  * `--direct-clears=1|0`, back to back and `--interval=1` (~16 ms pace), 3 interleaved rounds, 60 frames each.
+* **GPU cycles** = GPU time × median SM clock of the run. It is a rough correction for the clock, which wandered
+  between 210 and 2625 MHz from run to run.
+* **Caveat, run A at ~60 fps:** D3D12 and DXGI totals sit at 16.6 ms in both builds. The swap chain hit vsync
+  back-pressure (a 60 Hz display, frames sent slightly faster than vsync), and the GPU wait includes it. Run B, an hour
+  later, didn't hit it (waits about 1 ms). So the ~60 fps totals of run A say nothing; their GPU time and UI time do.
+
+### 14.2 Fix 1 (blank inside the paint context), D3D12, mean of 2 rounds
+
+| app, size, pace | batches | fine tiles | GPU ms before → fix 1 | GPU cycles | total ms before → fix 1 |
+|---|---|---|---|---|---|
+| manyrows 1200x800 ~60 | 4 → 3 | 9,324 → 6,216 | 2.42 → 2.35 | −18% | (vsync bound) |
+| manyrows 1200x800 ~33 | 4 → 3 | 9,324 → 6,216 | 3.27 → 2.89 | −20% | 4.34 → 5.01 |
+| manyrows 1920x1080 ~60 | 5 → 4 | 28,025 → 21,004 | 3.76 → 3.85 | −6% | (vsync bound) |
+| manyrows 1920x1080 ~33 | 5 → 3.5 | 28,025 → 17,285 | 5.95 → 2.74 | −6% | 7.17 → 5.94 |
+| sketch 1200x800 ~60 | 3 → 2 | 4,664 → 2,332 | 1.08 → 0.94 | −23% | (vsync bound) |
+| sketch 1200x800 ~33 | 3 → 2 | 4,664 → 2,332 | 1.52 → 1.14 | −27% | 3.39 → 3.86 |
+| sketch 1920x1080 ~60 | 3 → 2 | 11,956 → 5,978 | 1.98 → 1.55 | −16% | (vsync bound) |
+| sketch 1920x1080 ~33 | 3 → 2 | 11,956 → 5,978 | 2.49 → 1.99 | −26% | 3.90 → 4.80 |
+
+* **manyrows 1920x1080 ~33, fix 1:** one round ran at 2625 MHz (total 4.17 ms, GPU 0.51 ms), the other at 270 MHz
+  (7.72 ms). The mean hides that.
+* **The GPU does less work, but the frame isn't finished sooner.** At ~33 fps the GPU wait grew (sketch 1200x800
+  1.38 → 1.86 ms) while the GPU time fell. Before fix 1, context A's batch was submitted at the start of the paint,
+  while the CPU recorded the tree; that woke the GPU early. Now the only batch arrives at the end, on a cold GPU. This
+  is an explanation that fits, not a measurement. It points at an early-submit policy (submit the first group as soon
+  as it closes) as a separate candidate.
+* **GDI and DXGI:** totals within ±1.5%. Exceptions:
+  * sketch GDI 1200x800 ~60, +13.6%: one fix-1 run recorded 6 frames (the scroll didn't take); the other round
+    equals before.
+  * sketch GDI 1920x1080 ~60: +0.14 ms (+5.5%) in both rounds, not at ~33 fps. Unexplained; the change removes work
+    from that path.
+
+### 14.3 Fix 2 (direct clear), mean of 2 rounds
+
+| app, size, pace | draws/frame | GPU ms fix 1 → 1+2 | GPU cycles | total ms fix 1 → 1+2 |
+|---|---|---|---|---|
+| manyrows 1200x800 ~60 | 379 → 378 | 1.34 → 1.28 (−4.4%) | −5.7% | 3.11 → 3.04 |
+| manyrows 1200x800 ~33 | | 2.13 → 2.16 (+1.7%) | −8.9% | 4.16 → 4.15 |
+| manyrows 1920x1080 ~60 | | 2.57 → 2.50 (−3.1%) | −2.5% | 4.86 → 4.87 |
+| manyrows 1920x1080 ~33 | | 3.60 → 3.99 (+11.0%) | +4.7% | 6.15 → 6.58 |
+| sketch 1200x800 ~60 | 65 → 64 | 0.57 → 0.60 (+4.4%) | −3.7% | 2.92 → 3.00 |
+| sketch 1200x800 ~33 | | 0.87 → 0.80 (−7.9%) | −3.4% | 3.41 → 3.30 |
+| sketch 1920x1080 ~60 | | 0.99 → 1.01 (+2.8%) | −10.6% | 3.37 → 3.39 |
+| sketch 1920x1080 ~33 | | 1.63 → 1.30 (−20.5%) | −27.4% | 4.28 → 4.09 |
+
+Batches, groups and fine tiles are identical (the clear only leaves the draw list).
+
+**Bench, `ui-frame-cleared`:** GPU 0.218 → 0.207 ms (−5.0%) in every round with a steady clock, back to back and at
+~60 fps. Wall frame time is unchanged (0.52-0.57 back to back, 0.74-0.78 at ~60 fps). `ui-frame` is the same in both
+modes. In this session the bench GPU stayed at full clock even at the ~60 fps pace (0.204 ms either way), unlike
+13.6.
+
+**Verdict against the bar (≥5% GPU at a real 60 fps):** newui doesn't reach it (−4.4% to +4.4%, within noise); the
+bench reaches it by 11 µs. Recommendation: drop fix 2 (proposal 7.2). **Dropped 2026-12-14**; the code and the
+`--direct-clears` option are gone, `ui-frame-cleared` stays in the bench.
+
+## 15. Task 6.18: Direct2D on the same GPU (2026-12-14)
+
+The question (proposal `design-proposal-d2d-comparison.md`): is the per-frame floor at a UI's pace our design, or
+the platform's?
+
+### 15.1 Method
+
+* **`bl_bench_d2d`** (new, `blend2d-testing/bench/bl_bench_d2d.cpp`):
+  * Direct2D through a D3D11 device on the adapter the D3D12 context picks, drawing into a premultiplied BGRA
+    `ID2D1Bitmap1`.
+  * 7 workloads written once against a small painter interface. A Blend2D raster painter draws the reference frame,
+    and it is byte-identical to `bl_bench_d3d12`'s CPU frame, so the scenes are the same.
+  * Same fonts (ABeeZee through a DirectWrite in-memory loader, grayscale AA, same baseline), same icon pixels.
+  * Gradient brushes and the star geometry are made once, as a D2D UI would.
+  * **Timing, as `bl_bench_d3d12` does it:**
+    * rec = BeginDraw..EndDraw;
+    * wait = fence signal + flush + event wait, like `flush(SYNC)`;
+    * GPU time from D3D11 timestamps in a second, profiled pass;
+    * `--interval` sleeps before each frame.
+* **Text, two ways:**
+  * `--text=draw`: `DrawText()` per label, which lays the string out on every call.
+  * `--text=cached`: one `IDWriteTextLayout` per string, kept across frames. This is what a D2D UI does with its
+    labels, so it is the fair comparison.
+* **Run** (`bench/task-6.18-matrix.ps1`):
+  * `bl_bench_d3d12`, `bl_bench_d2d --text=draw` and `--text=cached`, interleaved;
+  * 3 rounds, back to back and at `--interval=1` (~16 ms pace), 60 frames each;
+  * nvidia-smi clock sampled.
+  * Medians in `bench/task-6.18-summary.txt`; raw data in `bench/task-6.18-matrix-csv.zip`.
+* An earlier full run without the cached mode (84 runs) gave the same D3D12 and D2D figures within 0.06 ms.
+* **Sanity:** D2D frames checked by eye. The max channel difference vs Blend2D is 85 on text and 16 on large-paths, 0
+  on rects and icons.
+
+### 15.2 Results (ms, median of 3 rounds; RTX 4070 Ti SUPER, SM clock 2625 MHz in every run)
+
+| workload | pace | CPU raster | D3D12 | D2D (DrawText) | D2D (cached text) | D3D12 GPU | D2D GPU |
+|---|---|---|---|---|---|---|---|
+| ui-frame | b2b | 1.26 | 0.51 | 1.39 | **0.40** | 0.204 | 0.011 |
+| ui-frame | 16 ms | 1.25 | 0.74 | 1.68 | **0.66** | 0.204 | 0.011 |
+| ui-frame-cleared | 16 ms | 1.28 | 0.75 | 1.70 | **0.64** | 0.218 | 0.011 |
+| ui-dirty-row | b2b | **0.10** | 0.16 | 1.27 | 0.27 | 0.043 | 0.005 |
+| ui-dirty-row | 16 ms | **0.10** | 0.31 | 1.55 | 0.49 | 0.046 | 0.005 |
+| text-labels | 16 ms | 3.11 | 1.05 | 3.29 | **0.95** | 0.348 | 0.010 |
+| rects-aligned | 16 ms | **0.10** | 0.55 | 0.51 | 0.51 | 0.204 | 0.010 |
+| icons-32 | 16 ms | 0.23 | 0.56 | 0.38 | 0.38 | 0.151 | 0.008 |
+| large-paths | 16 ms | 3.16 | **0.50** | 11.1 | 10.9 | 0.274 | 2.003 |
+
+Frame split at the 16 ms pace, `ui-frame`:
+
+* D3D12: rec 0.38, wait 0.33.
+* D2D with cached text: rec 0.53, wait 0.13.
+
+### 15.3 What it says
+
+* **The floor is mostly the platform's.** At a UI pace, Direct2D needs 0.4-0.66 ms for this window too. We are
+  0.08-0.12 ms above it on the UI frame (12-30%). That is under 1% of a 16.6 ms frame.
+* **Where our extra time is:** in the GPU work, not on the host.
+  * Our draw recording is *faster* than Direct2D's: 0.38 vs 0.53 ms.
+  * Our wait is longer: 0.33 vs 0.13 ms, because the frame is 0.2 ms of GPU work against Direct2D's 0.01. That is
+    the cost of the compute pipeline (7 dependent dispatches and a fine pass per group), not of submission.
+  * Closing that gap could save at most ~0.2 ms per frame.
+* **Where we are ahead:**
+  * **Dirty rects:** 0.16 / 0.31 vs 0.27 / 0.49 ms. Direct2D still processes the whole tree.
+  * **Heavy vector content:** large-paths 0.50 vs 10.9 ms, about 22x. Direct2D tessellates on the CPU; at the 16 ms
+    pace that alone is 10.5 ms of host time.
+* **Where Direct2D is ahead:** plain rects and image blits, by 1.1-2x (0.04-0.2 ms). Its rasterizer path costs almost
+  nothing on the GPU.
+* **Text:**
+  * Uncached `DrawText()` is the slowest text path measured: 3 ms for 400 labels.
+  * With cached layouts Direct2D is about equal to us (0.95 vs 1.05 ms at the 16 ms pace).
+  * Our text has no layout cache to compare: the glyph cache only caches outlines.
+* **CPU raster:** still the fastest for small dirty rects and simple fills (0.10 ms). Both GPU renderers win the full
+  UI frame (1.25 ms CPU).
+* **Caveat:** the GPU stayed at 2625 MHz in every run of this session, even at the 16 ms pace. The low-clock regime
+  of 13.6 (255-1000 MHz) wasn't reproduced. At low clocks our 0.2 ms of GPU work grows several times, Direct2D's
+  0.01 ms hardly matters, so the gap would widen there. Measuring that needs a pace where the driver clocks down.
+
+

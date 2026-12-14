@@ -121,6 +121,11 @@ public:
   uint64_t next_state_id;
   uint64_t origin_id;
 
+  //! `BLContextErrorFlags` of every draw, clear and flush that failed since the context began (`accumulated_error_flags`
+  //! property, Task 6.16). Unlike the raster context, which only accumulates failures found while rendering
+  //! asynchronously, this also records failures the calls returned, so a caller that ignores results can still tell.
+  uint32_t accumulated_error_flags;
+
   //! \}
 
   //! \name Construction & Destruction
@@ -135,7 +140,8 @@ public:
       style {},
       clip_box {},
       next_state_id(0),
-      origin_id(0) {
+      origin_id(0),
+      accumulated_error_flags(0) {
 
     virt = virt_in;
     context_type = BL_CONTEXT_TYPE_D3D12;

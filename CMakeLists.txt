@@ -859,10 +859,10 @@ if (BL_BUILD_OPT_GPU_D3D12)
   list(APPEND BLEND2D_SRC_LIST
     blend2d/d3d12/d3d12context.cpp
     blend2d/d3d12/d3d12context_p.h
-    blend2d/d3d12/d3d12binning.cpp
     blend2d/d3d12/d3d12binning_p.h
     blend2d/d3d12/d3d12binning_test.cpp
     blend2d/d3d12/d3d12composition_p.h
+    blend2d/d3d12/d3d12composition_test.cpp
     blend2d/d3d12/d3d12context_test.cpp
     blend2d/d3d12/d3d12contextimpl_p.h
     blend2d/d3d12/d3d12device.cpp
@@ -870,8 +870,15 @@ if (BL_BUILD_OPT_GPU_D3D12)
     blend2d/d3d12/d3d12flatten.cpp
     blend2d/d3d12/d3d12flatten_p.h
     blend2d/d3d12/d3d12flatten_test.cpp
+    blend2d/d3d12/d3d12glyphcache.cpp
+    blend2d/d3d12/d3d12glyphcache_p.h
+    blend2d/d3d12/d3d12glyphcache_test.cpp
+    blend2d/d3d12/d3d12imagecache.cpp
+    blend2d/d3d12/d3d12imagecache_p.h
+    blend2d/d3d12/d3d12imagecache_test.cpp
     blend2d/d3d12/d3d12merge.cpp
     blend2d/d3d12/d3d12merge_p.h
+    blend2d/d3d12/d3d12merge_test_p.h
     blend2d/d3d12/d3d12profile_p.h
     blend2d/d3d12/d3d12raster.cpp
     blend2d/d3d12/d3d12raster_p.h
@@ -931,8 +938,8 @@ if (BL_BUILD_OPT_GPU_D3D12)
 
   blend2d_add_hlsl_shader(smoke blend2d/d3d12/shaders/smoke.hlsl)
   blend2d_add_hlsl_shader(fill_test blend2d/d3d12/shaders/fill_test.hlsl)
-  # Shader libraries (no resources of their own, no entry points), included by the shaders below (Task 6.9b: the code
-  # shared by the per-draw passes and merged.hlsl). Every shader that includes one depends on it.
+  # Shader libraries (no resources of their own, no entry points), included by merged.hlsl. Every shader that includes
+  # one depends on it. (Task 6.9b-3 removed the per-draw passes flatten.hlsl, binning.hlsl and raster.hlsl.)
   set(BLEND2D_COMPOSITION_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/composition.hlsl")
   set(BLEND2D_FLATTENCOMMON_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/flattencommon.hlsl")
   set(BLEND2D_BINCOMMON_HLSL "${CMAKE_CURRENT_LIST_DIR}/blend2d/d3d12/shaders/bincommon.hlsl")
@@ -944,19 +951,6 @@ if (BL_BUILD_OPT_GPU_D3D12)
     "${BLEND2D_RASTERCOMMON_HLSL}")
   set_source_files_properties(${BLEND2D_HLSL_LIBRARIES} PROPERTIES HEADER_FILE_ONLY TRUE VS_TOOL_OVERRIDE "None")
   set(BLEND2D_SHADER_SOURCES ${BLEND2D_SHADER_SOURCES} ${BLEND2D_HLSL_LIBRARIES})
-
-  blend2d_add_hlsl_shader(flatten blend2d/d3d12/shaders/flatten.hlsl DEPENDS "${BLEND2D_FLATTENCOMMON_HLSL}")
-  blend2d_add_hlsl_shader(flatten_clear blend2d/d3d12/shaders/flatten.hlsl ENTRY clear_counter DEPENDS "${BLEND2D_FLATTENCOMMON_HLSL}")
-  blend2d_add_hlsl_shader(bin_clear blend2d/d3d12/shaders/binning.hlsl ENTRY bin_clear DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
-  blend2d_add_hlsl_shader(bin_count blend2d/d3d12/shaders/binning.hlsl ENTRY bin_count DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
-  blend2d_add_hlsl_shader(bin_scan blend2d/d3d12/shaders/binning.hlsl ENTRY bin_scan DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
-  blend2d_add_hlsl_shader(bin_fill blend2d/d3d12/shaders/binning.hlsl ENTRY bin_fill DEPENDS "${BLEND2D_BINCOMMON_HLSL}")
-
-  set(BLEND2D_RASTER_HLSL_DEPS "${BLEND2D_COMPOSITION_HLSL}" "${BLEND2D_RASTERCOMMON_HLSL}")
-  blend2d_add_hlsl_shader(raster_clear blend2d/d3d12/shaders/raster.hlsl ENTRY raster_clear DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
-  blend2d_add_hlsl_shader(raster_delta blend2d/d3d12/shaders/raster.hlsl ENTRY raster_delta DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
-  blend2d_add_hlsl_shader(raster_scan blend2d/d3d12/shaders/raster.hlsl ENTRY raster_scan DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
-  blend2d_add_hlsl_shader(raster_fine blend2d/d3d12/shaders/raster.hlsl ENTRY raster DEPENDS ${BLEND2D_RASTER_HLSL_DEPS})
 
   # Merged draws (Task 6.9b): all draws of a group in shared passes.
   blend2d_add_hlsl_shader(merged_clear blend2d/d3d12/shaders/merged.hlsl ENTRY group_clear DEPENDS ${BLEND2D_HLSL_LIBRARIES})
@@ -1249,6 +1243,15 @@ if (BLEND2D_TEST)
     blend2d_add_target(bl_bench_d3d12 EXECUTABLE
       SOURCES      blend2d-testing/bench/bl_bench_d3d12.cpp
       LIBRARIES    blend2d::blend2d
+      CFLAGS       ${BLEND2D_PRIVATE_CFLAGS}
+      CFLAGS_DBG   ${BLEND2D_PRIVATE_CFLAGS_DBG}
+      CFLAGS_REL   ${BLEND2D_PRIVATE_CFLAGS_REL}
+      INCLUDE_DIRS ${CMAKE_CURRENT_LIST_DIR})
+
+    # Direct2D reference for the D3D12 benchmark (Task 6.18): the same workloads drawn and timed with Direct2D.
+    blend2d_add_target(bl_bench_d2d EXECUTABLE
+      SOURCES      blend2d-testing/bench/bl_bench_d2d.cpp
+      LIBRARIES    blend2d::blend2d d3d11 d2d1 dwrite dxgi
       CFLAGS       ${BLEND2D_PRIVATE_CFLAGS}
       CFLAGS_DBG   ${BLEND2D_PRIVATE_CFLAGS_DBG}
       CFLAGS_REL   ${BLEND2D_PRIVATE_CFLAGS_REL}

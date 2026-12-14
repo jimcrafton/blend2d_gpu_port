@@ -18,6 +18,7 @@
 #include <blend2d-testing/resources/abeezee_regular_ttf.h>
 
 #include <math.h>
+#include <string.h>
 
 namespace bl {
 namespace Tests {
@@ -29,8 +30,8 @@ namespace Tests {
 static constexpr double kSurfaceTolerance = 0.01;
 static constexpr uint32_t kSurfaceMaxDiff = 5;
 
-// Copies the pixels of the surface into `out`. Waits for the GPU. Test code only: a surface has no read-back API, the
-// UI that uses it presents the texture instead.
+// Copies the pixels of the surface into `out` through the internal structures. Waits for the GPU. Test code only; the
+// public `read_rect()` (Task 6.16) is checked against it.
 static BLResult read_surface(BLD3D12SurfaceCore& surface, BLImage& out) noexcept {
   BLD3D12SurfaceImpl* impl = static_cast<BLD3D12SurfaceImpl*>(surface.impl);
   if (!impl)
@@ -190,6 +191,116 @@ static BLResult make_source(BLImage& image, int w, int h) noexcept {
   ctx.fill_rect(BLRectI(0, h / 2, w, h - h / 2), BLRgba32(0xFF2080E0u));
   ctx.fill_rect(BLRectI(w / 3, h / 3, w / 3, h / 3), BLRgba32(0x8040FF40u));
   return ctx.end();
+}
+
+// Creates a `w x h` texture of `format` on the surface's device, in `state` (Task 6.16: a stand-in for a swap-chain
+// back buffer).
+static BLResult create_present_texture(BLD3D12SurfaceImpl* impl, uint32_t w, uint32_t h, DXGI_FORMAT format, D3D12_RESOURCE_STATES state, Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept {
+  D3D12_HEAP_PROPERTIES heap {};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+  D3D12_RESOURCE_DESC desc {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = w;
+  desc.Height = h;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = format;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+  HRESULT hr = impl->d3d.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&out));
+  return SUCCEEDED(hr) ? BL_SUCCESS : bl_make_error(BL_ERROR_INVALID_STATE);
+}
+
+// Reads a 4 bytes per pixel `texture` (left in `state`) back into a PRGB32 image, on the surface's queue. Test code only.
+static BLResult read_present_texture(BLD3D12SurfaceImpl* impl, ID3D12Resource* texture, D3D12_RESOURCE_STATES state, BLImage& out) noexcept {
+  using Microsoft::WRL::ComPtr;
+  ID3D12Device* device = impl->d3d.device.Get();
+  const D3D12_RESOURCE_DESC desc = texture->GetDesc();
+  const uint32_t w = uint32_t(desc.Width);
+  const uint32_t h = desc.Height;
+  const uint32_t pitch = (w * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+
+  D3D12_HEAP_PROPERTIES heap {};
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC buf_desc {};
+  buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  buf_desc.Width = uint64_t(pitch) * h;
+  buf_desc.Height = 1;
+  buf_desc.DepthOrArraySize = 1;
+  buf_desc.MipLevels = 1;
+  buf_desc.SampleDesc.Count = 1;
+  buf_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+  ComPtr<ID3D12Resource> readback;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+      FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+      FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))))
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+
+  D3D12_RESOURCE_BARRIER barrier {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = texture;
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  barrier.Transition.StateBefore = state;
+  barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+    list->ResourceBarrier(1, &barrier);
+
+  D3D12_TEXTURE_COPY_LOCATION dst {};
+  dst.pResource = readback.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint.Footprint.Format = desc.Format;
+  dst.PlacedFootprint.Footprint.Width = w;
+  dst.PlacedFootprint.Footprint.Height = h;
+  dst.PlacedFootprint.Footprint.Depth = 1;
+  dst.PlacedFootprint.Footprint.RowPitch = pitch;
+
+  D3D12_TEXTURE_COPY_LOCATION src {};
+  src.pResource = texture;
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+  barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  barrier.Transition.StateAfter = state;
+  if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+    list->ResourceBarrier(1, &barrier);
+
+  if (FAILED(list->Close()))
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+  ID3D12CommandList* lists[] = { list.Get() };
+  impl->d3d.command_queue->ExecuteCommandLists(1, lists);
+  BL_PROPAGATE(bl_d3d12_device_wait_idle(&impl->d3d));
+
+  BL_PROPAGATE(out.create(int(w), int(h), BL_FORMAT_PRGB32));
+  BLImageData data;
+  BL_PROPAGATE(out.make_mutable(&data));
+
+  void* mapped = nullptr;
+  D3D12_RANGE range { 0, size_t(pitch) * h };
+  if (FAILED(readback->Map(0, &range, &mapped)))
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+  for (uint32_t y = 0; y < h; y++)
+    memcpy(static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride, static_cast<const uint8_t*>(mapped) + size_t(y) * pitch, size_t(w) * 4u);
+  D3D12_RANGE no_write { 0, 0 };
+  readback->Unmap(0, &no_write);
+  return BL_SUCCESS;
+}
+
+// Paints `step` of the copy/read scene on both contexts (Task 6.16).
+static void paint_copy_scene(BLContext& ctx, int step) noexcept {
+  ctx.set_flatten_tolerance(kSurfaceTolerance);
+  if (step == 0) {
+    paint_background(ctx);
+    ctx.fill_circle(40, 30, 25, BLRgba32(0xC0FF8020u));
+  }
+  else {
+    ctx.fill_rect(BLRect(20.5 + step * 9.0, 40.25, 50.0, 30.0), BLRgba32(0x8020C0FFu));
+    ctx.stroke_circle(110, 50, 10.0 + step * 6.0, BLRgba32(0xFFFFFFFFu));
+  }
 }
 
 // bl::Tests - D3D12 Surface - Unit
@@ -413,6 +524,141 @@ UNIT(d3d12_surface, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(surface.upload_rect(BLRectI(0, 0, 40, 30), a8), BL_ERROR_INVALID_VALUE);        // Wrong format.
   }
 
+  INFO("read_rect and copy_to_resource (Task 6.16)");
+  {
+    using Microsoft::WRL::ComPtr;
+
+    // 150 pixels wide: rows of 600 bytes, so the 256 byte aligned pitch of the copies has padding.
+    const int w = 150, h = 90;
+    BLD3D12Surface surface;
+    BLD3D12SurfaceCreateInfo info {};
+    info.width = uint32_t(w);
+    info.height = uint32_t(h);
+    EXPECT_SUCCESS(surface.create(info));
+    BLD3D12SurfaceImpl* impl = static_cast<BLD3D12SurfaceImpl*>(surface.impl);
+
+    BLImage cpu_image;
+    EXPECT_SUCCESS(cpu_image.create(w, h, BL_FORMAT_PRGB32));
+
+    // Two textures standing in for swap-chain buffers, B8G8R8A8_UNORM left in PRESENT (= COMMON) like a back buffer,
+    // TYPELESS kept in COPY_DEST (the call then adds no barrier for it).
+    ComPtr<ID3D12Resource> unorm, typeless;
+    EXPECT_SUCCESS(create_present_texture(impl, uint32_t(w), uint32_t(h), DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT, unorm));
+    EXPECT_SUCCESS(create_present_texture(impl, uint32_t(w), uint32_t(h), DXGI_FORMAT_B8G8R8A8_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST, typeless));
+
+    uint32_t worst_cpu = 0, worst_copy = 0, worst_typeless = 0, worst_internal = 0;
+    for (int step = 0; step < 4; step++) {
+      BLContext cpu, gpu;
+      EXPECT_SUCCESS(cpu.begin(cpu_image));
+      EXPECT_SUCCESS(gpu.begin(surface));
+      paint_copy_scene(cpu, step);
+      paint_copy_scene(gpu, step);
+
+      // Not while a context draws into the surface.
+      BLImage busy;
+      EXPECT_EQ(surface.copy_to_resource(unorm.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT), BL_ERROR_INVALID_STATE);
+      EXPECT_EQ(surface.read_all(busy), BL_ERROR_INVALID_STATE);
+
+      EXPECT_SUCCESS(cpu.end());
+      EXPECT_SUCCESS(gpu.end());
+
+      // Every step: copy (no wait), then read the copy, the surface itself and the internal reference.
+      EXPECT_SUCCESS(surface.copy_to_resource(unorm.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT));
+      EXPECT_SUCCESS(surface.copy_to_resource(typeless.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST));
+
+      BLImage read, copied, copied_typeless, internal;
+      EXPECT_SUCCESS(surface.read_all(read));
+      EXPECT_SUCCESS(read_present_texture(impl, unorm.Get(), D3D12_RESOURCE_STATE_PRESENT, copied));
+      EXPECT_SUCCESS(read_present_texture(impl, typeless.Get(), D3D12_RESOURCE_STATE_COPY_DEST, copied_typeless));
+      EXPECT_SUCCESS(read_surface(surface, internal));
+
+      uint32_t d = max_image_diff(read, cpu_image);
+      worst_cpu = d > worst_cpu ? d : worst_cpu;
+      d = max_image_diff(copied, read);
+      worst_copy = d > worst_copy ? d : worst_copy;
+      d = max_image_diff(copied_typeless, read);
+      worst_typeless = d > worst_typeless ? d : worst_typeless;
+      d = max_image_diff(internal, read);
+      worst_internal = d > worst_internal ? d : worst_internal;
+    }
+    INFO("  read_all vs CPU: max diff %u; copy (UNORM) vs read_all %u; copy (TYPELESS) vs read_all %u; read_all vs internal read-back %u",
+         worst_cpu, worst_copy, worst_typeless, worst_internal);
+    EXPECT_TRUE(worst_cpu <= kSurfaceMaxDiff);
+    EXPECT_EQ(worst_copy, 0u);
+    EXPECT_EQ(worst_typeless, 0u);
+    EXPECT_EQ(worst_internal, 0u);
+
+    // A part of the target equals the same part of the whole; the image is reused when it has the size and format.
+    {
+      BLImage whole, part;
+      EXPECT_SUCCESS(surface.read_all(whole));
+      const BLRectI r(13, 7, 61, 40);
+      EXPECT_SUCCESS(surface.read_rect(r, part));
+      BLImage expected;
+      EXPECT_SUCCESS(expected.create(r.w, r.h, BL_FORMAT_PRGB32));
+      {
+        BLContext c(expected);
+        c.set_comp_op(BL_COMP_OP_SRC_COPY);
+        c.blit_image(BLPointI(0, 0), whole, r);
+        c.end();
+      }
+      EXPECT_EQ(count_different_pixels(part, expected), 0u);
+
+      BLImageData before, after;
+      EXPECT_SUCCESS(part.get_data(&before));
+      EXPECT_SUCCESS(surface.read_rect(r, part));
+      EXPECT_SUCCESS(part.get_data(&after));
+      EXPECT_TRUE(before.pixel_data == after.pixel_data);
+
+      // An image of another format is replaced by a PRGB32 one; the bottom-right pixel is readable.
+      BLImage other(8, 8, BL_FORMAT_A8);
+      EXPECT_SUCCESS(surface.read_rect(BLRectI(w - 1, h - 1, 1, 1), other));
+      EXPECT_EQ(other.format(), BL_FORMAT_PRGB32);
+      EXPECT_EQ(other.width(), 1);
+    }
+
+    // Invalid arguments.
+    {
+      BLImage out;
+      EXPECT_EQ(surface.read_rect(BLRectI(0, 0, w + 1, 10), out), BL_ERROR_INVALID_VALUE);
+      EXPECT_EQ(surface.read_rect(BLRectI(-1, 0, 10, 10), out), BL_ERROR_INVALID_VALUE);
+      EXPECT_EQ(surface.read_rect(BLRectI(140, 80, 11, 10), out), BL_ERROR_INVALID_VALUE);
+      EXPECT_EQ(surface.read_rect(BLRectI(0, 0, 0, 10), out), BL_ERROR_INVALID_VALUE);
+
+      ComPtr<ID3D12Resource> narrow, rgba;
+      EXPECT_SUCCESS(create_present_texture(impl, uint32_t(w - 1), uint32_t(h), DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_STATE_COMMON, narrow));
+      EXPECT_SUCCESS(create_present_texture(impl, uint32_t(w), uint32_t(h), DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON, rgba));
+      EXPECT_EQ(surface.copy_to_resource(nullptr, 0, 0), BL_ERROR_INVALID_VALUE);
+      EXPECT_EQ(surface.copy_to_resource(narrow.Get(), 0, 0), BL_ERROR_INVALID_VALUE); // Another size.
+      EXPECT_EQ(surface.copy_to_resource(rgba.Get(), 0, 0), BL_ERROR_INVALID_VALUE);   // Channels in another order.
+
+      BLD3D12Surface never_created;
+      EXPECT_EQ(never_created.read_all(out), BL_ERROR_INVALID_VALUE);
+      EXPECT_EQ(never_created.copy_to_resource(unorm.Get(), 0, 0), BL_ERROR_INVALID_VALUE);
+    }
+
+    // After a resize the copy buffer is created again for the new size.
+    {
+      EXPECT_SUCCESS(surface.resize(100, 60));
+      BLContext gpu;
+      EXPECT_SUCCESS(gpu.begin(surface));
+      paint_copy_scene(gpu, 0);
+      paint_copy_scene(gpu, 2);
+      EXPECT_SUCCESS(gpu.end());
+
+      ComPtr<ID3D12Resource> resized;
+      EXPECT_SUCCESS(create_present_texture(impl, 100u, 60u, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT, resized));
+      EXPECT_EQ(surface.copy_to_resource(unorm.Get(), 0, 0), BL_ERROR_INVALID_VALUE); // The old size.
+      EXPECT_SUCCESS(surface.copy_to_resource(resized.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT));
+
+      BLImage read, copied;
+      EXPECT_SUCCESS(surface.read_all(read));
+      EXPECT_SUCCESS(read_present_texture(impl, resized.Get(), D3D12_RESOURCE_STATE_PRESENT, copied));
+      EXPECT_EQ(read.width(), 100);
+      EXPECT_EQ(count_different_pixels(copied, read), 0u);
+    }
+  }
+
   INFO("Profiling (debug interface, Task 6.9): counters, timestamps, no effect on the pixels");
   {
     const int w = 160, h = 120;
@@ -467,12 +713,24 @@ UNIT(d3d12_surface, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_GT(p.gpu_raster_ms, 0.0);
     // The pass intervals lie inside their batches.
     EXPECT_TRUE(p.gpu_flatten_ms + p.gpu_bin_ms + p.gpu_raster_ms <= p.gpu_batch_ms * 1.001 + 1e-6);
+    // The bin time is exactly its three steps (Task 6.16).
+    EXPECT_TRUE(fabs(p.gpu_bin_count_ms + p.gpu_bin_scan_ms + p.gpu_bin_fill_ms - p.gpu_bin_ms) <= p.gpu_bin_ms * 1e-9 + 1e-12);
+    EXPECT_GT(p.gpu_bin_count_ms, 0.0);
+    EXPECT_GT(p.gpu_bin_fill_ms, 0.0);
+    // Pass sizes: every draw has a tile box; the circles cover a 160x120 area, the fine pass at least 50 of its tiles;
+    // the count and fill steps cover at least the reserved segments.
+    EXPECT_GE(p.draw_tiles, uint64_t(kDraws));
+    EXPECT_GE(p.fine_tiles, uint64_t(50));
+    EXPECT_GE(p.segment_threads, p.segments_reserved);
 
     // Reset: nothing collected since.
     EXPECT_SUCCESS(bl_d3d12_surface_get_profile(&profiled, &p, false));
     EXPECT_EQ(p.batches, uint64_t(0));
     EXPECT_EQ(p.draws, uint64_t(0));
     EXPECT_EQ(p.gpu_batch_ms, 0.0);
+    EXPECT_EQ(p.gpu_bin_count_ms, 0.0);
+    EXPECT_EQ(p.draw_tiles, uint64_t(0));
+    EXPECT_EQ(p.fine_tiles, uint64_t(0));
 
     // Timestamps don't change the result.
     BLImage a, b;

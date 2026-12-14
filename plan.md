@@ -355,6 +355,97 @@ ewui`, your UI framework that is the intended user).** Findings: it creates a `B
     * New `mask-icons` workload: GPU frame 0.36 ms, CPU 0.10–0.23 ms, diff 0. Data in `docs/bench/task-6.15-run1..3.csv`.
     * A/B, 6 interleaved rounds against a build without the mask and A8 branches: raster time +0.5 to +2.3% (typically +1.3%; panels-256 +2.3%, large-paths +2.0%) (first blamed on the per-pixel load of dword 14; the second A/B below shows that is only a small part). Frame times are within noise. Data in `task-6.15-ab-*`.
     * Has-mask bit added on request (bit 7 of the fill rule byte, `kDrawRasterHasMask`; dword 14 only read when set). Second A/B, three builds × 6 rounds (`task-6.15-ab2-*`): raster typically +1.1% with the bit vs +1.2% always loading, max +1.9% (icons-scaled, panels-256). So the load was a small part; the rest comes with the shader code itself. Bit kept. Proposal section 10.
+* **Task 6.16 - newui integration - DONE 2026-12-14** (closed by you: "close 6.16"; step 4 answered by 6.17 and 6.18, its remaining candidates such as early submit not pursued). Steps 1-3 confirmed, step 4 measured 2026-12-13 ("yes, write the newui integration proposal", then "yes, build 6.16 step 1 with all six recommendations, but use d:\code\newui-gpu, it's on the branch gpu", then "step 1 confirmed, build 6.16 step 2", then "step 2 confirmed, build 6.16 step 3"). `docs/design-proposal-newui-integration.md`, results in sections 9, 10 and 11. newui work goes to `d:\code\newui-gpu` (branch `gpu`).
+  * Render newui's top-level windows into a `BLD3D12Surface` and present from the GPU, then measure against newui's GDI and DXGI (D3D11) paths.
+  * Blend2D side: `copy_to_resource` (target to a `B8G8R8A8` back buffer through a buffer bounce, since `R32_UINT` can't be copied there directly), `read_rect`, and documented lost-device codes.
+  * newui side: build switch `NEWUI_BLEND2D_DIR`, `D3D12PresentSurface` (`NEWUI_PRESENT=d3d12`) with a fallback to DXGI/GDI, `PresentSurface::beginContext`, `image()` as a read-back snapshot, a GPU-vs-CPU verifier, and `NEWUI_PROFILE_REPAINT`.
+  * 4 steps, stop after each. 6 decisions; the first is whether I edit `d:\code\newui`, which has uncommitted changes in `rootview.*`.
+  * **Step 1 (Blend2D) code:**
+    * `BLD3D12Surface::copy_to_resource()`: target to a same-size `B8G8R8A8_UNORM`/`TYPELESS` texture of the same device, through a lazily created DEFAULT-heap copy buffer; submits without waiting.
+    * `read_rect()` / `read_all()`: waits, keeps the deferred result for the next `flush()`, and reuses the image.
+    * `bl_d3d12_render_target_read_back_rect()`.
+    * Removed device: `bl_d3d12_device_wait_value()` returns `BL_ERROR_NO_DEVICE` (before, waits succeeded silently), `DXGI_ERROR_DEVICE_*` map to it, and `copy_to_resource` checks `GetDeviceRemovedReason()`.
+  * **Step 1 tests:**
+    * New `d3d12_surface` case: the copies are byte-identical to `read_all` (UNORM and TYPELESS, 4 steps), `read_all` equals the internal read-back, and it is within 3 of the CPU. Also partial reads, bad arguments, the busy surface and resize.
+    * `bl_test_d3d12_device` removed-device case (last in that exe, because D3D12 has one device per adapter): `flush(SYNC)`, `copy_to_resource` and `read_all` give `NO_DEVICE`; draws and `end()` give `SUCCESS`; nothing hangs.
+    * Two mutations caught.
+    * All suites pass with the flag ON and OFF.
+  * **Step 2 (newui-gpu) code:**
+    * `NEWUI_BLEND2D_DIR` build switch: a tree with `blend2d/d3d12/` turns on `BL_BUILD_OPT_GPU_D3D12` and `NEWUI_HAS_D3D12`. The fork (0.21.3) forces C++20 on its users, whose MSVC `/permissive-` breaks newui's headers, so `newui` adds `/permissive` in that configuration only.
+    * `PresentBackend::D3D12` (`NEWUI_PRESENT=d3d12`). `PresentSurface` gains `size()`, `beginContext()`, `rendersOnGpu()` and `takeContentLost()`, with CPU defaults.
+    * `D3D12PresentSurface`: hardware device, a FLIP_DISCARD swap chain on the surface's queue, present = `copy_to_resource` + `Present`, `image()` = `read_all` snapshot, one rebuild after a lost device, otherwise fallback to DXGI/GDI.
+    * `RootView::repaint()` paints through `beginContext()`. It skips the CPU verifier on GPU surfaces (step 3), and repaints everything after a reported content loss. Hosted RootViews map D3D12 to DXGI.
+  * **Step 2 tests:**
+    * 15 new `newui_tests`: no-window, on-screen, fallback, selection, and a RootView GPU-vs-CPU check within 2 at flatten tolerance 0.01.
+    * Mutations: skipping the copy was caught. The tree-not-painted mutation was missed at first (the test tree was empty), then caught after adding a child.
+    * Default build: 2043 pass twice, same as the baseline. D3D12 build: 2058 pass twice; every target builds except `example1`, which is broken in the default build too.
+    * With `NEWUI_PRESENT=d3d12`, two `RootViewPruning` tests fail as expected: one writes into the snapshot, and the other needs the verifier, which is skipped on GPU surfaces.
+    * `presentbackend1 d3d12` presents via D3D12.
+    * **Finding:** at the default flatten tolerance, curve edges differ CPU vs GPU by up to 19 levels. That's for step 3/4.
+  * **Step 3 code:**
+    * Blend2D: the D3D12 context implements `accumulated_error_flags`, through a compile-time wrapper on every draw, clear and flush entry point, plus a peek at `deferred_result`. Unlike the raster context, it also records failures the calls return, so a caller that ignores results can tell. Documented in `context.h`.
+    * newui-gpu: `NEWUI_VERIFY_GPU=1|<folder>` checks each GPU frame against a full CPU render at flatten tolerance 0.01 on both sides (threshold 8). It reports to stderr and the debugger, and writes the worst frame per RootView as cpu/gpu/diff PNGs. With `NEWUI_VERIFY_REPAINT`, it replaces the CPU pruning check on GPU surfaces. `paintTree()` returns the context's error flags, and failed draws are reported.
+  * **Step 3 tests:**
+    * New `d3d12_context` section (D3D12 vs CPU flags, 0 on the CPU). 4 new `RootViewGpuFrameCheck` tests.
+    * Mutations caught: flag recording removed; GPU side left at the default tolerance (max 30).
+    * All Blend2D suites pass, flag ON and OFF.
+    * newui: default 2043 x2; D3D12 2062 x2; `NEWUI_PRESENT=d3d12` 2061 (+1 skip); with `NEWUI_VERIFY_GPU=1`, 2061 and only the 3 deliberate reports.
+    * Build gotcha: MSBuild doesn't track files under `%TEMP%`, so the scratchpad tree doesn't relink after a lib-only change. That explains the stale-binary passes; exes are now deleted before building.
+  * **Step 3 demos:**
+    * 32 apps run about 5 s each with the check and dumps. Most match within 8.
+    * Every real difference is DirectWrite text: ClearType needs `ctx.target_image()`, which a D3D12 context lacks, so the text renderer falls back to grayscale (max 155).
+    * The manyrows status-bar paint timer is a false positive.
+    * Open decision: ClearType on the GPU. Recommended: accept grayscale for now.
+  * **Step 3 confirmed** ("yes"). ClearType: grayscale on the GPU for now.
+  * **Step 4, first run** (proposal section 12; data `docs/bench/task-6.16-*`):
+    * `NEWUI_PROFILE_REPAINT=<csv>` times paint, present and the GPU wait (`PresentSurface::waitForGpu()`). Release build, driven with posted messages.
+    * GDI is fastest in total everywhere. On the UI thread, D3D12 is clearly lower only for manyrows at 1200x800 (2.0 vs 2.9 ms) and ties or is 10-15% lower elsewhere.
+    * Every backend stays far below 16.7 ms.
+    * The GPU wait is 1.3-2.3 ms per frame, and D3D12 present 1.4-1.8 ms at 1080p. Hypothesis: per-frame uploads of DirectWrite text bitmaps. Not verified yet.
+  * **Step 4, text-upload check** (proposal 12.1): `PresentSurface::takeGpuFrameStats()` puts Blend2D's debug-profile counters in the CSV.
+    * The hypothesis is wrong: 0 image uploads; DirectWrite bitmaps hit the image cache, and manyrows text hits the glyph cache.
+    * 80-90% of the GPU time is the binning and fine raster passes over the full window (manyrows 3.2 / 6.1 ms, sketch 1.3 / 2.6 ms at 1200x800 / 1920x1080).
+    * The separate blank-clear context costs one extra batch per frame.
+  * **Benchmarks written up** in `docs/benchmark-task-6.9.md`:
+    * section 12: 6.12-6.15, plus a table of where all 18 workloads stand; the GPU frame is faster on 13.
+    * section 13: newui on the three backends.
+  * **Step 4, bin/raster profiling** (benchmark section 13.5):
+    * Debug profile now splits the bin time into count, scan and fill, and reports draw_tiles, fine_tiles and segment_threads. `d3d12_surface` test extended. Bench gets the new CSV columns and `--interval=<ms>`.
+    * Finding: at a UI's pace (a frame every 16 ms) the GPU stays at 255-480 MHz, not 2625 (nvidia-smi). GPU times are about 4x the back-to-back bench figures (ui-frame 0.205 -> 0.8 ms GPU, 0.54 -> 0.9 ms wall).
+    * The rest of the gap to ui-frame is structure: manyrows has 3 groups and 9.3k fine tiles vs 1 and 4k. Its groups come from the separate blank clear, plus more than 256 draws.
+    * Entries are reserved at 6-7x use.
+    * Candidates listed (13.5); none done.
+    * Suites: runner, context_d3d12 18/0/0, device pass (flag ON).
+  * **Proposal written:** `docs/design-proposal-repaint-clear.md`, waiting for approval. Fix 1: newui blanks inside the paint context (recommended now). Fix 2: Blend2D clears with a direct GPU clear when nothing comes before it in the group (after fix 1, kept only with a 5% A/B gain).
+  * **Pace vs clock** (benchmark 13.6):
+    * Windows' 15.6 ms sleep ticks made the earlier "16 ms" runs about 30 ms apart (~33 fps); corrected in the docs.
+    * At a true 60 fps the GPU clocks up to 400-1000 MHz (not 2625). manyrows D3D12 ties GDI end to end (3.0-3.3 vs 3.0-3.1 ms) with a third less UI-thread time. sketch is within 0.1-0.8 ms of GDI.
+    * Bench ui-frame: 1.8 ms at 33 fps, 0.85 at 60 fps, 0.53 back to back.
+* **Task 6.17 - repaint clear - DONE 2026-12-14** ("approve both fixes, make it row 6.17"; then "drop the direct clear, fix 1 confirmed"): fix 1 kept, fix 2 dropped. Proposal `docs/design-proposal-repaint-clear.md`, results in its section 7.
+  * **Fix 1 built + tested (newui-gpu):** `RootView::paintTree(ctx, region, clip, blankFirst)` clears right after the region clip; `repaint()` runs the separate blank context only when `onRedrawNeeded` has handlers (PopupTool).
+    * newui_tests: default 2062 pass, D3D12 + `NEWUI_VERIFY_GPU=1` 2061 pass + 1 skip (pre-existing), the same 3 deliberate reports; TextFoldingControl fails as before. manyrows_tests 131 and sketch_tests 257 pass in both modes.
+    * Mutation (blankFirst ignored): `RootViewRepaintIdempotence.ATranslucentRootBackgroundDoesNotAccumulateAcrossRepaints` fails in both modes, plus 4 extra GPU frame-check reports.
+    * Effect (benchmark section 14.2): one batch, one group and one window-sized fine pass fewer per frame; GPU cycles −6 to −27%. End to end no gain, and worse at ~33 fps (+14-23%): the GPU now starts cold at the end of the frame (context A's early batch used to wake it). Early submit noted as a candidate.
+  * **Fix 2 built + tested (Blend2D):** `clear_all()` that opens a group under a whole-pixel clip → `bl_d3d12_surface_clear_box()` (`ClearUnorderedAccessViewUint` on the clip box, UAV barriers, a CPU-only descriptor heap on the target). Debug switch `bl_d3d12_surface_set_direct_clears()`, profile counter `direct_clears`, bench `ui-frame-cleared` + `--direct-clears=0|1`.
+    * CPU semantics from the source: clear = SRC_COPY of transparent black at full alpha (global alpha ignored); XRGB32 → `0xFF000000`.
+    * Tests: `d3d12_surface` "Direct clears", 11 PRGB32 + 6 XRGB32 scenes, direct == drawn byte for byte, CPU ≤ 2, clear counts as expected. Mutations: wrong XRGB32 value (8,276 px), direct over open draws (caught by `d3d12_context` "clip"). Flag ON: runner, context_d3d12 18/0/0, device, simple, jit 324, mt pass. Flag OFF not rebuilt (D3D12-only files). newui suites unchanged.
+    * Effect (benchmark 14.3): one draw fewer per frame. newui GPU −4.4% to +4.4% at a real 60 fps (below the 5% bar); bench `ui-frame-cleared` −5.0% (11 µs). **Recommended: drop.**
+    * **Dropped 2026-12-14.** Removed from `d3d12context.cpp`, `d3d12surface.cpp/_p.h`, `d3d12readback.cpp/_p.h`, `d3d12profile_p.h`, the bench (`--direct-clears`, 2 CSV columns) and `d3d12surface_test.cpp`; `ui-frame-cleared` stays. Flag ON after the removal: runner, context_d3d12 18/0/0, device, simple, jit, mt pass.
+  * **Fix 1 confirmed 2026-12-14.**
+  * Data: `docs/bench/task-6.17-*`.
+* **Task 6.18 - Direct2D comparison - DONE 2026-12-14** (added 2026-12-14, "yes add d2d comparison"; "build the d2d bench"; accepted "6.18 accepted, mark it done", with the recommendation to stop latency work). Proposal `docs/design-proposal-d2d-comparison.md` (results in its section 7), tables in benchmark section 15, data `docs/bench/task-6.18-*`.
+  * **Built:** `blend2d-testing/bench/bl_bench_d2d.cpp`, CMake target `bl_bench_d2d` (flag ON; links d3d11 d2d1 dwrite dxgi).
+    * D3D11 device on the same adapter, Direct2D into a premultiplied BGRA bitmap, the same timing as `bl_bench_d3d12` (fence wait, D3D11 timestamps, `--interval`).
+    * 7 workloads written once against a painter interface. The Blend2D reference frame is byte-identical to `bl_bench_d3d12`'s CPU frame.
+    * ABeeZee from memory; `--text=draw|cached` (cached `IDWriteTextLayout`s, the fair mode).
+  * **Result** (RTX 4070 Ti SUPER, full clock in every run):
+    * UI frame: D2D (cached text) 0.40 / 0.66 ms vs D3D12 0.51 / 0.74 ms (back to back / ~60 fps). The gap is our GPU work: 0.2 vs 0.01 ms. Our host recording is faster.
+    * We win dirty rects (0.31 vs 0.49) and large paths (0.50 vs 10.9). D2D wins plain rects and blits by 0.04-0.2 ms.
+    * Uncached `DrawText` makes D2D ~3x slower on UI frames.
+  * **Recommendation:** stop latency work; at most ~0.1-0.2 ms a frame to win. Low-clock behaviour not reproduced this session.
+* **Wrap-up check 2026-12-14** ("do the flag-OFF build check and refresh the Notes sheet"):
+  * Flag OFF: the tree is current; nothing in a flag-OFF build changed after the 6.16 public header change. `bl_test_runner`, simple, jit (324) and mt pass.
+  * Tracker Notes sheet: current snapshot added at the top of "Known limits", with the history kept below it. 35 Done, 1 Deferred (6.1) of 36.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

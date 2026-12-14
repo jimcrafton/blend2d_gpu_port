@@ -52,7 +52,7 @@ struct BLD3D12BatchSlot {
   //! Number of draws added to the batch.
   uint32_t draw_count = 0;
   //! Number of valid entries in `draws`: one per closed group (a group has at least one draw, so there are never more
-  //! than `BL_D3D12_CONTEXT_MAX_BATCH_DRAWS`). Each also owns the four timestamps at `check index *
+  //! than `BL_D3D12_CONTEXT_MAX_BATCH_DRAWS`). Each also owns the six timestamps at `check index *
   //! BL_D3D12_PROFILE_DRAW_STAMPS` when profiling.
   uint32_t check_count = 0;
   //! Number of texture uploads (`bl_d3d12_surface_upload_rect()`) recorded into the batch.
@@ -64,9 +64,10 @@ struct BLD3D12BatchSlot {
   BLD3D12DrawCheck draws[BL_D3D12_CONTEXT_MAX_BATCH_DRAWS] {};
 };
 
-//! Timestamps a batch slot can hold: four per group and two for the batch itself (start, end). Per group: before the
-//! clear, after the flatten, after the bin fill (counts, backdrops, scans, fill), after the fine pass.
-static constexpr uint32_t BL_D3D12_PROFILE_DRAW_STAMPS = 4u;
+//! Timestamps a batch slot can hold: six per group and two for the batch itself (start, end). Per group: before the
+//! clear, after the flatten, after the bin counts and backdrop deltas, after the scans, after the bin fill, after the
+//! fine pass.
+static constexpr uint32_t BL_D3D12_PROFILE_DRAW_STAMPS = 6u;
 static constexpr uint32_t BL_D3D12_PROFILE_BATCH_STAMP = BL_D3D12_CONTEXT_MAX_BATCH_DRAWS * BL_D3D12_PROFILE_DRAW_STAMPS;
 static constexpr uint32_t BL_D3D12_PROFILE_SLOT_STAMPS = BL_D3D12_PROFILE_BATCH_STAMP + 2u;
 
@@ -135,6 +136,12 @@ struct BLD3D12SurfaceImpl {
 
   //! Pixels of the images drawn before, in video memory (Task 6.11, see d3d12imagecache_p.h).
   BLD3D12ImageCache image_cache;
+
+  //! DEFAULT heap buffer that `bl_d3d12_surface_copy_to_resource()` copies the target through (Task 6.16): `R32_UINT`
+  //! can't be copied into a `B8G8R8A8` texture directly, but both can be copied to and from the same placed footprint.
+  //! Created by the first copy, released by a resize. Kept in the `COMMON` state between copies.
+  Microsoft::WRL::ComPtr<ID3D12Resource> copy_buffer;
+  uint64_t copy_buffer_size = 0;
 
   BLD3D12SurfaceImpl() noexcept = default;
   BL_NONCOPYABLE(BLD3D12SurfaceImpl)

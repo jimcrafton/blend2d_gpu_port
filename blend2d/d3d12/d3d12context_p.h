@@ -32,6 +32,8 @@ BL_HIDDEN BLResult bl_d3d12_surface_destroy_impl(BLD3D12SurfaceCore* self) noexc
 BL_HIDDEN BLResult bl_d3d12_surface_resize_impl(BLD3D12SurfaceCore* self, uint32_t width, uint32_t height) noexcept;
 BL_HIDDEN BLResult bl_d3d12_surface_get_resource_impl(const BLD3D12SurfaceCore* self, void** resource_out) noexcept;
 BL_HIDDEN BLResult bl_d3d12_surface_upload_rect_impl(BLD3D12SurfaceCore* self, const BLRectI* rect, const BLImageCore* image) noexcept;
+BL_HIDDEN BLResult bl_d3d12_surface_copy_to_resource_impl(BLD3D12SurfaceCore* self, void* resource, uint32_t state_before, uint32_t state_after) noexcept;
+BL_HIDDEN BLResult bl_d3d12_surface_read_rect_impl(BLD3D12SurfaceCore* self, const BLRectI* rect, BLImageCore* image) noexcept;
 BL_HIDDEN BLResult bl_d3d12_surface_track_image_impl(BLD3D12SurfaceCore* self, const BLImageCore* image, bool tracked) noexcept;
 BL_HIDDEN BLResult bl_d3d12_surface_image_changed_impl(BLD3D12SurfaceCore* self, const BLImageCore* image) noexcept;
 

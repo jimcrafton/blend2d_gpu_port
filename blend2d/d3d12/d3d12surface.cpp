@@ -20,6 +20,8 @@ namespace bl::D3D12Engine {
 // =====================================
 
 static BLResult result_from_hresult(HRESULT hr) noexcept {
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG)
+    return bl_make_error(BL_ERROR_NO_DEVICE);
   return bl_make_error(hr == E_OUTOFMEMORY ? BL_ERROR_OUT_OF_MEMORY : BL_ERROR_INVALID_STATE);
 }
 
@@ -69,15 +71,18 @@ static BLResult collect_timestamps(BLD3D12SurfaceImpl* s, BLD3D12BatchSlot* slot
     return result_from_hresult(hr);
 
   const uint64_t* t = reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(mapped) + base);
-  uint64_t flatten = 0, bin = 0, raster = 0;
+  uint64_t flatten = 0, bin_count = 0, bin_scan = 0, bin_fill = 0, raster = 0;
   for (uint32_t i = 0; i < count; i++) {
     const uint64_t* d = t + i * BL_D3D12_PROFILE_DRAW_STAMPS;
     // Timestamps are monotonic on one queue; a reordered pair (seen with some drivers across power state changes)
     // is counted as zero rather than wrapping around.
     flatten += d[1] > d[0] ? d[1] - d[0] : 0u;
-    bin += d[2] > d[1] ? d[2] - d[1] : 0u;
-    raster += d[3] > d[2] ? d[3] - d[2] : 0u;
+    bin_count += d[2] > d[1] ? d[2] - d[1] : 0u;
+    bin_scan += d[3] > d[2] ? d[3] - d[2] : 0u;
+    bin_fill += d[4] > d[3] ? d[4] - d[3] : 0u;
+    raster += d[5] > d[4] ? d[5] - d[4] : 0u;
   }
+  const uint64_t bin = bin_count + bin_scan + bin_fill;
   const uint64_t* b = t + BL_D3D12_PROFILE_BATCH_STAMP;
   const uint64_t batch = b[1] > b[0] ? b[1] - b[0] : 0u;
 
@@ -89,6 +94,9 @@ static BLResult collect_timestamps(BLD3D12SurfaceImpl* s, BLD3D12BatchSlot* slot
   p.gpu_flatten_ms += double(flatten) * pr.ms_per_tick;
   p.gpu_bin_ms += double(bin) * pr.ms_per_tick;
   p.gpu_raster_ms += double(raster) * pr.ms_per_tick;
+  p.gpu_bin_count_ms += double(bin_count) * pr.ms_per_tick;
+  p.gpu_bin_scan_ms += double(bin_scan) * pr.ms_per_tick;
+  p.gpu_bin_fill_ms += double(bin_fill) * pr.ms_per_tick;
   return BL_SUCCESS;
 }
 
@@ -273,6 +281,8 @@ void BLD3D12SurfaceImpl::reset() noexcept {
   // Wait for the GPU first, nothing may still be using the target when it is released. The transient buffers are
   // released before the device, as they wait on its fence.
   target.reset();
+  copy_buffer.Reset();
+  copy_buffer_size = 0;
   transient.reset();
   list.Reset();
   for (BLD3D12BatchSlot& slot : batch) {
@@ -442,6 +452,10 @@ BLResult bl_d3d12_surface_resize_impl(BLD3D12SurfaceCore* self, uint32_t width, 
   // are undefined after the resize anyway.
   bl_d3d12_surface_drain_batches(s);
 
+  // The GPU is idle now; the copy buffer of the old size is created again by the next copy.
+  s->copy_buffer.Reset();
+  s->copy_buffer_size = 0;
+
   BLFormat format = s->target.format;
   BLResult result = bl_d3d12_render_target_init(&s->target, &s->d3d, width, height, format);
   s->dirty = false;
@@ -537,6 +551,181 @@ BLResult bl_d3d12_surface_upload_rect_impl(BLD3D12SurfaceCore* self, const BLRec
 
   s->batch[s->batch_current].upload_count++;
   return BL_SUCCESS;
+}
+
+// bl::D3D12Engine - Surface - Copy & Read (Task 6.16)
+// ===================================================
+
+BLResult bl_d3d12_surface_copy_to_resource_impl(BLD3D12SurfaceCore* self, void* resource, uint32_t state_before, uint32_t state_after) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = self ? surface_of(self) : nullptr;
+  if (!s || !resource)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // A context records into the open batch, which this call submits.
+  if (s->context_active)
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+
+  // This call doesn't wait, so nothing else would notice a removed device here: commands submitted to it are dropped.
+  // Checked on every call (once per presented frame), so the caller can recreate the device and redraw.
+  if (FAILED(s->d3d.device->GetDeviceRemovedReason()))
+    return bl_make_error(BL_ERROR_NO_DEVICE);
+
+  ID3D12Resource* dst_resource = static_cast<ID3D12Resource*>(resource);
+  const D3D12_RESOURCE_DESC desc = dst_resource->GetDesc();
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u ||
+      desc.Width != s->target.width || desc.Height != s->target.height ||
+      (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS))
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // The destination must belong to the surface's device (commands can't reference another device's resources).
+  ComPtr<ID3D12Device> dst_device;
+  if (FAILED(dst_resource->GetDevice(IID_PPV_ARGS(&dst_device))) || dst_device.Get() != s->d3d.device.Get())
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  const uint32_t w = s->target.width;
+  const uint32_t h = s->target.height;
+  const uint32_t pitch = s->target.row_pitch;
+  const uint64_t size = uint64_t(pitch) * h;
+
+  // Created once per target size, like the target itself (not on every frame).
+  if (!s->copy_buffer || s->copy_buffer_size < size) {
+    s->copy_buffer.Reset();
+    s->copy_buffer_size = 0;
+
+    D3D12_HEAP_PROPERTIES default_heap {};
+    default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC buf_desc {};
+    buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buf_desc.Width = size;
+    buf_desc.Height = 1;
+    buf_desc.DepthOrArraySize = 1;
+    buf_desc.MipLevels = 1;
+    buf_desc.SampleDesc.Count = 1;
+    buf_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    HRESULT hr = s->d3d.device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&s->copy_buffer));
+    if (FAILED(hr))
+      return result_from_hresult(hr);
+    s->copy_buffer_size = size;
+  }
+
+  BL_PROPAGATE(bl_d3d12_surface_open_batch(s));
+
+  // Merged draws recorded so far must be drawn before the target is copied (Task 6.9b).
+  BL_PROPAGATE(bl_d3d12_merge_close_group(s));
+
+  ID3D12GraphicsCommandList* list = s->list.Get();
+  ID3D12Resource* texture = s->target.texture.Get();
+  ID3D12Resource* buffer = s->copy_buffer.Get();
+  const D3D12_RESOURCE_STATES dst_before = D3D12_RESOURCE_STATES(state_before);
+  const D3D12_RESOURCE_STATES dst_after = D3D12_RESOURCE_STATES(state_after);
+
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint {};
+  footprint.Offset = 0;
+  footprint.Footprint.Format = DXGI_FORMAT_R32_UINT;
+  footprint.Footprint.Width = w;
+  footprint.Footprint.Height = h;
+  footprint.Footprint.Depth = 1;
+  footprint.Footprint.RowPitch = pitch;
+
+  // Target -> buffer.
+  {
+    D3D12_RESOURCE_BARRIER barriers[2] = {
+      transition_barrier(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+      transition_barrier(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
+    };
+    list->ResourceBarrier(2, barriers);
+
+    D3D12_TEXTURE_COPY_LOCATION dst {};
+    dst.pResource = buffer;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = footprint;
+
+    D3D12_TEXTURE_COPY_LOCATION src {};
+    src.pResource = texture;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+
+  // Buffer -> destination: the same rows, read as the destination's format (both are 4 bytes per pixel in memory
+  // order B, G, R, A).
+  {
+    D3D12_RESOURCE_BARRIER barriers[3];
+    uint32_t count = 0;
+    barriers[count++] = transition_barrier(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    barriers[count++] = transition_barrier(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (dst_before != D3D12_RESOURCE_STATE_COPY_DEST)
+      barriers[count++] = transition_barrier(dst_resource, dst_before, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->ResourceBarrier(count, barriers);
+
+    D3D12_TEXTURE_COPY_LOCATION dst {};
+    dst.pResource = dst_resource;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION src {};
+    src.pResource = buffer;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = footprint;
+    src.PlacedFootprint.Footprint.Format = desc.Format;
+
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+
+  {
+    D3D12_RESOURCE_BARRIER barriers[2];
+    uint32_t count = 0;
+    barriers[count++] = transition_barrier(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (dst_after != D3D12_RESOURCE_STATE_COPY_DEST)
+      barriers[count++] = transition_barrier(dst_resource, D3D12_RESOURCE_STATE_COPY_DEST, dst_after);
+    list->ResourceBarrier(count, barriers);
+  }
+
+  // Counted as an upload, so the batch executes even when it holds no draws.
+  s->batch[s->batch_current].upload_count++;
+  return bl_d3d12_surface_submit_batch(s);
+}
+
+BLResult bl_d3d12_surface_read_rect_impl(BLD3D12SurfaceCore* self, const BLRectI* rect, BLImageCore* image) noexcept {
+  using namespace bl::D3D12Engine;
+
+  BLD3D12SurfaceImpl* s = self ? surface_of(self) : nullptr;
+  if (!s || !image)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // Reading would submit the batch a context is recording into.
+  if (s->context_active)
+    return bl_make_error(BL_ERROR_INVALID_STATE);
+
+  const int64_t sw = s->target.width;
+  const int64_t sh = s->target.height;
+  BLRectI r = rect ? *rect : BLRectI(0, 0, int(sw), int(sh));
+  if (r.w <= 0 || r.h <= 0 || r.x < 0 || r.y < 0 || int64_t(r.x) + r.w > sw || int64_t(r.y) + r.h > sh)
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // Everything recorded so far must have reached the target. The batches are retired without taking the deferred
+  // result: a counter overflow is still reported by the next `flush()`, as without this call.
+  BLResult result = bl_d3d12_surface_submit_batch(s);
+  for (uint32_t i = 0; i < BL_D3D12_CONTEXT_BATCH_SLOTS; i++) {
+    BLResult r_retire = retire_batch(s, &s->batch[i]);
+    if (result == BL_SUCCESS)
+      result = r_retire;
+  }
+  BL_PROPAGATE(result);
+
+  // The image is reused when it already has the size and format, so repeated snapshots don't allocate.
+  BLImageData data;
+  BL_PROPAGATE(bl_image_get_data(image, &data));
+  if (data.size.w != r.w || data.size.h != r.h || data.format != BL_FORMAT_PRGB32)
+    BL_PROPAGATE(bl_image_create(image, r.w, r.h, BL_FORMAT_PRGB32));
+  BL_PROPAGATE(bl_image_make_mutable(image, &data));
+
+  return bl_d3d12_render_target_read_back_rect(&s->target, uint32_t(r.x), uint32_t(r.y), uint32_t(r.w), uint32_t(r.h), data.pixel_data, data.stride);
 }
 
 // bl::D3D12Engine - Surface - Profiling (debug interface, see d3d12profile_p.h)
