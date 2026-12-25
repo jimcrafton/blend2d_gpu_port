@@ -542,6 +542,18 @@ static BLResult BL_CDECL get_style_impl(const BLContextImpl* base_impl, BLContex
   }
 }
 
+// Tests whether pixels of `image` can be used as a source or mask by the rendering context. Floating point pixels cannot
+// be fetched by pipelines that target 8-bit formats.
+static BL_INLINE bool is_image_source_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
+  return image_impl->format != BL_FORMAT_PRGB128F || ctx_impl->format() == FormatExt::kPRGB128F;
+}
+
+static BL_INLINE bool is_style_supported(const BLRasterContextImpl* ctx_impl, const BLObjectCore* style, BLObjectType style_type) noexcept {
+  if (style_type != BL_OBJECT_TYPE_PATTERN)
+    return true;
+  return is_image_source_supported(ctx_impl, ImageInternal::get_impl(&PatternInternal::get_impl(static_cast<const BLPatternCore*>(style))->image));
+}
+
 static BLResult BL_CDECL disable_style_impl(BLContextImpl* base_impl, BLContextStyleSlot slot) noexcept {
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   ContextFlags context_flags = ctx_impl->context_flags;
@@ -669,6 +681,9 @@ static BLResult BL_CDECL set_style_impl(BLContextImpl* base_impl, BLContextStyle
 
   if (BL_UNLIKELY(slot > BL_CONTEXT_STYLE_SLOT_MAX_VALUE || style_type > BL_OBJECT_TYPE_MAX_STYLE))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  if (BL_UNLIKELY(!is_style_supported(ctx_impl, style, style_type)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   ContextFlags context_flags = ctx_impl->context_flags;
   ContextFlags style_flags = (ContextFlags::kFetchDataBase | ContextFlags::kWeakStateBaseStyle) << slot;
@@ -1312,6 +1327,9 @@ static BL_NOINLINE BLResultT<RenderCallResolvedOp> resolve_explicit_style_op(BLR
   else {
     if (BL_UNLIKELY(style_type > BL_OBJECT_TYPE_MAX_STYLE))
       return BLResultT<RenderCallResolvedOp>{BL_ERROR_INVALID_VALUE, kNop};
+
+    if (BL_UNLIKELY(!is_style_supported(ctx_impl, style, style_type)))
+      return BLResultT<RenderCallResolvedOp>{BL_ERROR_NOT_IMPLEMENTED, kNop};
 
     NonSolidFetchExplicitApplier applier;
     if (!init_non_solid_fetch_data(ctx_impl, fetch_data, style, style_type, kTransformMode, applier))
@@ -3681,6 +3699,9 @@ static BLResult BL_CDECL fill_mask_d_impl(BLContextImpl* base_impl, const BLPoin
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
 
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, ImageInternal::get_impl(mask))))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   BLRectI mask_rect;
   BLResult bail_result = check_image_area(mask_rect, ImageInternal::get_impl(mask), mask_area);
   bool bail = bail_result != BL_SUCCESS;
@@ -3695,6 +3716,9 @@ static BLResult BL_CDECL fill_mask_d_rgba32_impl(BLContextImpl* base_impl, const
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
 
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, ImageInternal::get_impl(mask))))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   BLRectI mask_rect;
   BLResult bail_result = check_image_area(mask_rect, ImageInternal::get_impl(mask), mask_area);
   bool bail = bail_result != BL_SUCCESS;
@@ -3708,6 +3732,9 @@ static BLResult BL_CDECL fill_mask_d_ext_impl(BLContextImpl* base_impl, const BL
   BL_ASSERT(mask->_d.is_image());
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
+
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, ImageInternal::get_impl(mask))))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI mask_rect;
   BLResult bail_result = check_image_area(mask_rect, ImageInternal::get_impl(mask), mask_area);
@@ -3731,6 +3758,9 @@ static BLResult BL_CDECL fill_mask_i_impl(BLContextImpl* base_impl, const BLPoin
 
   BLImageImpl* mask_impl = ImageInternal::get_impl(mask);
 
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, mask_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   BLBoxI dst_box;
   BLPointI src_offset;
 
@@ -3753,6 +3783,9 @@ static BLResult BL_CDECL fill_mask_i_rgba32_impl(BLContextImpl* base_impl, const
 
   BLImageImpl* mask_impl = ImageInternal::get_impl(mask);
 
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, mask_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   BLBoxI dst_box;
   BLPointI src_offset;
 
@@ -3774,6 +3807,9 @@ static BLResult BL_CDECL fill_mask_i_ext_impl(BLContextImpl* base_impl, const BL
   }
 
   BLImageImpl* mask_impl = ImageInternal::get_impl(mask);
+
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, mask_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLBoxI dst_box;
   BLPointI src_offset;
@@ -3944,6 +3980,9 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
 
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   BLPoint dst(*origin);
   BLRectI src_rect;
 
@@ -4037,6 +4076,9 @@ static BLResult BL_CDECL blit_image_i_impl(BLContextImpl* base_impl, const BLPoi
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
 
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   if (!bl_test_flag(ctx_impl->context_flags, ContextFlags::kInfoIntegralTranslation)) {
     BLPoint origin_d(*origin);
     return blit_image_d_impl<kRM>(ctx_impl, &origin_d, img, img_area);
@@ -4075,6 +4117,9 @@ static BLResult BL_CDECL blit_scaled_image_d_impl(BLContextImpl* base_impl, cons
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
+
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI src_rect;
   BL_PROPAGATE(check_image_area(src_rect, image_impl, img_area));
@@ -4115,6 +4160,9 @@ static BLResult BL_CDECL blit_scaled_image_i_impl(BLContextImpl* base_impl, cons
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
+
+  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI src_rect;
   BL_PROPAGATE(check_image_area(src_rect, image_impl, img_area));
@@ -4216,6 +4264,10 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
 
   uint32_t format = ImageInternal::get_impl(image)->format;
   BLSizeI size = ImageInternal::get_impl(image)->size;
+
+  // TODO: [Rendering Context] There is no pipeline runtime for floating point targets.
+  if (BL_UNLIKELY(format == BL_FORMAT_PRGB128F))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   // TODO: [Rendering Context] Hardcoded for 8bpc.
   uint32_t target_component_type = RenderTargetInfo::kPixelComponentUInt8;

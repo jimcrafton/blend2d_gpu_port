@@ -73,7 +73,7 @@ struct CompOpSimplifyInfoRecordSetGen {
   }
 };
 
-static_assert(BL_FORMAT_MAX_VALUE == 3u, "Don't forget to add new formats to comp_op_simplify_info_table");
+static_assert(BL_FORMAT_MAX_VALUE == 4u, "Don't forget to add new formats to comp_op_simplify_info_table");
 
 // HACK: MSVC doesn't honor constexpr functions and sometimes outputs initialization
 //       code even when the expression can be calculated at compile time. To fix this
@@ -86,8 +86,22 @@ static constexpr const CompOpSimplifyInfoTable comp_op_simplify_info_table_ = {{
   make_lookup_table<CompOpSimplifyInfo, kCompOpSimplifyRecordSize, CompOpSimplifyInfoRecordSetGen<FormatExt(0)>>(),
   make_lookup_table<CompOpSimplifyInfo, kCompOpSimplifyRecordSize, CompOpSimplifyInfoRecordSetGen<FormatExt(1)>>(),
   make_lookup_table<CompOpSimplifyInfo, kCompOpSimplifyRecordSize, CompOpSimplifyInfoRecordSetGen<FormatExt(2)>>(),
-  make_lookup_table<CompOpSimplifyInfo, kCompOpSimplifyRecordSize, CompOpSimplifyInfoRecordSetGen<FormatExt(3)>>()
+  make_lookup_table<CompOpSimplifyInfo, kCompOpSimplifyRecordSize, CompOpSimplifyInfoRecordSetGen<FormatExt(3)>>(),
+  make_lookup_table<CompOpSimplifyInfo, kCompOpSimplifyRecordSize, CompOpSimplifyInfoRecordSetGen<FormatExt(4)>>()
 }};
 const CompOpSimplifyInfoTable comp_op_simplify_info_table = comp_op_simplify_info_table_;
+
+// Floating point destination must not use simplifications that are only valid for 8-bit formats.
+static constexpr CompOpSimplifyInfo simplify_f32(CompOpExt comp_op, FormatExt src) noexcept {
+  return CompOpSimplifyInfoImpl::simplify(comp_op, FormatExt::kPRGB128F, src);
+}
+
+static_assert(simplify_f32(CompOpExt::kSrcOver, FormatExt::kPRGB128F).comp_op() == CompOpExt::kSrcOver, "SRC_OVER must be kept");
+static_assert(simplify_f32(CompOpExt::kSrcOver, FormatExt::kFRGB128F).comp_op() == CompOpExt::kSrcCopy, "Opaque SRC_OVER is SRC_COPY");
+static_assert(simplify_f32(CompOpExt::kSrcOver, FormatExt::kZERO128F).comp_op() == CompOpExt::kDstCopy, "Zero SRC_OVER is NOP");
+static_assert(simplify_f32(CompOpExt::kPlus, FormatExt::kFRGB128F).comp_op() == CompOpExt::kPlus, "PLUS must be kept");
+static_assert(simplify_f32(CompOpExt::kPlus, FormatExt::kFRGB128F).src_format() == FormatExt::kPRGB128F, "Solids are PRGB128F");
+static_assert(simplify_f32(CompOpExt::kSrcOver, FormatExt::kXRGB32).src_format() == FormatExt::kXRGB32, "Images keep their format");
+static_assert(simplify_f32(CompOpExt::kClear, FormatExt::kPRGB128F).solid_id() == CompOpSolidId::kTransparent, "CLEAR uses transparent source");
 
 } // {bl}

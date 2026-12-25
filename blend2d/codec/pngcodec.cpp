@@ -1903,6 +1903,9 @@ static BLResult BL_CDECL encoder_write_frame_impl(BLImageEncoderImpl* impl, BLAr
       png_bit_depth = 8;
       png_color_type = 0;
       break;
+
+    default:
+      return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
   }
 
   // Setup pixel converter and convert the input image to PNG representation.

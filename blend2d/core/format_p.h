@@ -26,6 +26,8 @@ enum class FormatExt : uint32_t {
   kXRGB32 = BL_FORMAT_XRGB32,
   //! 8-bit alpha-only pixel format.
   kA8 = BL_FORMAT_A8,
+  //! 128-bit premultiplied RGBA pixel format (32-bit floating point components).
+  kPRGB128F = BL_FORMAT_PRGB128F,
 
   //! 32-bit (X)RGB pixel format, where X is always 0xFF, thus the pixel is compatible with `kXRGB32` and `kPRGB32`.
   kFRGB32 = BL_FORMAT_MAX_VALUE + 1u,
@@ -36,8 +38,13 @@ enum class FormatExt : uint32_t {
   kFRGB64 = BL_FORMAT_MAX_VALUE + 4u,
   kZERO64 = BL_FORMAT_MAX_VALUE + 5u,
 
+  //! 128-bit floating point format where alpha is always exactly 1.
+  kFRGB128F = BL_FORMAT_MAX_VALUE + 6u,
+  //! 128-bit floating point format where all components (not just alpha) are always zero.
+  kZERO128F = BL_FORMAT_MAX_VALUE + 7u,
+
   // Maximum value of `FormatExt`.
-  kMaxValue = kZERO64,
+  kMaxValue = kZERO128F,
 
   // Maximum value of `FormatExt` that is a power of 2 minus 1, to make indexing of some tables easy.
   kMaxReserved = 15
@@ -58,6 +65,7 @@ enum class FormatFlagsExt : uint32_t {
   kByteSwap = BL_FORMAT_FLAG_BYTE_SWAP,
   kByteAligned = BL_FORMAT_FLAG_BYTE_ALIGNED,
   kUndefinedBits = BL_FORMAT_FLAG_UNDEFINED_BITS,
+  kFloat = BL_FORMAT_FLAG_FLOAT,
   kLE = BL_FORMAT_FLAG_LE,
   kBE = BL_FORMAT_FLAG_BE,
 
@@ -98,7 +106,19 @@ static BL_INLINE_CONSTEXPR FormatFlagsExt make_flags_static(FormatExt format) no
          format == FormatExt::kZERO64 ? FormatFlagsExt::kRGBA          |
                                         FormatFlagsExt::kByteAligned   |
                                         FormatFlagsExt::kUndefinedBits |
-                                        FormatFlagsExt::kZeroAlpha     : FormatFlagsExt::kNoFlags;
+                                        FormatFlagsExt::kZeroAlpha     :
+         format == FormatExt::kPRGB128F ? FormatFlagsExt::kRGBA          |
+                                          FormatFlagsExt::kPremultiplied |
+                                          FormatFlagsExt::kByteAligned   |
+                                          FormatFlagsExt::kFloat         :
+         format == FormatExt::kFRGB128F ? FormatFlagsExt::kRGB           |
+                                          FormatFlagsExt::kByteAligned   |
+                                          FormatFlagsExt::kFloat         |
+                                          FormatFlagsExt::kFullAlpha     :
+         format == FormatExt::kZERO128F ? FormatFlagsExt::kRGBA          |
+                                          FormatFlagsExt::kByteAligned   |
+                                          FormatFlagsExt::kFloat         |
+                                          FormatFlagsExt::kZeroAlpha     : FormatFlagsExt::kNoFlags;
 }
 
 static BL_INLINE bool has_same_alpha_layout(const BLFormatInfo& a, const BLFormatInfo& b) noexcept {

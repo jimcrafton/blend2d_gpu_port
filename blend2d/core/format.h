@@ -26,6 +26,7 @@
 //! | BL_FORMAT_PRGB32    | CAIRO_FORMAT_ARGB32 | Format_ARGB32_Premultiplied |
 //! | BL_FORMAT_XRGB32    | CAIRO_FORMAT_RGB24  | Format_RGB32                |
 //! | BL_FORMAT_A8        | CAIRO_FORMAT_A8     | n/a                         |
+//! | BL_FORMAT_PRGB128F  | n/a                 | n/a                         |
 //! +---------------------+---------------------+-----------------------------+
 //! ```
 BL_DEFINE_ENUM(BLFormat) {
@@ -37,9 +38,13 @@ BL_DEFINE_ENUM(BLFormat) {
   BL_FORMAT_XRGB32 = 2,
   //! 8-bit alpha-only pixel format.
   BL_FORMAT_A8 = 3,
+  //! 128-bit premultiplied RGBA pixel format (32-bit floating point components, native byte-order).
+  //!
+  //! Components are stored in memory as R, G, B, A. Color components are not limited to the [0, 1] range, alpha is.
+  BL_FORMAT_PRGB128F = 4,
 
   // Maximum value of `BLFormat`.
-  BL_FORMAT_MAX_VALUE = 3
+  BL_FORMAT_MAX_VALUE = 4
 
   BL_FORCE_ENUM_UINT32(BL_FORMAT)
 };
@@ -77,6 +82,9 @@ BL_DEFINE_ENUM(BLFormatFlags) {
   //! interpreted as premultiplied RGB as well. There are other formats like 16_0555 where the bit has no information
   //! and is usually set to zero. Blend2D doesn't rely on the content of such bits.
   BL_FORMAT_FLAG_UNDEFINED_BITS = 0x00020000u,
+
+  //! Pixel components are floating point numbers.
+  BL_FORMAT_FLAG_FLOAT = 0x00040000u,
 
   //! Convenience flag that contains either zero or `BL_FORMAT_FLAG_BYTE_SWAP` depending on host byte order. Little
   //! endian hosts have this flag set to zero and big endian hosts to `BL_FORMAT_FLAG_BYTE_SWAP`.

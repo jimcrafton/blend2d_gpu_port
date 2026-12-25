@@ -1130,9 +1130,23 @@ struct CompOpSimplifyInfoImpl {
            comp_op == CompOpExt::kAlphaInv    ? alpha_inv(d, s)    : simplify_2(comp_op, d, s);
   }
 
+  // Floating point destination - only simplifications that are exact for all inputs are allowed. Colors can be outside
+  // of [0, 1] and can be non-zero even if alpha is zero, which means that zero alpha alone doesn't imply NOP. Solid
+  // sources are always reported as `kPRGB128F`, images keep their format so the fetcher can convert the pixels.
+  static BL_INLINE_CONSTEXPR CompOpSimplifyInfo simplify_float(CompOpExt comp_op, Fmt s) noexcept {
+    constexpr Fmt d = Fmt::kPRGB128F;
+
+    return comp_op == CompOpExt::kDstCopy                         ? CompOpSimplifyInfo::dst_copy()             :
+           comp_op == CompOpExt::kClear                           ? transparent(CompOpExt::kSrcCopy, d, d)     :
+           comp_op == CompOpExt::kSrcOver && s == Fmt::kZERO128F  ? CompOpSimplifyInfo::dst_copy()             :
+           comp_op == CompOpExt::kSrcOver && s == Fmt::kFRGB128F  ? make_op(CompOpExt::kSrcCopy, d, d)         :
+           s == Fmt::kZERO128F || s == Fmt::kFRGB128F             ? make_op(comp_op, d, d)                     :
+                                                                    make_op(comp_op, d, s);
+  }
+
   // Just dispatches to the respective composition operator.
   static BL_INLINE_CONSTEXPR CompOpSimplifyInfo simplify(CompOpExt comp_op, Fmt d, Fmt s) noexcept {
-    return simplify_3(comp_op, d, s);
+    return d == Fmt::kPRGB128F ? simplify_float(comp_op, s) : simplify_3(comp_op, d, s);
   }
 };
 

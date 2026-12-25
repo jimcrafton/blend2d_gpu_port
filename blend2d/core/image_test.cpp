@@ -6,13 +6,253 @@
 #include <blend2d/core/api-build_test_p.h>
 #if defined(BL_TEST)
 
+#include <blend2d/core/format_p.h>
 #include <blend2d/core/image_p.h>
+#include <blend2d/core/imagecodec.h>
+#include <blend2d/core/pixelconverter.h>
+
+#include <limits>
 
 // bl::Image - Tests
 // =================
 
 namespace bl {
 namespace Tests {
+
+static void* image_pixel_ptr(const BLImageData& data, int x, int y) noexcept {
+  return static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride + size_t(unsigned(x)) * (bl_format_info[data.format].depth / 8u);
+}
+
+// Converts a single PRGB128F pixel to an 8-bit `format`. Uses a larger image to verify all pixels are converted.
+static uint32_t convert_f32_pixel(float r, float g, float b, float a, BLFormat format) {
+  constexpr int kW = 7;
+  constexpr int kH = 3;
+
+  BLImage img;
+  BLImageData data;
+  float pixel[4] = { r, g, b, a };
+
+  EXPECT_SUCCESS(img.create(kW, kH, BL_FORMAT_PRGB128F));
+  EXPECT_SUCCESS(img.make_mutable(&data));
+
+  for (int y = 0; y < kH; y++)
+    for (int x = 0; x < kW; x++)
+      memcpy(image_pixel_ptr(data, x, y), pixel, 16);
+
+  EXPECT_SUCCESS(img.convert(format));
+  EXPECT_EQ(img.format(), format);
+  EXPECT_SUCCESS(img.get_data(&data));
+
+  uint32_t first = 0;
+  size_t bpp = bl_format_info[format].depth / 8u;
+  memcpy(&first, data.pixel_data, bpp);
+
+  for (int y = 0; y < kH; y++)
+    for (int x = 0; x < kW; x++)
+      EXPECT_EQ(memcmp(image_pixel_ptr(data, x, y), &first, bpp), 0);
+  return first;
+}
+
+static void test_image_prgb128f() {
+  INFO("Testing BL_FORMAT_PRGB128F format information");
+  {
+    BLFormatInfo info;
+    EXPECT_SUCCESS(info.query(BL_FORMAT_PRGB128F));
+    EXPECT_EQ(info.depth, 128u);
+    EXPECT_TRUE(info.has_flag(BL_FORMAT_FLAG_FLOAT));
+    EXPECT_TRUE(info.has_flag(BL_FORMAT_FLAG_PREMULTIPLIED));
+
+    for (uint32_t i = 0; i < 4; i++) {
+      EXPECT_EQ(info.sizes[i], 32u);
+      EXPECT_EQ(info.shifts[i], i * 32u);
+    }
+
+    // Internal formats are defined relatively to BL_FORMAT_MAX_VALUE, so verify the table matches the enumeration.
+    EXPECT_EQ(bl_format_info[size_t(FormatExt::kFRGB32)].depth, 32u);
+    EXPECT_EQ(bl_format_info[size_t(FormatExt::kZERO32)].depth, 32u);
+    EXPECT_EQ(bl_format_info[size_t(FormatExt::kPRGB64)].depth, 64u);
+    EXPECT_EQ(bl_format_info[size_t(FormatExt::kZERO64)].depth, 64u);
+    EXPECT_EQ(bl_format_info[size_t(FormatExt::kFRGB128F)].depth, 128u);
+    EXPECT_EQ(bl_format_info[size_t(FormatExt::kZERO128F)].depth, 128u);
+
+    // The integer pixel converter doesn't support floating point formats.
+    BLPixelConverter pc;
+    EXPECT_EQ(info.sanitize(), BL_ERROR_INVALID_VALUE);
+    EXPECT_NE(pc.create(bl_format_info[BL_FORMAT_PRGB32], bl_format_info[BL_FORMAT_PRGB128F]), BL_SUCCESS);
+    EXPECT_NE(pc.create(bl_format_info[BL_FORMAT_PRGB128F], bl_format_info[BL_FORMAT_PRGB32]), BL_SUCCESS);
+  }
+
+  INFO("Testing BL_FORMAT_PRGB128F image create(), assign_deep(), and equals()");
+  {
+    constexpr int kW = 33;
+    constexpr int kH = 5;
+
+    BLImage a;
+    BLImage b;
+    BLImageData data;
+
+    EXPECT_SUCCESS(a.create(kW, kH, BL_FORMAT_PRGB128F));
+    EXPECT_EQ(a.format(), BL_FORMAT_PRGB128F);
+    EXPECT_EQ(a.depth(), 128u);
+    EXPECT_SUCCESS(a.make_mutable(&data));
+    EXPECT_GE(data.stride, intptr_t(kW * 16));
+
+    for (int y = 0; y < kH; y++) {
+      for (int x = 0; x < kW; x++) {
+        float pixel[4] = { float(x) * 4.0f, -float(y), 1e-6f, 0.25f };
+        memcpy(image_pixel_ptr(data, x, y), pixel, 16);
+      }
+    }
+
+    EXPECT_SUCCESS(b.assign_deep(a));
+    EXPECT_TRUE(a.equals(b));
+
+    // Change the last component of the last pixel.
+    float changed = 0.250001f;
+    EXPECT_SUCCESS(b.make_mutable(&data));
+    memcpy(static_cast<uint8_t*>(image_pixel_ptr(data, kW - 1, kH - 1)) + 12, &changed, 4);
+    EXPECT_FALSE(a.equals(b));
+
+    // One image is limited to 2^31 - 1 bytes.
+    EXPECT_EQ(b.create(16384, 8192, BL_FORMAT_PRGB128F), BL_ERROR_IMAGE_TOO_LARGE);
+  }
+
+  INFO("Testing BL_FORMAT_PRGB128F image create_from_data()");
+  {
+    float pixels[4 * 4 * 2] {};
+    BLImage img;
+    BLImageData data;
+
+    EXPECT_EQ(img.create_from_data(4, 2, BL_FORMAT_PRGB128F, pixels, 4 * 16 - 1, BL_DATA_ACCESS_RW), BL_ERROR_INVALID_VALUE);
+    EXPECT_SUCCESS(img.create_from_data(4, 2, BL_FORMAT_PRGB128F, pixels, 4 * 16, BL_DATA_ACCESS_RW));
+    EXPECT_SUCCESS(img.make_mutable(&data));
+    EXPECT_EQ(data.pixel_data, static_cast<void*>(pixels));
+
+    // Negative stride and pixel data that is not aligned.
+    uint8_t unaligned[2 * 16 * 2 + 1];
+    for (uint32_t i = 0; i < 4; i++) {
+      float v = float(i) / 4.0f;
+      float pixel[4] = { v, v, v, 1.0f };
+      memcpy(unaligned + 1 + i * 16, pixel, 16);
+    }
+
+    EXPECT_SUCCESS(img.create_from_data(2, 2, BL_FORMAT_PRGB128F, unaligned + 1 + 32, -32, BL_DATA_ACCESS_READ));
+    EXPECT_SUCCESS(img.convert(BL_FORMAT_PRGB32));
+    EXPECT_SUCCESS(img.get_data(&data));
+    EXPECT_EQ(*static_cast<uint32_t*>(image_pixel_ptr(data, 0, 0)), 0xFF808080u);
+    EXPECT_EQ(*static_cast<uint32_t*>(image_pixel_ptr(data, 1, 1)), 0xFF404040u);
+  }
+
+  INFO("Testing BL_FORMAT_PRGB128F image convert()");
+  {
+    static constexpr BLFormat formats[] = { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 };
+
+    // Every 8-bit value must survive a round-trip, and going through PRGB128F must match a direct 8-bit conversion.
+    for (BLFormat src_format : formats) {
+      for (BLFormat dst_format : formats) {
+        BLImage src;
+        BLImageData data;
+        EXPECT_SUCCESS(src.create(256, 4, src_format));
+        EXPECT_SUCCESS(src.make_mutable(&data));
+
+        for (uint32_t y = 0; y < 4; y++) {
+          for (uint32_t x = 0; x < 256; x++) {
+            uint32_t a = src_format == BL_FORMAT_XRGB32 ? 255u : x;
+            uint32_t pixel = (a << 24) | (bl_min(x, a) << 16) | ((x * y / 4u) << 8) | (x / 2u);
+            if (src_format == BL_FORMAT_A8)
+              *static_cast<uint8_t*>(image_pixel_ptr(data, int(x), int(y))) = uint8_t(x);
+            else
+              *static_cast<uint32_t*>(image_pixel_ptr(data, int(x), int(y))) = pixel;
+          }
+        }
+
+        BLImage direct(src);
+        BLImage via_float(src);
+        EXPECT_SUCCESS(via_float.convert(BL_FORMAT_PRGB128F));
+        EXPECT_SUCCESS(via_float.convert(dst_format));
+
+        // Conversion from XRGB32 to A8 is not provided by the pixel converter.
+        if (src_format == BL_FORMAT_XRGB32 && dst_format == BL_FORMAT_A8)
+          continue;
+
+        EXPECT_SUCCESS(direct.convert(dst_format));
+        EXPECT_SUCCESS(direct.get_data(&data));
+
+        BLImageData via_data;
+        EXPECT_SUCCESS(via_float.get_data(&via_data));
+
+        // The X byte of XRGB32 is undefined, so ignore it.
+        uint32_t mask = dst_format == BL_FORMAT_XRGB32 ? 0x00FFFFFFu : 0xFFFFFFFFu;
+        for (int y = 0; y < 4; y++) {
+          for (int x = 0; x < 256; x++) {
+            uint32_t p0 = 0, p1 = 0;
+            memcpy(&p0, image_pixel_ptr(data, x, y), bl_format_info[dst_format].depth / 8u);
+            memcpy(&p1, image_pixel_ptr(via_data, x, y), bl_format_info[dst_format].depth / 8u);
+            EXPECT_EQ(p0 & mask, p1 & mask)
+              .message("Conversion %u->PRGB128F->%u of pixel [%d, %d] doesn't match (%08X != %08X)", src_format, dst_format, x, y, p0, p1);
+          }
+        }
+      }
+    }
+
+    // XRGB32 is always opaque.
+    BLImage x;
+    BLImageData data;
+    EXPECT_SUCCESS(x.create(1, 1, BL_FORMAT_XRGB32));
+    EXPECT_SUCCESS(x.make_mutable(&data));
+    *static_cast<uint32_t*>(data.pixel_data) = 0x00FF0000u;
+    EXPECT_SUCCESS(x.convert(BL_FORMAT_PRGB128F));
+    EXPECT_SUCCESS(x.get_data(&data));
+
+    static constexpr float expected[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    EXPECT_EQ(memcmp(data.pixel_data, expected, 16), 0);
+
+    // Rounding, clamping, and values that cannot be represented by 8-bit formats.
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+    EXPECT_EQ(convert_f32_pixel(0.5f, 0.25f, 0.0f, 1.0f, BL_FORMAT_PRGB32), 0xFF804000u);
+    EXPECT_EQ(convert_f32_pixel(4.0f, 0.5f, -0.2f, 1.0f, BL_FORMAT_PRGB32), 0xFFFF8000u);
+    EXPECT_EQ(convert_f32_pixel(4.0f, 0.5f, -0.2f, 1.0f, BL_FORMAT_XRGB32), 0xFFFF8000u);
+    EXPECT_EQ(convert_f32_pixel(kInf, kNaN, -kInf, 1.0f, BL_FORMAT_PRGB32), 0xFFFF0000u);
+    EXPECT_EQ(convert_f32_pixel(1.0f, 1.0f, 1.0f, kNaN, BL_FORMAT_PRGB32), 0x00000000u);
+    EXPECT_EQ(convert_f32_pixel(1.0f, 1.0f, 1.0f, 2.0f, BL_FORMAT_A8), 0xFFu);
+    EXPECT_EQ(convert_f32_pixel(1.0f, 0.1f, 0.0f, 0.5f, BL_FORMAT_A8), 0x80u);
+
+    // Premultiplied color is limited by alpha in PRGB32, but not in XRGB32, which has no alpha.
+    EXPECT_EQ(convert_f32_pixel(1.0f, 0.1f, 0.0f, 0.5f, BL_FORMAT_PRGB32), 0x80801A00u);
+    EXPECT_EQ(convert_f32_pixel(1.0f, 0.1f, 0.0f, 0.5f, BL_FORMAT_XRGB32), 0xFFFF1A00u);
+    EXPECT_EQ(convert_f32_pixel(1.0f, 0.5f, 0.0f, 0.0f, BL_FORMAT_PRGB32), 0x00000000u);
+
+    EXPECT_NE(x.convert(BL_FORMAT_NONE), BL_SUCCESS);
+    EXPECT_EQ(x.format(), BL_FORMAT_PRGB128F);
+  }
+
+  INFO("Testing operations not implemented by BL_FORMAT_PRGB128F images");
+  {
+    BLImage img;
+    BLImage scaled;
+    EXPECT_SUCCESS(img.create(16, 16, BL_FORMAT_PRGB128F));
+
+    EXPECT_EQ(BLImage::scale(scaled, img, BLSizeI(8, 8), BL_IMAGE_SCALE_FILTER_BILINEAR), BL_ERROR_NOT_IMPLEMENTED);
+    EXPECT_TRUE(scaled.is_empty());
+
+    static constexpr const char* codec_names[] = { "BMP", "PNG", "QOI" };
+    for (const char* name : codec_names) {
+      BLImageCodec codec;
+      BLArray<uint8_t> buffer;
+
+      EXPECT_SUCCESS(codec.find_by_name(name));
+      EXPECT_EQ(img.write_to_data(buffer, codec), BL_ERROR_NOT_IMPLEMENTED).message("%s encoder must refuse PRGB128F", name);
+      EXPECT_TRUE(buffer.is_empty());
+    }
+
+    BLImageCodec jpeg;
+    BLArray<uint8_t> buffer;
+    EXPECT_SUCCESS(jpeg.find_by_name("JPEG"));
+    EXPECT_NE(img.write_to_data(buffer, jpeg), BL_SUCCESS);
+  }
+}
 
 UNIT(image, BL_TEST_GROUP_IMAGE_CONTAINERS) {
   constexpr uint32_t kSize = 256;
@@ -180,6 +420,8 @@ UNIT(image, BL_TEST_GROUP_IMAGE_CONTAINERS) {
     EXPECT_NE(imgData0.pixel_data, imgData1.pixel_data);
     EXPECT_EQ(img0, img1);
   }
+
+  test_image_prgb128f();
 }
 
 } // {Tests}

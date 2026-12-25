@@ -175,10 +175,11 @@ static const char* cpu_x86_feature_to_string(BLRuntimeCpuFeatures feature) {
 [[maybe_unused]]
 static const char* format_to_string(BLFormat format) {
   switch (format) {
-    case BL_FORMAT_NONE  : return "none";
-    case BL_FORMAT_PRGB32: return "prgb32";
-    case BL_FORMAT_XRGB32: return "xrgb32";
-    case BL_FORMAT_A8    : return "a8";
+    case BL_FORMAT_NONE    : return "none";
+    case BL_FORMAT_PRGB32  : return "prgb32";
+    case BL_FORMAT_XRGB32  : return "xrgb32";
+    case BL_FORMAT_A8      : return "a8";
+    case BL_FORMAT_PRGB128F: return "prgb128f";
 
     default:
       return "unknown";

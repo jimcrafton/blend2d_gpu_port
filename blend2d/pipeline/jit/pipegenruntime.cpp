@@ -198,12 +198,13 @@ void PipeDynamicRuntime::_restrict_features(uint32_t mask) noexcept {
 #ifndef ASMJIT_NO_LOGGING
 static const char* stringify_format(FormatExt value) noexcept {
   switch (value) {
-    case FormatExt::kNone  : return "None";
-    case FormatExt::kPRGB32: return "PRGB32";
-    case FormatExt::kXRGB32: return "XRGB32";
-    case FormatExt::kA8    : return "A8";
-    case FormatExt::kFRGB32: return "FRGB32";
-    case FormatExt::kZERO32: return "ZERO32";
+    case FormatExt::kNone    : return "None";
+    case FormatExt::kPRGB32  : return "PRGB32";
+    case FormatExt::kXRGB32  : return "XRGB32";
+    case FormatExt::kA8      : return "A8";
+    case FormatExt::kPRGB128F: return "PRGB128F";
+    case FormatExt::kFRGB32  : return "FRGB32";
+    case FormatExt::kZERO32  : return "ZERO32";
 
     default:
       return "<Unknown>";

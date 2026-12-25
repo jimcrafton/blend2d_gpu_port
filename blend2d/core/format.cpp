@@ -17,19 +17,22 @@ const BLFormatInfo bl_format_info[] = {
   { 32, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(1))), {{ { 8 , 8 , 8 , 8  }, { 16, 8 , 0 , 24 } }} }, // <kPRGB32>
   { 32, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(2))), {{ { 8 , 8 , 8 , U  }, { 16, 8 , 0 , U  } }} }, // <kXRGB32>
   { 8 , BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(3))), {{ { U , U , U , 8  }, { U , U , U , 0  } }} }, // <kA8>
+  { 128, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(4))), {{ { 32, 32, 32, 32 }, { 0, 32, 64, 96 } }} }, // <kPRGB128F>
 
   // Internal Formats:
-  { 32, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(4))), {{ { 8 , 8 , 8 , 8  }, { 16, 8 , 0 , 24 } }} }, // <kFRGB32>
-  { 32, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(5))), {{ { 8 , 8 , 8 , 8  }, { 16, 8 , 0 , 24 } }} }, // <kZERO32>
+  { 32, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(5))), {{ { 8 , 8 , 8 , 8  }, { 16, 8 , 0 , 24 } }} }, // <kFRGB32>
+  { 32, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(6))), {{ { 8 , 8 , 8 , 8  }, { 16, 8 , 0 , 24 } }} }, // <kZERO32>
 
   // Internal Formats (currently only used only in few places, not supported in generic API).
-  { 64, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(6))), {{ { 16, 16, 16, 16 }, { 32, 16, 0 , 48 } }} }, // <kPRGB64>
-  { 64, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(7))), {{ { 16, 16, 16, 16 }, { 32, 16, 0 , 48 } }} }, // <kFRGB64>
-  { 64, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(8))), {{ { 16, 16, 16, 16 }, { 32, 16, 0 , 48 } }} }  // <kZERO64>
+  { 64, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(7))), {{ { 16, 16, 16, 16 }, { 32, 16, 0 , 48 } }} }, // <kPRGB64>
+  { 64, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(8))), {{ { 16, 16, 16, 16 }, { 32, 16, 0 , 48 } }} }, // <kFRGB64>
+  { 64, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(9))), {{ { 16, 16, 16, 16 }, { 32, 16, 0 , 48 } }} }, // <kZERO64>
+  { 128, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(10))), {{ { 32, 32, 32, 32 }, { 0, 32, 64, 96 } }} }, // <kFRGB128F>
+  { 128, BLFormatFlags(bl::FormatInternal::make_flags_static(bl::FormatExt(11))), {{ { 32, 32, 32, 32 }, { 0, 32, 64, 96 } }} }  // <kZERO128F>
   #undef U
 };
 
-static_assert(uint32_t(bl::FormatExt::kMaxValue) == 8,
+static_assert(uint32_t(bl::FormatExt::kMaxValue) == 11,
               "New formats must be added to 'bl_format_info' table");
 
 // bl::FormatInfo - Tables

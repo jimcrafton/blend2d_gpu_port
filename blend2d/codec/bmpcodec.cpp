@@ -773,6 +773,9 @@ static BLResult BL_CDECL encoder_write_frame_impl(BLImageEncoderImpl* impl, BLAr
       info.win.colors_used = 256;
       break;
     }
+
+    default:
+      return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
   }
 
   uint32_t image_offset = 2 + 12 + header_size + palette_size;

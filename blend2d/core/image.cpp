@@ -110,6 +110,95 @@ static void copy_image_data(uint8_t* dst_data, intptr_t dst_stride, const uint8_
   }
 }
 
+// bl::Image - Floating Point Conversion
+// =====================================
+
+struct PixelF32 { float r, g, b, a; };
+static_assert(sizeof(PixelF32) == 16, "PixelF32 must match BL_FORMAT_PRGB128F");
+
+// NOTE: Uses memcpy as external pixel data doesn't have to be aligned.
+static BL_INLINE PixelF32 load_pixel_f32(const uint8_t* p) noexcept { PixelF32 v; memcpy(&v, p, sizeof(v)); return v; }
+static BL_INLINE void store_pixel_f32(uint8_t* p, const PixelF32& v) noexcept { memcpy(p, &v, sizeof(v)); }
+
+// Clamps to [0, 1] and rounds to an 8-bit integer, NaN becomes zero.
+static BL_INLINE uint32_t u8_from_f32(float v) noexcept {
+  return v > 0.0f ? uint32_t(bl_min(v, 1.0f) * 255.0f + 0.5f) : uint32_t(0);
+}
+
+static BL_INLINE float f32_from_u8(uint32_t v) noexcept { return float(int32_t(v)) / 255.0f; }
+
+// Converts pixels between `BL_FORMAT_PRGB128F` and 8-bit formats, the semantics match conversions between 8-bit formats.
+static void convert_pixels_f32(
+  uint8_t* dst_line, intptr_t dst_stride, BLFormat dst_format,
+  const uint8_t* src_line, intptr_t src_stride, BLFormat src_format, uint32_t w, uint32_t h) noexcept {
+
+  size_t dst_bpl = size_t(w) * (bl_format_info[dst_format].depth / 8u);
+  size_t gap = size_t(bl_abs(dst_stride)) - dst_bpl;
+
+  for (uint32_t y = 0; y < h; y++) {
+    uint8_t* d = dst_line;
+    const uint8_t* s = src_line;
+
+    if (dst_format == BL_FORMAT_PRGB128F) {
+      switch (src_format) {
+        case BL_FORMAT_PRGB32:
+        case BL_FORMAT_XRGB32: {
+          uint32_t fill_mask = src_format == BL_FORMAT_XRGB32 ? 0xFF000000u : 0u;
+          for (uint32_t x = 0; x < w; x++, d += 16, s += 4) {
+            uint32_t p = MemOps::readU32u(s) | fill_mask;
+            store_pixel_f32(d, PixelF32{f32_from_u8((p >> 16) & 0xFFu), f32_from_u8((p >> 8) & 0xFFu), f32_from_u8(p & 0xFFu), f32_from_u8(p >> 24)});
+          }
+          break;
+        }
+
+        default: {
+          // BL_FORMAT_A8 - replicates alpha to all components.
+          for (uint32_t x = 0; x < w; x++, d += 16, s++) {
+            float a = f32_from_u8(*s);
+            store_pixel_f32(d, PixelF32{a, a, a, a});
+          }
+          break;
+        }
+      }
+    }
+    else {
+      switch (dst_format) {
+        case BL_FORMAT_PRGB32: {
+          // Color must be clamped to alpha as 8-bit pipelines overflow if a premultiplied component is greater than alpha.
+          for (uint32_t x = 0; x < w; x++, d += 4, s += 16) {
+            PixelF32 p = load_pixel_f32(s);
+            uint32_t a = u8_from_f32(p.a);
+            uint32_t r = bl_min(u8_from_f32(p.r), a);
+            uint32_t g = bl_min(u8_from_f32(p.g), a);
+            uint32_t b = bl_min(u8_from_f32(p.b), a);
+            MemOps::writeU32u(d, (a << 24) | (r << 16) | (g << 8) | b);
+          }
+          break;
+        }
+
+        case BL_FORMAT_XRGB32: {
+          for (uint32_t x = 0; x < w; x++, d += 4, s += 16) {
+            PixelF32 p = load_pixel_f32(s);
+            MemOps::writeU32u(d, 0xFF000000u | (u8_from_f32(p.r) << 16) | (u8_from_f32(p.g) << 8) | u8_from_f32(p.b));
+          }
+          break;
+        }
+
+        default: {
+          // BL_FORMAT_A8.
+          for (uint32_t x = 0; x < w; x++, d++, s += 16)
+            *d = uint8_t(u8_from_f32(load_pixel_f32(s).a));
+          break;
+        }
+      }
+    }
+
+    memset(dst_line + dst_bpl, 0, gap);
+    dst_line += dst_stride;
+    src_line += src_stride;
+  }
+}
+
 // bl::Image - Alloc & Free Impl
 // =============================
 
@@ -439,6 +528,18 @@ BL_API_IMPL BLResult bl_image_convert(BLImageCore* self, BLFormat format) noexce
   if (src_format == bl::FormatExt::kNone)
     return bl_make_error(BL_ERROR_NOT_INITIALIZED);
 
+  // `BLPixelConverter` only handles integer formats, so floating point formats have their own conversion.
+  if (src_format == bl::FormatExt::kPRGB128F || dst_format == bl::FormatExt::kPRGB128F) {
+    BLImageCore dst_image;
+    BL_PROPAGATE(bl_image_init_as(&dst_image, self_impl->size.w, self_impl->size.h, format));
+
+    BLImagePrivateImpl* dst_impl = get_impl(&dst_image);
+    convert_pixels_f32(static_cast<uint8_t*>(dst_impl->pixel_data), dst_impl->stride, format,
+                       static_cast<const uint8_t*>(self_impl->pixel_data), self_impl->stride, BLFormat(self_impl->format),
+                       uint32_t(self_impl->size.w), uint32_t(self_impl->size.h));
+    return replace_instance(self, &dst_image);
+  }
+
   BLResult result = BL_SUCCESS;
   BLPixelConverterCore pc {};
 
@@ -530,6 +631,10 @@ BL_API_IMPL BLResult bl_image_scale(BLImageCore* dst, const BLImageCore* src, co
   BLImagePrivateImpl* src_impl = get_impl(src);
   if (src_impl->format == BL_FORMAT_NONE)
     return bl_image_reset(dst);
+
+  // TODO: [Image Scale] There is no scaler for floating point formats.
+  if (src_impl->format == BL_FORMAT_PRGB128F)
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   bl::ImageScaleContext scale_ctx;
   BL_PROPAGATE(scale_ctx.create(*size, src_impl->size, filter));

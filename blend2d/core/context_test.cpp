@@ -653,6 +653,74 @@ static void test_context_fill_mask_threads() {
   }
 }
 
+// Floating point images can be neither a render target nor a source of an 8-bit render target at the moment.
+static void test_context_prgb128f_refused() {
+  INFO("Testing that PRGB128F targets and sources are refused");
+
+  BLImage float_img;
+  EXPECT_SUCCESS(float_img.create(32, 32, BL_FORMAT_PRGB128F));
+
+  static constexpr uint32_t create_flags[] = { BL_CONTEXT_CREATE_NO_FLAGS, BL_CONTEXT_CREATE_FLAG_DISABLE_JIT };
+
+  for (uint32_t flags : create_flags) {
+    for (uint32_t thread_count = 0; thread_count <= 2; thread_count++) {
+      BLContextCreateInfo create_info {};
+      create_info.flags = flags;
+      create_info.thread_count = thread_count;
+
+      BLContext float_ctx;
+      EXPECT_EQ(float_ctx.begin(float_img, create_info), BL_ERROR_NOT_IMPLEMENTED);
+
+      BLImage dst;
+      BLImage reference;
+      EXPECT_SUCCESS(dst.create(64, 64, BL_FORMAT_PRGB32));
+
+      BLContext ctx;
+      EXPECT_SUCCESS(ctx.begin(dst, create_info));
+      EXPECT_SUCCESS(ctx.fill_all(BLRgba32(0xFF336699u)));
+      EXPECT_SUCCESS(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
+      EXPECT_SUCCESS(reference.assign_deep(dst));
+
+      BLPattern pattern(float_img);
+      EXPECT_EQ(ctx.set_fill_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
+      EXPECT_EQ(ctx.set_stroke_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
+      EXPECT_EQ(ctx.fill_rect(BLRect(1.5, 1.5, 20.0, 20.0), pattern), BL_ERROR_NOT_IMPLEMENTED);
+      EXPECT_EQ(ctx.stroke_rect(BLRect(1.5, 1.5, 20.0, 20.0), pattern), BL_ERROR_NOT_IMPLEMENTED);
+
+      // Integral translation and a generic transformation use different code paths.
+      for (uint32_t i = 0; i < 2; i++) {
+        EXPECT_EQ(ctx.blit_image(BLPointI(1, 1), float_img), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.blit_image(BLPoint(1.5, 1.5), float_img), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.blit_image(BLRectI(1, 1, 40, 40), float_img), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.blit_image(BLRect(1.5, 1.5, 40.0, 40.0), float_img), BL_ERROR_NOT_IMPLEMENTED);
+
+        EXPECT_EQ(ctx.fill_mask(BLPointI(1, 1), float_img), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.fill_mask(BLPoint(1.0, 1.0), float_img), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.fill_mask(BLPointI(1, 1), float_img, BLRgba32(0xFFFFFFFFu)), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.fill_mask(BLPoint(1.0, 1.0), float_img, BLRgba32(0xFFFFFFFFu)), BL_ERROR_NOT_IMPLEMENTED);
+
+        BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 32.0, 32.0));
+        EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu)));
+        EXPECT_EQ(ctx.fill_mask(BLPointI(1, 1), float_img, gradient), BL_ERROR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ctx.fill_mask(BLPoint(1.0, 1.0), float_img, gradient), BL_ERROR_NOT_IMPLEMENTED);
+
+        EXPECT_SUCCESS(ctx.rotate(0.3));
+      }
+
+      EXPECT_SUCCESS(ctx.end());
+      EXPECT_TRUE(dst.equals(reference));
+    }
+  }
+
+#if defined(BL_BUILD_OPT_GPU_D3D12)
+  BLContextCreateInfo gpu_create_info {};
+  gpu_create_info.flags = BL_CONTEXT_CREATE_FLAG_GPU_D3D12;
+
+  BLContext gpu_ctx;
+  EXPECT_NE(gpu_ctx.begin(float_img, gpu_create_info), BL_SUCCESS);
+#endif
+}
+
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
   BLContext ctx(img);
@@ -660,6 +728,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_state(ctx);
   test_context_blit_fill_clip(ctx);
   test_context_fill_mask_threads();
+  test_context_prgb128f_refused();
 }
 
 } // {Tests}

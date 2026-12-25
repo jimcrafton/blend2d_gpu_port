@@ -820,6 +820,9 @@ static BLResult BL_CDECL encoder_write_frame_impl(BLImageEncoderImpl* impl, BLAr
   uint32_t h = uint32_t(image_data.size.h);
   uint32_t format = image_data.format;
 
+  if (BL_UNLIKELY(format == BL_FORMAT_PRGB128F))
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
   uint32_t channels = format == BL_FORMAT_XRGB32 ? 3u : 4u;
   uint32_t max_bytes_per_encoded_pixel = channels + 1u;
 
