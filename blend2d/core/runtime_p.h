@@ -227,6 +227,7 @@ BL_HIDDEN void bl_font_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_font_manager_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_context_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_static_pipeline_rt_init(BLRuntimeContext* rt) noexcept;
+BL_HIDDEN void bl_float_pipeline_rt_init(BLRuntimeContext* rt) noexcept;
 
 #if !defined(BL_BUILD_NO_JIT)
 BL_HIDDEN void bl_dynamic_pipeline_rt_init(BLRuntimeContext* rt) noexcept;

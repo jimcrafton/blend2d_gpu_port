@@ -298,6 +298,13 @@ set(BLEND2D_SRC_LIST
   blend2d/pipeline/piperuntime.cpp
   blend2d/pipeline/piperuntime_p.h
 
+  blend2d/pipeline/float/f32compop_p.h
+  blend2d/pipeline/float/f32fetch_p.h
+  blend2d/pipeline/float/f32fill_p.h
+  blend2d/pipeline/float/f32pixel_p.h
+  blend2d/pipeline/float/f32piperuntime_p.h
+  blend2d/pipeline/float/f32piperuntime.cpp
+
   blend2d/pipeline/jit/compoppart.cpp
   blend2d/pipeline/jit/compoppart_p.h
   blend2d/pipeline/jit/compoputils_p.h
@@ -1213,6 +1220,13 @@ if (BLEND2D_TEST)
       CFLAGS_DBG ${BLEND2D_PRIVATE_CFLAGS_DBG}
       CFLAGS_REL ${BLEND2D_PRIVATE_CFLAGS_REL})
   endforeach()
+
+  blend2d_add_target(bl_test_context_float TEST
+    SOURCES    blend2d-testing/tests/bl_test_context_float.cpp
+    LIBRARIES  blend2d::blend2d
+    CFLAGS     ${BLEND2D_PRIVATE_CFLAGS}
+    CFLAGS_DBG ${BLEND2D_PRIVATE_CFLAGS_DBG}
+    CFLAGS_REL ${BLEND2D_PRIVATE_CFLAGS_REL})
 
   blend2d_add_target(bl_test_image_io EXECUTABLE
     SOURCES    blend2d-testing/tests/bl_test_image_io.cpp

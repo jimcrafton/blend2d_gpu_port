@@ -653,9 +653,10 @@ static void test_context_fill_mask_threads() {
   }
 }
 
-// Floating point images can be neither a render target nor a source of an 8-bit render target at the moment.
+// Floating point images can be neither a source of an 8-bit render target nor a target of an asynchronous rendering
+// context at the moment. Rendering to a floating point target is tested by `bl_test_context_float`.
 static void test_context_prgb128f_refused() {
-  INFO("Testing that PRGB128F targets and sources are refused");
+  INFO("Testing that unsupported uses of PRGB128F images are refused");
 
   BLImage float_img;
   EXPECT_SUCCESS(float_img.create(32, 32, BL_FORMAT_PRGB128F));
@@ -669,7 +670,8 @@ static void test_context_prgb128f_refused() {
       create_info.thread_count = thread_count;
 
       BLContext float_ctx;
-      EXPECT_EQ(float_ctx.begin(float_img, create_info), BL_ERROR_NOT_IMPLEMENTED);
+      EXPECT_EQ(float_ctx.begin(float_img, create_info), thread_count ? BL_ERROR_NOT_IMPLEMENTED : BL_SUCCESS);
+      EXPECT_SUCCESS(float_ctx.end());
 
       BLImage dst;
       BLImage reference;

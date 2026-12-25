@@ -16,6 +16,7 @@
 #include <blend2d/core/string_p.h>
 #include <blend2d/core/var_p.h>
 #include <blend2d/pipeline/piperuntime_p.h>
+#include <blend2d/pipeline/float/f32piperuntime_p.h>
 #include <blend2d/pixelops/scalar_p.h>
 #include <blend2d/pipeline/reference/fixedpiperuntime_p.h>
 #include <blend2d/raster/edgebuilder_p.h>
@@ -56,7 +57,7 @@ struct SolidDataWrapperU8 {
   uint32_t dummy1;
   uint64_t dummy2;
   uint32_t prgb32;
-  uint32_t padding;
+  uint32_t padding[3];
 };
 
 struct SolidDataWrapperU16 {
@@ -64,22 +65,43 @@ struct SolidDataWrapperU16 {
   uint32_t dummy1;
   uint64_t dummy2;
   uint64_t prgb64;
+  uint64_t padding;
 };
 
+struct SolidDataWrapperF32 {
+  Pipeline::Signature signature;
+  uint32_t dummy1;
+  uint64_t dummy2;
+  float prgb128f[4];
+};
+
+// These tables are indexed as if they were arrays of `RenderFetchDataSolid`.
+BL_STATIC_ASSERT(sizeof(SolidDataWrapperU8) == sizeof(RenderFetchDataSolid));
+BL_STATIC_ASSERT(sizeof(SolidDataWrapperU16) == sizeof(RenderFetchDataSolid));
+BL_STATIC_ASSERT(sizeof(SolidDataWrapperF32) == sizeof(RenderFetchDataSolid));
+
 static const constexpr SolidDataWrapperU8 solid_override_fill_u8[] = {
-  { {0u}, 0u, 0u, 0x00000000u, 0u }, // kNotModified.
-  { {0u}, 0u, 0u, 0x00000000u, 0u }, // kTransparent.
-  { {0u}, 0u, 0u, 0xFF000000u, 0u }, // kOpaqueBlack.
-  { {0u}, 0u, 0u, 0xFFFFFFFFu, 0u }, // kOpaqueWhite.
-  { {0u}, 0u, 0u, 0x00000000u, 0u }  // kAlwaysNop.
+  { {0u}, 0u, 0u, 0x00000000u, {} }, // kNotModified.
+  { {0u}, 0u, 0u, 0x00000000u, {} }, // kTransparent.
+  { {0u}, 0u, 0u, 0xFF000000u, {} }, // kOpaqueBlack.
+  { {0u}, 0u, 0u, 0xFFFFFFFFu, {} }, // kOpaqueWhite.
+  { {0u}, 0u, 0u, 0x00000000u, {} }  // kAlwaysNop.
 };
 
 static const constexpr SolidDataWrapperU16 solid_override_fill_u16[] = {
-  { {0u}, 0u, 0u, 0x0000000000000000u }, // kNotModified.
-  { {0u}, 0u, 0u, 0x0000000000000000u }, // kTransparent.
-  { {0u}, 0u, 0u, 0xFFFF000000000000u }, // kOpaqueBlack.
-  { {0u}, 0u, 0u, 0xFFFFFFFFFFFFFFFFu }, // kOpaqueWhite.
-  { {0u}, 0u, 0u, 0x0000000000000000u }  // kAlwaysNop.
+  { {0u}, 0u, 0u, 0x0000000000000000u, 0u }, // kNotModified.
+  { {0u}, 0u, 0u, 0x0000000000000000u, 0u }, // kTransparent.
+  { {0u}, 0u, 0u, 0xFFFF000000000000u, 0u }, // kOpaqueBlack.
+  { {0u}, 0u, 0u, 0xFFFFFFFFFFFFFFFFu, 0u }, // kOpaqueWhite.
+  { {0u}, 0u, 0u, 0x0000000000000000u, 0u }  // kAlwaysNop.
+};
+
+static const constexpr SolidDataWrapperF32 solid_override_fill_f32[] = {
+  { {0u}, 0u, 0u, { 0.0f, 0.0f, 0.0f, 0.0f } }, // kNotModified.
+  { {0u}, 0u, 0u, { 0.0f, 0.0f, 0.0f, 0.0f } }, // kTransparent.
+  { {0u}, 0u, 0u, { 0.0f, 0.0f, 0.0f, 1.0f } }, // kOpaqueBlack.
+  { {0u}, 0u, 0u, { 1.0f, 1.0f, 1.0f, 1.0f } }, // kOpaqueWhite.
+  { {0u}, 0u, 0u, { 0.0f, 0.0f, 0.0f, 0.0f } }  // kAlwaysNop.
 };
 
 static const uint8_t text_byte_size_shift_by_encoding[] = { 0, 1, 2, 0 };
@@ -90,6 +112,45 @@ static const uint8_t text_byte_size_shift_by_encoding[] = { 0, 1, 2, 0 };
 static BL_INLINE FormatExt formatFromRgba32(uint32_t rgba32) noexcept {
   return rgba32 == 0x00000000u ? FormatExt::kZERO32 :
          rgba32 >= 0xFF000000u ? FormatExt::kFRGB32 : FormatExt::kPRGB32;
+}
+
+// bl::RasterEngine - ContextImpl - Internals - Solid Data
+// =======================================================
+
+// These functions premultiply the given color, store it in a representation that matches the render target, and return
+// its format, which describes whether the color is fully transparent or fully opaque.
+
+static BL_INLINE FormatExt init_solid_f32(Pipeline::FetchData::Solid& solid, float r, float g, float b, float a) noexcept {
+  float pr = r * a;
+  float pg = g * a;
+  float pb = b * a;
+
+  solid.prgb128f[0] = pr;
+  solid.prgb128f[1] = pg;
+  solid.prgb128f[2] = pb;
+  solid.prgb128f[3] = a;
+
+  return bool_and(pr == 0.0f, pg == 0.0f, pb == 0.0f, a == 0.0f) ? FormatExt::kZERO128F :
+         a == 1.0f ? FormatExt::kFRGB128F : FormatExt::kPRGB128F;
+}
+
+static BL_INLINE FormatExt init_solid_rgba32(const BLRasterContextImpl* ctx_impl, Pipeline::FetchData::Solid& solid, uint32_t rgba32) noexcept {
+  if (ctx_impl->render_target_info.is_float()) {
+    BLRgba32 c(rgba32);
+    return init_solid_f32(solid, float(c.r()) / 255.0f, float(c.g()) / 255.0f, float(c.b()) / 255.0f, float(c.a()) / 255.0f);
+  }
+
+  solid.prgb32 = PixelOps::Scalar::cvt_prgb32_8888_from_argb32_8888(rgba32);
+  return formatFromRgba32(rgba32);
+}
+
+static BL_INLINE FormatExt init_solid_rgba64(const BLRasterContextImpl* ctx_impl, Pipeline::FetchData::Solid& solid, uint64_t rgba64) noexcept {
+  if (ctx_impl->render_target_info.is_float()) {
+    BLRgba64 c(rgba64);
+    return init_solid_f32(solid, float(c.r()) / 65535.0f, float(c.g()) / 65535.0f, float(c.b()) / 65535.0f, float(c.a()) / 65535.0f);
+  }
+
+  return init_solid_rgba32(ctx_impl, solid, RgbaInternal::rgba32FromRgba64(rgba64));
 }
 
 // bl::RasterEngine - ContextImpl - Internals - Dispatch Info / Style
@@ -544,13 +605,16 @@ static BLResult BL_CDECL get_style_impl(const BLContextImpl* base_impl, BLContex
 
 // Tests whether pixels of `image` can be used as a source or mask by the rendering context. Floating point pixels cannot
 // be fetched by pipelines that target 8-bit formats.
+//
+// TODO: [Float Pipeline] Floating point targets don't support images and masks yet.
 static BL_INLINE bool is_image_source_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
-  return image_impl->format != BL_FORMAT_PRGB128F || ctx_impl->format() == FormatExt::kPRGB128F;
+  return image_impl->format != BL_FORMAT_PRGB128F && !ctx_impl->render_target_info.is_float();
 }
 
 static BL_INLINE bool is_style_supported(const BLRasterContextImpl* ctx_impl, const BLObjectCore* style, BLObjectType style_type) noexcept {
+  // TODO: [Float Pipeline] Floating point targets don't support gradients yet.
   if (style_type != BL_OBJECT_TYPE_PATTERN)
-    return true;
+    return !ctx_impl->render_target_info.is_float();
   return is_image_source_supported(ctx_impl, ImageInternal::get_impl(&PatternInternal::get_impl(static_cast<const BLPatternCore*>(style))->image));
 }
 
@@ -584,14 +648,12 @@ static BLResult BL_CDECL set_style_rgba32_impl(BLContextImpl* base_impl, BLConte
   StyleData& style = ctx_impl->internal_state.style[slot];
   style.solid.original.rgba32.value = rgba32;
 
-  uint32_t premultiplied = PixelOps::Scalar::cvt_prgb32_8888_from_argb32_8888(rgba32);
-  FormatExt format = formatFromRgba32(rgba32);
+  FormatExt format = init_solid_rgba32(ctx_impl, style.solid.pipeline_data, rgba32);
 
   ctx_impl->context_flags = context_flags & ~(style_flags | (ContextFlags::kNoBaseStyle << slot));
   ctx_impl->internal_state.style_type[slot] = uint8_t(BL_OBJECT_TYPE_RGBA32);
 
   style.solid.init_header(0, format);
-  style.solid.pipeline_data.prgb32 = premultiplied;
   style.make_fetch_data_implicit();
 
   return BL_SUCCESS;
@@ -611,15 +673,12 @@ static BLResult BL_CDECL set_style_rgba64_impl(BLContextImpl* base_impl, BLConte
   StyleData& style = ctx_impl->internal_state.style[slot];
   style.solid.original.rgba64.value = rgba64;
 
-  uint32_t rgba32 = RgbaInternal::rgba32FromRgba64(rgba64);
-  uint32_t premultiplied = PixelOps::Scalar::cvt_prgb32_8888_from_argb32_8888(rgba32);
-  FormatExt format = formatFromRgba32(rgba32);
+  FormatExt format = init_solid_rgba64(ctx_impl, style.solid.pipeline_data, rgba64);
 
   ctx_impl->context_flags = context_flags & ~(style_flags | (ContextFlags::kNoBaseStyle << slot));
   ctx_impl->internal_state.style_type[slot] = uint8_t(BL_OBJECT_TYPE_RGBA64);
 
   style.solid.init_header(0, format);
-  style.solid.pipeline_data.prgb32 = premultiplied;
   style.make_fetch_data_implicit();
 
   return BL_SUCCESS;
@@ -634,6 +693,14 @@ static BLResult BL_CDECL set_style_rgba_impl(BLContextImpl* base_impl, BLContext
   if (!RgbaInternal::is_valid(*rgba))
     return disable_style_impl(base_impl, slot);
 
+  bool is_float = ctx_impl->render_target_info.is_float();
+  if (is_float) {
+    // Floating point targets keep color components outside of [0, 1] range, only alpha has to be normalized.
+    if (!Math::is_finite(rgba->r, rgba->g, rgba->b, rgba->a))
+      return disable_style_impl(base_impl, slot);
+    norm.reset(rgba->r, rgba->g, rgba->b, norm.a);
+  }
+
   if (bl_test_flag(context_flags, style_flags)) {
     if (BL_UNLIKELY(slot > BL_CONTEXT_STYLE_SLOT_MAX_VALUE))
       return bl_make_error(BL_ERROR_INVALID_VALUE);
@@ -643,20 +710,27 @@ static BLResult BL_CDECL set_style_rgba_impl(BLContextImpl* base_impl, BLContext
   StyleData& style = ctx_impl->internal_state.style[slot];
   style.solid.original.rgba = norm;
 
-  // Premultiply and convert to RGBA32.
-  float a_scale = norm.a * 255.0f;
-  uint32_t r = uint32_t(Math::round_to_int(norm.r * a_scale));
-  uint32_t g = uint32_t(Math::round_to_int(norm.g * a_scale));
-  uint32_t b = uint32_t(Math::round_to_int(norm.b * a_scale));
-  uint32_t a = uint32_t(Math::round_to_int(a_scale));
-  uint32_t premultiplied = BLRgba32(r, g, b, a).value;
-  FormatExt format = formatFromRgba32(premultiplied);
+  FormatExt format;
+  if (is_float) {
+    format = init_solid_f32(style.solid.pipeline_data, norm.r, norm.g, norm.b, norm.a);
+  }
+  else {
+    // Premultiply and convert to RGBA32.
+    float a_scale = norm.a * 255.0f;
+    uint32_t r = uint32_t(Math::round_to_int(norm.r * a_scale));
+    uint32_t g = uint32_t(Math::round_to_int(norm.g * a_scale));
+    uint32_t b = uint32_t(Math::round_to_int(norm.b * a_scale));
+    uint32_t a = uint32_t(Math::round_to_int(a_scale));
+    uint32_t premultiplied = BLRgba32(r, g, b, a).value;
+
+    format = formatFromRgba32(premultiplied);
+    style.solid.pipeline_data.prgb32 = premultiplied;
+  }
 
   ctx_impl->context_flags = context_flags & ~(style_flags | (ContextFlags::kNoBaseStyle << slot));
   ctx_impl->internal_state.style_type[slot] = uint8_t(BL_OBJECT_TYPE_RGBA);
 
   style.solid.init_header(0, format);
-  style.solid.pipeline_data.prgb32 = premultiplied;
   style.make_fetch_data_implicit();
 
   return BL_SUCCESS;
@@ -1247,7 +1321,8 @@ template<RenderingMode kRM>
 static BL_INLINE RenderCallResolvedOp resolve_clear_op(BLRasterContextImpl* ctx_impl, ContextFlags nop_flags) noexcept {
   constexpr ContextFlags kNopExtra = kRM == kSync ? ContextFlags::kNoFlagsSet : ContextFlags::kMTFullOrExhausted;
 
-  CompOpSimplifyInfo simplify_info = comp_op_simplify_info(CompOpExt::kSrcCopy, ctx_impl->format(), FormatExt::kPRGB32);
+  FormatExt solid_format = FormatExt(ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_ARGB]);
+  CompOpSimplifyInfo simplify_info = comp_op_simplify_info(CompOpExt::kSrcCopy, ctx_impl->format(), solid_format);
   CompOpSolidId solid_id = simplify_info.solid_id();
 
   ContextFlags combined_flags = ctx_impl->context_flags | ContextFlags(solid_id);
@@ -1275,16 +1350,15 @@ template<RenderingMode kRM>
 static BL_INLINE RenderCallResolvedOp resolve_explicit_solid_op(BLRasterContextImpl* ctx_impl, ContextFlags nop_flags, uint32_t rgba32, RenderFetchDataSolid& solid, bool bail) noexcept {
   constexpr ContextFlags kNopExtra = kRM == kSync ? ContextFlags::kNoFlagsSet : ContextFlags::kMTFullOrExhausted;
 
-  FormatExt fmt = formatFromRgba32(rgba32);
+  solid.signature.reset();
+  solid.pipeline_data.prgb64 = 0;
+
+  FormatExt fmt = init_solid_rgba32(ctx_impl, solid.pipeline_data, rgba32);
   CompOpSimplifyInfo simplify_info = ctx_impl->comp_op_simplify_info[size_t(fmt)];
   CompOpSolidId solid_id = simplify_info.solid_id();
 
   ContextFlags bail_flag = ContextFlags(uint32_t(bail) << IntOps::bit_shift_of(uint32_t(ContextFlags::kNoOperation)));
   ContextFlags resolved_flags = (ctx_impl->context_flags | ContextFlags(solid_id) | bail_flag) & (nop_flags | kNopExtra);
-
-  solid.signature.reset();
-  solid.pipeline_data.prgb32 = PixelOps::Scalar::cvt_prgb32_8888_from_argb32_8888(rgba32);
-  solid.pipeline_data.reserved32 = 0;
 
   return RenderCallResolvedOp{simplify_info.signature(), resolved_flags};
 }
@@ -1310,19 +1384,27 @@ static BL_NOINLINE BLResultT<RenderCallResolvedOp> resolve_explicit_style_op(BLR
   fetch_data->init_header(0);
 
   if (style_type <= BL_OBJECT_TYPE_NULL) {
-    BLRgba32 rgba32;
+    Pipeline::FetchData::Solid& solid = fetch_data->pipeline_data.solid;
 
-    if (style_type == BL_OBJECT_TYPE_RGBA32)
-      rgba32.reset(style->_d.rgba32);
-    else if (style_type == BL_OBJECT_TYPE_RGBA64)
-      rgba32.reset(style->_d.rgba64);
-    else if (style_type == BL_OBJECT_TYPE_RGBA)
-      rgba32 = style->_d.rgba.to_rgba32();
-    else
+    if (style_type == BL_OBJECT_TYPE_RGBA32) {
+      format = init_solid_rgba32(ctx_impl, solid, style->_d.rgba32.value);
+    }
+    else if (style_type == BL_OBJECT_TYPE_RGBA64) {
+      format = init_solid_rgba64(ctx_impl, solid, style->_d.rgba64.value);
+    }
+    else if (style_type == BL_OBJECT_TYPE_RGBA) {
+      const BLRgba& rgba = style->_d.rgba;
+
+      if (!ctx_impl->render_target_info.is_float())
+        format = init_solid_rgba32(ctx_impl, solid, rgba.to_rgba32().value);
+      else if (Math::is_finite(rgba.r, rgba.g, rgba.b, rgba.a))
+        format = init_solid_f32(solid, rgba.r, rgba.g, rgba.b, bl_clamp(rgba.a, 0.0f, 1.0f));
+      else
+        return BLResultT<RenderCallResolvedOp>{BL_SUCCESS, kNop};
+    }
+    else {
       return BLResultT<RenderCallResolvedOp>{BL_SUCCESS, kNop};
-
-    format = formatFromRgba32(rgba32.value);
-    fetch_data->pipeline_data.solid.prgb32 = PixelOps::Scalar::cvt_prgb32_8888_from_argb32_8888(rgba32.value);
+    }
   }
   else {
     if (BL_UNLIKELY(style_type > BL_OBJECT_TYPE_MAX_STYLE))
@@ -1405,7 +1487,7 @@ static BL_INLINE void prepare_non_solid_fetch(BLRasterContextImpl* ctx_impl, Dis
     resolve_clear_op<kRM>(ctx_impl, NopFlags))                                         \
                                                                                  \
   DispatchInfo di;                                                               \
-  di.init(resolved.signature, ctx_impl->render_target_info.fullAlphaI);                \
+  di.init(resolved.signature, ctx_impl->render_target_info.full_alpha_bits);           \
   DispatchStyle ds{&ctx_impl->solid_override_fill_table[size_t(resolved.flags)]}
 
 // Resolves an operation that uses implicit style (fill or stroke).
@@ -1945,7 +2027,7 @@ static BLResult BL_CDECL set_style_alpha_impl(BLContextImpl* base_impl, BLContex
   ContextFlags context_flags = ctx_impl->context_flags & ~no_alpha;
 
   alpha = bl_clamp(alpha, 0.0, 1.0);
-  uint32_t alpha_i = uint32_t(Math::round_to_int(ctx_impl->global_alpha_d() * ctx_impl->full_alpha_d() * alpha));
+  uint32_t alpha_i = ctx_impl->render_target_info.encode_alpha(ctx_impl->global_alpha_d() * ctx_impl->full_alpha_d() * alpha);
 
   if (alpha_i)
     no_alpha = ContextFlags::kNoFlagsSet;
@@ -2027,8 +2109,9 @@ static BLResult BL_CDECL set_global_alpha_impl(BLContextImpl* base_impl, double 
   double fillAlphaD = intAlphaD * ctx_impl->internal_state.style_alpha[BL_CONTEXT_STYLE_SLOT_FILL];
   double strokeAlphaD = intAlphaD * ctx_impl->internal_state.style_alpha[BL_CONTEXT_STYLE_SLOT_STROKE];
 
-  uint32_t global_alpha_i = uint32_t(Math::round_to_int(intAlphaD));
-  uint32_t styleAlphaI[2] = { uint32_t(Math::round_to_int(fillAlphaD)), uint32_t(Math::round_to_int(strokeAlphaD)) };
+  const RenderTargetInfo& render_target_info = ctx_impl->render_target_info;
+  uint32_t global_alpha_i = render_target_info.encode_alpha(intAlphaD);
+  uint32_t styleAlphaI[2] = { render_target_info.encode_alpha(fillAlphaD), render_target_info.encode_alpha(strokeAlphaD) };
 
   ctx_impl->internal_state.global_alpha = alpha;
   ctx_impl->internal_state.global_alpha_i = global_alpha_i;
@@ -2440,7 +2523,7 @@ static BL_INLINE BLResult enqueue_command(
   constexpr uint32_t kRetainsStyleFetchDataShift = IntOps::bit_shift_of(uint32_t(RenderCommandFlags::kRetainsStyleFetchData));
 
   if (fetch_data->is_solid()) {
-    command->_source.solid = static_cast<RenderFetchDataSolid*>(fetch_data)->pipeline_data;
+    command->_source.solid_prgb64 = static_cast<RenderFetchDataSolid*>(fetch_data)->pipeline_data.prgb64;
   }
   else {
     uint32_t batch_id = mgr.current_batch_id();
@@ -4265,12 +4348,13 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   uint32_t format = ImageInternal::get_impl(image)->format;
   BLSizeI size = ImageInternal::get_impl(image)->size;
 
-  // TODO: [Rendering Context] There is no pipeline runtime for floating point targets.
-  if (BL_UNLIKELY(format == BL_FORMAT_PRGB128F))
+  bool is_float = format == BL_FORMAT_PRGB128F;
+
+  // TODO: [Float Pipeline] Asynchronous rendering is not supported by floating point targets yet.
+  if (BL_UNLIKELY(is_float && options->thread_count))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
-  // TODO: [Rendering Context] Hardcoded for 8bpc.
-  uint32_t target_component_type = RenderTargetInfo::kPixelComponentUInt8;
+  uint32_t target_component_type = is_float ? RenderTargetInfo::kPixelComponentFloat32 : RenderTargetInfo::kPixelComponentUInt8;
 
   uint32_t band_height = calculate_band_height(format, size, options);
   uint32_t band_count = (uint32_t(size.h) + band_height - 1) >> IntOps::ctz(band_height);
@@ -4305,9 +4389,13 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
         ctx_impl->rendering_mode = uint8_t(RenderingMode::kAsync);
     }
 
-    // Step 3: Initialize pipeline runtime (JIT or fixed).
+    // Step 3: Initialize pipeline runtime (JIT or fixed), floating point targets have their own and ignore JIT options.
+    if (is_float) {
+      pipe_runtime = &Pipeline::PipeFloatRuntime::_global;
+    }
+
 #if !defined(BL_BUILD_NO_JIT)
-    if (!(options->flags & BL_CONTEXT_CREATE_FLAG_DISABLE_JIT)) {
+    if (!pipe_runtime && !(options->flags & BL_CONTEXT_CREATE_FLAG_DISABLE_JIT)) {
       pipe_runtime = &Pipeline::JIT::PipeDynamicRuntime::_global;
 
       if (options->flags & BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME) {
@@ -4410,15 +4498,17 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   ctx_impl->fp_max_safe_coord_d = Math::floor(double(Traits::max_value<int32_t>() - 1 - bl_max(size.w, size.h)) * ctx_impl->fp_scale_d());
 
   // Initialize members that are related to alpha blending and composition.
-  ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_ARGB] = uint8_t(FormatExt::kPRGB32);
-  ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_FRGB] = uint8_t(FormatExt::kFRGB32);
-  ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_ZERO] = uint8_t(FormatExt::kZERO32);
+  ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_ARGB] = uint8_t(is_float ? FormatExt::kPRGB128F : FormatExt::kPRGB32);
+  ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_FRGB] = uint8_t(is_float ? FormatExt::kFRGB128F : FormatExt::kFRGB32);
+  ctx_impl->solid_format_table[BL_RASTER_CONTEXT_SOLID_FORMAT_ZERO] = uint8_t(is_float ? FormatExt::kZERO128F : FormatExt::kZERO32);
 
   // Const-casted, because this would replace fetch_data, which is non-const, but guaranteed to not modify solid styles.
   RenderFetchDataSolid* solid_override_fill_table =
     target_component_type == RenderTargetInfo::kPixelComponentUInt8
-      ? (RenderFetchDataSolid*)solid_override_fill_u8
-      : (RenderFetchDataSolid*)solid_override_fill_u16;
+      ? (RenderFetchDataSolid*)solid_override_fill_u8 :
+    target_component_type == RenderTargetInfo::kPixelComponentUInt16
+      ? (RenderFetchDataSolid*)solid_override_fill_u16
+      : (RenderFetchDataSolid*)solid_override_fill_f32;
 
   ctx_impl->solid_override_fill_table = solid_override_fill_table;
   ctx_impl->solid_fetch_data_override_table[size_t(CompOpSolidId::kNone       )] = nullptr;
@@ -4445,8 +4535,8 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   ctx_impl->internal_state.global_alpha = 1.0;
   ctx_impl->internal_state.style_alpha[0] = 1.0;
   ctx_impl->internal_state.style_alpha[1] = 1.0;
-  ctx_impl->internal_state.styleAlphaI[0] = uint32_t(ctx_impl->render_target_info.fullAlphaI);
-  ctx_impl->internal_state.styleAlphaI[1] = uint32_t(ctx_impl->render_target_info.fullAlphaI);
+  ctx_impl->internal_state.styleAlphaI[0] = ctx_impl->render_target_info.full_alpha_bits;
+  ctx_impl->internal_state.styleAlphaI[1] = ctx_impl->render_target_info.full_alpha_bits;
   bl_call_ctor(ctx_impl->internal_state.stroke_options.dcast());
   ctx_impl->internal_state.meta_transform.reset();
   ctx_impl->internal_state.user_transform.reset();
@@ -4457,7 +4547,7 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   ctx_impl->internal_state.meta_transform_type = BL_TRANSFORM_TYPE_TRANSLATE;
   ctx_impl->internal_state.final_transform_type = BL_TRANSFORM_TYPE_TRANSLATE;
   ctx_impl->internal_state.identity_transform_type = BL_TRANSFORM_TYPE_IDENTITY;
-  ctx_impl->internal_state.global_alpha_i = uint32_t(ctx_impl->render_target_info.fullAlphaI);
+  ctx_impl->internal_state.global_alpha_i = ctx_impl->render_target_info.full_alpha_bits;
 
   ctx_impl->internal_state.final_transform.reset();
   ctx_impl->internal_state.meta_transform_fixed.reset_to_scaling(ctx_impl->render_target_info.fp_scale_d);

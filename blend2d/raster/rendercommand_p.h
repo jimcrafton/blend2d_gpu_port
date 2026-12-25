@@ -24,13 +24,14 @@ struct RenderFetchData;
 
 //! Source data that belongs to a \ref RenderCommand, but stored separately.
 union RenderCommandSource {
-  //! Solid data.
-  Pipeline::FetchData::Solid solid;
+  //! Solid data - only holds the first 8 bytes of \ref Pipeline::FetchData::Solid, which is enough for all targets that
+  //! support asynchronous rendering. The size of \ref RenderCommand is important, so it doesn't provide more storage.
+  uint64_t solid_prgb64;
   //! Fetch data.
   RenderFetchData* fetch_data;
 
   //! Reset all data to zero.
-  BL_INLINE_NODEBUG void reset() noexcept { solid.prgb64 = 0; }
+  BL_INLINE_NODEBUG void reset() noexcept { solid_prgb64 = 0; }
   //! Copy all data from `other` to this command source.
   BL_INLINE_NODEBUG void reset(const RenderCommandSource& other) noexcept { *this = other; }
 };
@@ -274,9 +275,9 @@ struct RenderCommand {
     return &_payload.box.box_i;
   }
 
-  //! Returns `_solid_data` or `_fetch_data` casted properly to `Pipeline::FetchData` type.
+  //! Returns `_source.solid_prgb64` or `_source.fetch_data` casted properly to `Pipeline::FetchData` type.
   BL_INLINE const void* get_pipe_fetch_data() const noexcept {
-    const void* data = &_source.solid;
+    const void* data = &_source.solid_prgb64;
     if (has_style_fetch_data())
       data = &_source.fetch_data->pipeline_data;
     return data;

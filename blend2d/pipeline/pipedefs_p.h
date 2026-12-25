@@ -227,7 +227,11 @@ enum class FetchType : uint8_t {
 };
 
 typedef void (BL_CDECL* FillFunc)(ContextData* ctx_data, const void* fill_data, const void* fetch_data) noexcept;
-typedef void (BL_CDECL* FetchFunc)(ContextData* ctx_data, const void* fill_data, const void* fetch_data) noexcept;
+
+//! Fetches `n` source pixels at [x, y] to `dst` - only used by two-stage pipelines, see \ref DispatchData.
+//!
+//! \note The output must only depend on the position of each pixel, not on the span that is being fetched.
+typedef void (BL_CDECL* FetchFunc)(const ContextData* ctx_data, const void* fetch_data, void* dst, int x, int y, size_t n) noexcept;
 
 //! Pipeline signature packed to a single `uint32_t` value.
 //!
@@ -513,6 +517,8 @@ struct BoxUToMaskData {
 struct ContextData {
   BLImageData dst;
   BLPointI pixel_origin;
+  //! Fetch function called by the fill function of a two-stage pipeline, null if the pipeline is one-stage.
+  FetchFunc fetch_func;
 
   BL_INLINE void reset() noexcept { *this = ContextData{}; }
 };
@@ -626,6 +632,20 @@ struct FillData {
     BL_ASSERT(y0 < y1);
 
     boxAA.alpha.u = alpha;
+    boxAA.box.reset(int(x0), int(y0), int(x1), int(y1));
+
+    return true;
+  }
+
+  BL_INLINE bool init_box_a_f32(float alpha, int x0, int y0, int x1, int y1) noexcept {
+    // The rendering engine should never pass out-of-range alpha.
+    BL_ASSERT(alpha >= 0.0f && alpha <= 1.0f);
+
+    // The rendering engine should never pass invalid box to the pipeline.
+    BL_ASSERT(x0 < x1);
+    BL_ASSERT(y0 < y1);
+
+    boxAA.alpha.f = alpha;
     boxAA.box.reset(int(x0), int(y0), int(x1), int(y1));
 
     return true;
@@ -855,6 +875,9 @@ struct alignas(16) FetchData {
         uint32_t prgb32;
 #endif
       };
+
+      //! 4x32-bit float RGBA, premultiplied (only used by floating point targets).
+      float prgb128f[4];
     };
   };
 

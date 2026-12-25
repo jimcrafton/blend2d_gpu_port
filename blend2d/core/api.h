@@ -513,6 +513,11 @@
 //! \brief JIT pipeline compiler.
 
 
+//! \defgroup blend2d_pipeline_float Floating point pipeline implementation
+//!
+//! \brief Floating point pipeline implementation.
+
+
 //! \defgroup blend2d_pipeline_reference Reference pipeline implementation
 //!
 //! \brief Reference pipeline implementation.

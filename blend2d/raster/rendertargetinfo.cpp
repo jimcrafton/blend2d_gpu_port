@@ -16,22 +16,24 @@ namespace bl::RasterEngine {
 // =======================================
 
 const RenderTargetInfo render_target_info_by_component_type[RenderTargetInfo::kPixelComponentCount] = {
-  #define ROW(PixelComponentType, FpBits, FullAlpha) { \
-    RenderTargetInfo::PixelComponentType,              \
-    0,                                                 \
-                                                       \
-    uint16_t(FullAlpha),                               \
-    int(FpBits),                                       \
-    int(1 << FpBits),                                  \
-    int((1 << FpBits) - 1),                            \
-                                                       \
-    double(FullAlpha),                                 \
-    double(1 << FpBits)                                \
+  #define ROW(PixelComponentType, FpBits, FullAlpha, FullAlphaBits) { \
+    RenderTargetInfo::PixelComponentType,                             \
+    {},                                                               \
+                                                                      \
+    uint32_t(FullAlphaBits),                                          \
+    int(FpBits),                                                      \
+    int(1 << FpBits),                                                 \
+    int((1 << FpBits) - 1),                                           \
+                                                                      \
+    double(FullAlpha),                                                \
+    double(1 << FpBits)                                               \
   }
 
-  ROW(kPixelComponentUInt8, 8, 255),
-  ROW(kPixelComponentUInt16, 16, 65535),
-  ROW(kPixelComponentFloat32, 16, 1.0),
+  ROW(kPixelComponentUInt8, 8, 255, 255),
+  ROW(kPixelComponentUInt16, 16, 65535, 65535),
+
+  // The rasterizer always uses 8 fixed point bits, 0x3F800000 is a binary representation of 1.0f.
+  ROW(kPixelComponentFloat32, 8, 1.0, 0x3F800000u)
 
   #undef ROW
 };

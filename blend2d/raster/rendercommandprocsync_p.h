@@ -25,20 +25,22 @@
 namespace bl::RasterEngine {
 namespace CommandProcSync {
 
+//! Calls a pipeline, which can be either one-stage or two-stage.
+static BL_INLINE void call_pipeline(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, const Pipeline::FillData& fill_data, const void* fetch_data) noexcept {
+  work_data.ctx_data.fetch_func = dispatch_data.fetch_func;
+  dispatch_data.fill_func(&work_data.ctx_data, &fill_data, fetch_data);
+}
+
 static BL_INLINE BLResult fill_box_a(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const BLBoxI& box_a, const void* fetch_data) noexcept {
   Pipeline::FillData fill_data;
-  fill_data.init_box_a_8bpc(alpha, box_a.x0, box_a.y0, box_a.x1, box_a.y1);
 
-  Pipeline::FillFunc fill_func = dispatch_data.fill_func;
-  Pipeline::FetchFunc fetch_func = dispatch_data.fetch_func;
+  // Two-stage pipelines are only used by floating point targets.
+  if (dispatch_data.is_one_stage())
+    fill_data.init_box_a_8bpc(alpha, box_a.x0, box_a.y0, box_a.x1, box_a.y1);
+  else
+    fill_data.init_box_a_f32(bl_bit_cast<float>(alpha), box_a.x0, box_a.y0, box_a.x1, box_a.y1);
 
-  if (fetch_func == nullptr) {
-    fill_func(&work_data.ctx_data, &fill_data, fetch_data);
-  }
-  else {
-    // TODO:
-  }
-
+  call_pipeline(work_data, dispatch_data, fill_data, fetch_data);
   return BL_SUCCESS;
 }
 
@@ -126,7 +128,6 @@ static BL_NOINLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::D
 
   uint32_t dst_width = uint32_t(work_data.dst_size().w);
 
-  Pipeline::FillFunc fill_func = dispatch_data.fill_func;
   Pipeline::FillData fill_data;
 
   fill_data.init_analytic(alpha,
@@ -243,7 +244,7 @@ SaveState:
       fill_data.analytic.box.y0 = int(ras._band_offset);
       fill_data.analytic.box.y1 = int(ras._band_end) + 1;
 
-      fill_func(&work_data.ctx_data, &fill_data, fetch_data);
+      call_pipeline(work_data, dispatch_data, fill_data, fetch_data);
     }
 
     ras._band_offset = (ras._band_offset + band_height) & ~band_height_mask;

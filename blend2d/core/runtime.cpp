@@ -299,6 +299,7 @@ BL_API_IMPL BLResult bl_runtime_init() noexcept {
   bl_font_rt_init(rt);
   bl_font_manager_rt_init(rt);
   bl_static_pipeline_rt_init(rt);
+  bl_float_pipeline_rt_init(rt);
 
 #if !defined(BL_BUILD_NO_JIT)
   bl_dynamic_pipeline_rt_init(rt);
