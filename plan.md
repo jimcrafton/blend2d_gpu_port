@@ -106,14 +106,14 @@ Let's begin with Phase 1, Task 1.1: Map out the CMake rules to discover the Dire
 
 ---
 
-## 7. Progress Log (updated 2026-10-31)
+## 7. Progress Log (updated 2026-12-25)
 
 ### Environment facts (verified)
 * Only **Visual Studio 2026 (v18)** is installed. Use generator `Visual Studio 18 2026`; VS 2022 / v143 is NOT available. `CLAUDE.md` updated accordingly.
 * `cmake` is not on PATH. Use `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`.
 * In Git Bash, pass MSBuild flags dash-style (`-- -m -v:m`), not `/m` (MSYS rewrites it to a path -> MSB1008).
 * Windows SDK 10.0.28000.0 / 26100.0 / 22621.0 installed; `dxc.exe` and `d3d12.h` present.
-* asmjit is cloned to `3rdparty/asmjit` (untracked, user-created). CMake picks it up automatically (no `-DASMJIT_DIR`).
+* asmjit is cloned to `C:\code\asmjit` (outside the repo, user-created, upstream `c5e044a`). CMake picks it up automatically as `<root>/../asmjit` (no `-DASMJIT_DIR`); a `3rdparty/asmjit` in the repo would take precedence.
 * Scratch build trees (outside repo): `...\scratchpad\off` (flag OFF, `-DBLEND2D_TEST=ON`) and `...\scratchpad\on` (flag ON). Stale `out/build/x64-debug` in the repo is a broken Ninja cache (recursive asmjit dir) - ignore/delete.
 * Source layout differs from this plan: everything is under `blend2d/` (not `src/blend2d/`), with `blend2d/core/` holding `context.h`, `context.cpp`, `context_p.h`, `runtime.cpp`, `api-globals.cpp`, and `blend2d/raster/` holding the raster context.
 
@@ -446,6 +446,20 @@ ewui`, your UI framework that is the intended user).** Findings: it creates a `B
 * **Wrap-up check 2026-12-14** ("do the flag-OFF build check and refresh the Notes sheet"):
   * Flag OFF: the tree is current; nothing in a flag-OFF build changed after the 6.16 public header change. `bl_test_runner`, simple, jit (324) and mt pass.
   * Tracker Notes sheet: current snapshot added at the top of "Known limits", with the history kept below it. 35 Done, 1 Deferred (6.1) of 36.
+
+### Phase 7 - Float backend (CPU, branch `float_backend`)
+Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-12-25 ("accept D1-D7 as clarified"):
+* D3: an invalid (NaN / infinite) style color disables the style, as an invalid color does today.
+* D6: until F8 gradient stops stay 16-bit, so the F5 tests compare against the stored stops.
+* D7: the 0.01 px default and 0.0005 px minimum tolerance are for float targets only; 8-bit and D3D12 keep the 0.01 minimum.
+
+* **Task F0 - clean baseline - DONE 2026-12-25 (confirmed by the engineer).**
+  * **I1:** five damaged `\ref`s in `core/context.h` repaired (three had a raw carriage return, two had lost `\r`). The header failed to compile with GCC and Clang.
+  * **I2:** `fillBoxMaskA` (`raster/rendercommandprocasync_p.h`) had the two A8 mask commands swapped, so `fill_mask` ignored global alpha with 1 or more threads. Regression test in `core/context_test.cpp` (threads 0/1/2/4, alpha 1.0/0.5), seen failing before the fix.
+  * **Adler-32 (new):** MSVC 19.52 `/O2` miscompiles the scalar tail loop in `compression/checksumadler32simdimpl_p.h` (part of the sum is added after the modulo). `/Od`, `/O1`, GCC and Clang are correct. The loop is now indexed. The zlib encoder writes this checksum into PNGs.
+  * **Tests:** runner, simple, jit and mt pass with MSVC flag OFF (jit 324), MSVC no-JIT and GCC 15.2 no-JIT (jit 36). Flag ON: simple, jit 324, mt, context_d3d12 18/0/0 and device pass; runner passes except `d3d12_raster`.
+  * **Open, not caused by F0:** `d3d12_raster` fails on this machine (Radeon 8060S) with "tile corner polygon non-zero", one 16x16 tile wrong at (64,112), `d3d12raster_test.cpp:357`. Unmodified `7785673` fails identically (3 of 3 runs). First run of the backend on an AMD GPU (all earlier runs: RTX 4070 Ti SUPER); cause not investigated. The checks after that line have not run here.
+  * asmjit: `3rdparty/asmjit` is missing from this checkout; upstream `c5e044a` was used from the scratchpad through `-DASMJIT_DIR`. The copy in newui is too old (no `ujit/vec_const_table.h`).
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
