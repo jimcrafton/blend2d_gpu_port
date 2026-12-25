@@ -587,12 +587,79 @@ static void test_context_blit_fill_clip(BLContext& ctx) {
   }
 }
 
+static void render_fill_mask(BLImage& dst, const BLImage& mask, uint32_t thread_count, double global_alpha) {
+  BLContextCreateInfo create_info {};
+  create_info.thread_count = thread_count;
+
+  EXPECT_SUCCESS(dst.create(mask.width(), mask.height(), BL_FORMAT_PRGB32));
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.clear_all());
+  EXPECT_SUCCESS(ctx.set_global_alpha(global_alpha));
+  EXPECT_SUCCESS(ctx.fill_mask(BLPointI(0, 0), mask, BLRgba32(0xFFFFFFFFu)));
+  EXPECT_SUCCESS(ctx.end());
+}
+
+// Global alpha must be applied to A8 masks regardless of whether the rendering is synchronous or asynchronous.
+static void test_context_fill_mask_threads() {
+  INFO("Testing fill_mask with global alpha and various thread counts");
+
+  constexpr int kSize = 256;
+  static constexpr uint32_t thread_counts[] = { 0, 1, 2, 4 };
+  static constexpr double alpha_values[] = { 1.0, 0.5 };
+
+  BLImage ramp_mask;
+  BLImage full_mask;
+  BLImageData ramp_data;
+  BLImageData full_data;
+
+  EXPECT_SUCCESS(ramp_mask.create(kSize, kSize, BL_FORMAT_A8));
+  EXPECT_SUCCESS(full_mask.create(kSize, kSize, BL_FORMAT_A8));
+  EXPECT_SUCCESS(ramp_mask.make_mutable(&ramp_data));
+  EXPECT_SUCCESS(full_mask.make_mutable(&full_data));
+
+  for (int y = 0; y < kSize; y++) {
+    uint8_t* ramp_line = static_cast<uint8_t*>(ramp_data.pixel_data) + intptr_t(y) * ramp_data.stride;
+    uint8_t* full_line = static_cast<uint8_t*>(full_data.pixel_data) + intptr_t(y) * full_data.stride;
+
+    for (int x = 0; x < kSize; x++) {
+      ramp_line[x] = uint8_t(x);
+      full_line[x] = uint8_t(0xFF);
+    }
+  }
+
+  for (double alpha : alpha_values) {
+    BLImage reference;
+    render_fill_mask(reference, ramp_mask, 0, alpha);
+
+    uint32_t expected_pixel = alpha == 1.0 ? 0xFFFFFFFFu : 0x80808080u;
+
+    for (uint32_t thread_count : thread_counts) {
+      BLImage output;
+      BLImageData output_data;
+
+      render_fill_mask(output, ramp_mask, thread_count, alpha);
+      EXPECT_TRUE(output.equals(reference))
+        .message("fill_mask output differs from synchronous rendering (thread_count=%u alpha=%f)", thread_count, alpha);
+
+      render_fill_mask(output, full_mask, thread_count, alpha);
+      EXPECT_SUCCESS(output.get_data(&output_data));
+
+      uint32_t pixel = *static_cast<const uint32_t*>(output_data.pixel_data);
+      EXPECT_EQ(pixel, expected_pixel)
+        .message("fill_mask pixel=0x%08X expected=0x%08X (thread_count=%u alpha=%f)", pixel, expected_pixel, thread_count, alpha);
+    }
+  }
+}
+
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
   BLContext ctx(img);
 
   test_context_state(ctx);
   test_context_blit_fill_clip(ctx);
+  test_context_fill_mask_threads();
 }
 
 } // {Tests}
