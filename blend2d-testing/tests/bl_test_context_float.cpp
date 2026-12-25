@@ -121,6 +121,62 @@ static double exact_coverage(const Polygon& polygon, int x, int y) {
   return std::abs(area) * 0.5;
 }
 
+// Calculates exact coverage of an arbitrary polygon by accumulating signed areas in double precision. The winding number
+// must be -1, 0, or 1 everywhere.
+class ExactRasterizer {
+public:
+  int _w, _h;
+  std::vector<double> _cells;
+
+  ExactRasterizer(int w, int h) : _w(w), _h(h), _cells(size_t(w + 1) * size_t(h)) {}
+
+  void add_line(BLPoint a, BLPoint b) {
+    if (a.y == b.y)
+      return;
+
+    double sign = a.y < b.y ? 1.0 : -1.0;
+    if (sign < 0.0)
+      std::swap(a, b);
+
+    double dx = (b.x - a.x) / (b.y - a.y);
+    double y0 = a.y;
+    while (y0 < b.y) {
+      double y1 = std::min(b.y, std::floor(y0) + 1.0);
+      add_row(int(std::floor(y0)), a.x + (y0 - a.y) * dx, a.x + (y1 - a.y) * dx, (y1 - y0) * sign);
+      y0 = y1;
+    }
+  }
+
+  void add_row(int y, double x0, double x1, double dy) {
+    if (x0 > x1)
+      std::swap(x0, x1);
+
+    double w = x1 - x0;
+    double x = x0;
+    do {
+      double end = std::min(x1, std::floor(x) + 1.0);
+      double part = w > 0.0 ? dy * (end - x) / w : dy;
+      double mid = (x + end) * 0.5 - std::floor(x);
+      double* cell = &_cells[size_t(y) * size_t(_w + 1) + size_t(std::floor(x))];
+      cell[0] += part * (1.0 - mid);
+      cell[1] += part * mid;
+      x = end;
+    } while (x < x1);
+  }
+
+  std::vector<double> finish() const {
+    std::vector<double> out;
+    for (int y = 0; y < _h; y++) {
+      double cover = 0.0;
+      for (int x = 0; x < _w; x++) {
+        cover += _cells[size_t(y) * size_t(_w + 1) + size_t(x)];
+        out.push_back(std::min(std::abs(cover), 1.0));
+      }
+    }
+    return out;
+  }
+};
+
 // Float Tests - Color
 // ===================
 
@@ -395,6 +451,142 @@ static void test_triangle_coverage() {
   CHECK(stats.max <= 0.0100, "max error is %.6f", stats.max);
 }
 
+// Tests filled and stroked cubic curves. The reference stroke is calculated by offsetting points of the curve in the
+// direction of its normal, so it doesn't depend on how Blend2D approximates it.
+static void test_curve_coverage() {
+  printf("Testing coverage of curves\n");
+
+  constexpr int kSize = 450;
+  constexpr int kStepCount = 5000;
+  constexpr double kStrokeWidth = 10.0;
+
+  const BLPoint c[4] = { BLPoint(25.3, 105.7), BLPoint(265.3, 45.7), BLPoint(185.3, 405.7), BLPoint(425.3, 345.7) };
+
+  ExactRasterizer fill_reference(kSize, kSize);
+  ExactRasterizer stroke_reference(kSize, kSize);
+  BLPoint prev[3];
+  BLPoint first[3];
+
+  for (int i = 0; i <= kStepCount; i++) {
+    double t = double(i) / kStepCount;
+    double u = 1.0 - t;
+    BLPoint p = c[0] * (u * u * u) + c[1] * (3.0 * u * u * t) + c[2] * (3.0 * u * t * t) + c[3] * (t * t * t);
+    BLPoint d = (c[1] - c[0]) * (u * u) + (c[2] - c[1]) * (2.0 * u * t) + (c[3] - c[2]) * (t * t);
+    BLPoint n = BLPoint(d.y, -d.x) * (kStrokeWidth * 0.5 / std::sqrt(d.x * d.x + d.y * d.y));
+
+    BLPoint pts[3] = { p, p + n, p - n };
+    if (i == 0) {
+      memcpy(first, pts, sizeof(pts));
+    }
+    else {
+      fill_reference.add_line(prev[0], pts[0]);
+      stroke_reference.add_line(prev[1], pts[1]);
+      stroke_reference.add_line(pts[2], prev[2]);
+    }
+    memcpy(prev, pts, sizeof(pts));
+  }
+
+  // The fill is closed by two lines, so the area is only on a single side of the curve.
+  BLPoint corner(25.3, 425.7);
+  fill_reference.add_line(prev[0], corner);
+  fill_reference.add_line(corner, first[0]);
+  stroke_reference.add_line(prev[1], prev[2]);
+  stroke_reference.add_line(first[2], first[1]);
+
+  const std::vector<double> references[2] = { fill_reference.finish(), stroke_reference.finish() };
+
+  struct TestCase { const char* name; int op; double scale; double tolerance; double max_error; };
+  static const TestCase test_cases[] = {
+    { "fill   default"         , 0,  1.0, 0.0   , 0.0200 },
+    { "fill   tolerance=0.0005", 0,  1.0, 0.0005, 0.0100 },
+    { "stroke default"         , 1,  1.0, 0.0   , 0.0500 },
+    { "stroke default scale=10", 1, 10.0, 0.0   , 0.0800 }
+  };
+
+  for (const TestCase& tc : test_cases) {
+    BLPath path;
+    path.move_to(c[0] / tc.scale);
+    path.cubic_to(c[1] / tc.scale, c[2] / tc.scale, c[3] / tc.scale);
+    if (tc.op == 0)
+      path.line_to(corner / tc.scale);
+
+    BLImage img = make_image(kSize, kSize);
+    BLContext ctx(img);
+    if (tc.tolerance != 0.0)
+      CHECK_RESULT(ctx.set_flatten_tolerance(tc.tolerance), BL_SUCCESS);
+    CHECK_RESULT(ctx.scale(tc.scale), BL_SUCCESS);
+    CHECK_RESULT(ctx.set_stroke_width(kStrokeWidth / tc.scale), BL_SUCCESS);
+    if (tc.op == 0)
+      CHECK_RESULT(ctx.fill_path(path, BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+    else
+      CHECK_RESULT(ctx.stroke_path(path, BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    CoverageStats stats;
+    for (int y = 0; y < kSize; y++) {
+      for (int x = 0; x < kSize; x++) {
+        double exact = references[tc.op][size_t(y * kSize + x)];
+        double error = std::abs(exact - double(pixel_at(img, x, y).a));
+        if ((exact > 1e-9 && exact < 1.0 - 1e-9) || error > 1e-9)
+          stats.add(error);
+      }
+    }
+
+    printf("  %s mean=%.5f max=%.5f\n", tc.name, stats.mean(), stats.max);
+    CHECK(stats.max <= tc.max_error, "%s - max error is %.6f", tc.name, stats.max);
+  }
+}
+
+static void test_approximation_options() {
+  printf("Testing approximation options\n");
+
+  struct Limits { BLFormat format; double flatten_default, flatten_min, simplify_default, simplify_min, simplify_max; };
+  static const Limits limits[] = {
+    { BL_FORMAT_PRGB32  , 0.2 , 0.01  , 0.05 , 0.05  , 0.05 },
+    { BL_FORMAT_PRGB128F, 0.01, 0.0005, 0.001, 0.0001, 0.50 }
+  };
+
+  for (const Limits& l : limits) {
+    BLImage img = make_image(8, 8, l.format);
+    BLContext ctx(img);
+
+    // The second pass verifies that attaching the image again resets the options.
+    for (int pass = 0; pass < 2; pass++) {
+      CHECK(ctx.flatten_tolerance() == l.flatten_default, "%g", ctx.flatten_tolerance());
+      CHECK(ctx.approximation_options().simplify_tolerance == l.simplify_default, "%g", ctx.approximation_options().simplify_tolerance);
+
+      CHECK_RESULT(ctx.save(), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_flatten_tolerance(0.0), BL_SUCCESS);
+      CHECK(ctx.flatten_tolerance() == l.flatten_min, "%g", ctx.flatten_tolerance());
+
+      BLApproximationOptions options = bl_default_approximation_options;
+      options.flatten_tolerance = 0.0;
+      options.simplify_tolerance = 0.0;
+      CHECK_RESULT(ctx.set_approximation_options(options), BL_SUCCESS);
+      CHECK(ctx.flatten_tolerance() == l.flatten_min, "%g", ctx.flatten_tolerance());
+      CHECK(ctx.approximation_options().simplify_tolerance == l.simplify_min, "%g", ctx.approximation_options().simplify_tolerance);
+
+      options.flatten_tolerance = 100.0;
+      options.simplify_tolerance = 100.0;
+      CHECK_RESULT(ctx.set_approximation_options(options), BL_SUCCESS);
+      CHECK(ctx.flatten_tolerance() == 0.5, "%g", ctx.flatten_tolerance());
+      CHECK(ctx.approximation_options().simplify_tolerance == l.simplify_max, "%g", ctx.approximation_options().simplify_tolerance);
+
+      options.simplify_tolerance = std::numeric_limits<double>::quiet_NaN();
+      CHECK_RESULT(ctx.set_approximation_options(options), l.format == BL_FORMAT_PRGB128F ? BL_ERROR_INVALID_VALUE : BL_SUCCESS);
+      CHECK_RESULT(ctx.set_flatten_tolerance(std::numeric_limits<double>::quiet_NaN()), BL_ERROR_INVALID_VALUE);
+
+      CHECK_RESULT(ctx.restore(), BL_SUCCESS);
+      CHECK(ctx.flatten_tolerance() == l.flatten_default, "%g", ctx.flatten_tolerance());
+      CHECK(ctx.approximation_options().simplify_tolerance == l.simplify_default, "%g", ctx.approximation_options().simplify_tolerance);
+
+      CHECK_RESULT(ctx.set_flatten_tolerance(0.3), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+      CHECK_RESULT(ctx.begin(img), BL_SUCCESS);
+    }
+  }
+}
+
 static void test_exact_coverage() {
   printf("Testing coverage that is exactly representable\n");
 
@@ -470,6 +662,11 @@ static BLImage render_scene(BLFormat format, int w, int h, uint64_t seed, BLFont
 
   BLContext ctx(img, create_info);
   BLRandom rnd(seed);
+
+  // Both contexts must approximate curves the same way (8-bit contexts always use the default simplify tolerance).
+  BLApproximationOptions approximation_options = bl_default_approximation_options;
+  approximation_options.flatten_tolerance = 0.01;
+  CHECK_RESULT(ctx.set_approximation_options(approximation_options), BL_SUCCESS);
 
   // NOTE: These must never be called twice by a single expression as the order of evaluation would be unspecified.
   auto rand_color = [&](bool opaque) { return BLRgba32(uint32_t(rnd.next_uint32()) | (opaque ? 0xFF000000u : 0u)); };
@@ -564,9 +761,11 @@ static void test_cross_check() {
   CHECK_RESULT(face.create_from_data(font_data, 0), BL_SUCCESS);
 
   // NOTE: The 8-bit context truncates coverage twice (when it's calculated and when it's multiplied by alpha) and rounds
-  // colors multiple times. In very rare cases these errors add up to more than 2.5 levels, so if a change of the generator
-  // makes a scene differ by 3 then verify which context is wrong first.
+  // colors multiple times. In very rare cases these errors add up to more than 2.5 levels - for example the component that
+  // differs by 3 (seed=2144) should be 90.56, but it's 88 in the 8-bit context. So a difference of 3 is only tolerated if
+  // it's exceptional. If there are more of them, verify which context is wrong first.
   constexpr uint32_t kSceneCount = 5000;
+  constexpr size_t kMaxExceptionalCount = 4;
   int max_diff = 0;
   size_t histogram[4] {};
 
@@ -595,9 +794,10 @@ static void test_cross_check() {
     }
 
     max_diff = std::max(max_diff, scene_diff);
-    CHECK(scene_diff <= 2, "seed=%u size=%dx%d differs by %d", seed, w, h, scene_diff);
+    CHECK(scene_diff <= 3, "seed=%u size=%dx%d differs by %d", seed, w, h, scene_diff);
   }
 
+  CHECK(histogram[3] <= kMaxExceptionalCount, "%zu components differ by 3", histogram[3]);
   printf("  max=%d, components that differ by 0: %zu, 1: %zu, 2: %zu, more: %zu\n", max_diff, histogram[0], histogram[1], histogram[2], histogram[3]);
 }
 
@@ -730,6 +930,8 @@ static int run() {
   test_operators();
   test_exact_coverage();
   test_triangle_coverage();
+  test_curve_coverage();
+  test_approximation_options();
   test_cross_check();
   test_external_target();
   test_refusals();

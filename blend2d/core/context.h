@@ -1645,6 +1645,10 @@ public:
   }
 
   //! Sets approximation options to `options`.
+  //!
+  //! \note `simplify_tolerance`, which controls the precision of stroked cubic curves, is only used by rendering contexts
+  //! that render to \ref BL_FORMAT_PRGB128F (0.001 by default, clamped to [0.0001, 0.5]), others ignore it. The tolerance
+  //! is applied before the transformation, so it should be decreased when stroking with a large scale.
   BL_INLINE_NODEBUG BLResult set_approximation_options(const BLApproximationOptions& options) noexcept {
     BL_CONTEXT_CALL_RETURN(set_approximation_options, impl, &options);
   }
@@ -1667,6 +1671,9 @@ public:
   }
 
   //! Sets tolerance used for curve flattening.
+  //!
+  //! The tolerance is specified in pixels and clamped to a supported range, which is [0.01, 0.5]. Rendering contexts that
+  //! render to \ref BL_FORMAT_PRGB128F support [0.0005, 0.5] range and use 0.01 by default instead of 0.2.
   BL_INLINE_NODEBUG BLResult set_flatten_tolerance(double tolerance) noexcept {
     BL_CONTEXT_CALL_RETURN(set_flatten_tolerance, impl, tolerance);
   }

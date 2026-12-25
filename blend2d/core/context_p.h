@@ -25,6 +25,12 @@ namespace bl::ContextInternal {
 static constexpr const double kMinimumTolerance = 0.01;
 static constexpr const double kMaximumTolerance = 0.50;
 
+// Floating point targets are precise enough to make approximation errors visible, so they use finer tolerances.
+static constexpr const double kDefaultFlattenToleranceF32 = 0.01;
+static constexpr const double kMinimumFlattenToleranceF32 = 0.0005;
+static constexpr const double kDefaultSimplifyToleranceF32 = 0.001;
+static constexpr const double kMinimumSimplifyToleranceF32 = 0.0001;
+
 //! \}
 
 //! \name BLContext - Private - State Construction & Destruction

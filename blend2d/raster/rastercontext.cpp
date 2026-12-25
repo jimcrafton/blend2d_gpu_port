@@ -266,6 +266,11 @@ static BL_INLINE void on_before_config_change(BLRasterContextImpl* ctx_impl) noe
   }
 }
 
+static BL_INLINE double clamp_flatten_tolerance(const BLRasterContextImpl* ctx_impl, double tolerance) noexcept {
+  double min_tolerance = ctx_impl->render_target_info.is_float() ? ContextInternal::kMinimumFlattenToleranceF32 : ContextInternal::kMinimumTolerance;
+  return bl_clamp(tolerance, min_tolerance, ContextInternal::kMaximumTolerance);
+}
+
 static BL_INLINE void on_after_flatten_tolerance_changed(BLRasterContextImpl* ctx_impl) noexcept {
   ctx_impl->internal_state.toleranceFixedD = ctx_impl->approximation_options().flatten_tolerance * ctx_impl->render_target_info.fp_scale_d;
   ctx_impl->sync_work_data.edge_builder.set_flatten_tolerance_sq(Math::square(ctx_impl->internal_state.toleranceFixedD));
@@ -1975,7 +1980,7 @@ static BLResult BL_CDECL set_flatten_tolerance_impl(BLContextImpl* base_impl, do
   on_before_config_change(ctx_impl);
   ctx_impl->context_flags &= ~(ContextFlags::kWeakStateConfig | ContextFlags::kSharedStateFill);
 
-  tolerance = bl_clamp(tolerance, ContextInternal::kMinimumTolerance, ContextInternal::kMaximumTolerance);
+  tolerance = clamp_flatten_tolerance(ctx_impl, tolerance);
   BL_ASSERT(Math::is_finite(tolerance));
 
   ctx_impl->internal_state.approximation_options.flatten_tolerance = tolerance;
@@ -1991,11 +1996,16 @@ static BLResult BL_CDECL set_approximation_options_impl(BLContextImpl* base_impl
   uint32_t offset_mode = options->offset_mode;
 
   double flatten_tolerance = options->flatten_tolerance;
+  double simplify_tolerance = options->simplify_tolerance;
   double offset_parameter = options->offset_parameter;
+
+  // NOTE: Only floating point targets use the given simplify tolerance, other targets have always ignored it.
+  bool is_float = ctx_impl->render_target_info.is_float();
 
   if (BL_UNLIKELY(flatten_mode > BL_FLATTEN_MODE_MAX_VALUE ||
                   offset_mode > BL_OFFSET_MODE_MAX_VALUE ||
                   Math::is_nan(flatten_tolerance) ||
+                  (is_float && Math::is_nan(simplify_tolerance)) ||
                   Math::is_nan(offset_parameter)))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
@@ -2005,8 +2015,10 @@ static BLResult BL_CDECL set_approximation_options_impl(BLContextImpl* base_impl
   BLApproximationOptions& dst = ctx_impl->internal_state.approximation_options;
   dst.flatten_mode = uint8_t(flatten_mode);
   dst.offset_mode = uint8_t(offset_mode);
-  dst.flatten_tolerance = bl_clamp(flatten_tolerance, ContextInternal::kMinimumTolerance, ContextInternal::kMaximumTolerance);
+  dst.flatten_tolerance = clamp_flatten_tolerance(ctx_impl, flatten_tolerance);
   dst.offset_parameter = offset_parameter;
+  if (is_float)
+    dst.simplify_tolerance = bl_clamp(simplify_tolerance, ContextInternal::kMinimumSimplifyToleranceF32, ContextInternal::kMaximumTolerance);
 
   on_after_flatten_tolerance_changed(ctx_impl);
   on_after_offset_parameter_changed(ctx_impl);
@@ -4532,6 +4544,10 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   ctx_impl->internal_state.style_type[BL_CONTEXT_STYLE_SLOT_STROKE] = uint8_t(BL_OBJECT_TYPE_RGBA);
   ctx_impl->internal_state.saved_state_count = 0;
   ctx_impl->internal_state.approximation_options = PathInternal::make_default_approximation_options();
+  if (is_float) {
+    ctx_impl->internal_state.approximation_options.flatten_tolerance = ContextInternal::kDefaultFlattenToleranceF32;
+    ctx_impl->internal_state.approximation_options.simplify_tolerance = ContextInternal::kDefaultSimplifyToleranceF32;
+  }
   ctx_impl->internal_state.global_alpha = 1.0;
   ctx_impl->internal_state.style_alpha[0] = 1.0;
   ctx_impl->internal_state.style_alpha[1] = 1.0;
