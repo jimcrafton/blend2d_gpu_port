@@ -154,7 +154,7 @@ BL_DEFINE_ENUM(BLContextCreateFlags) {
   BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES = 0x08000000u,
 
   //! Requests the experimental Direct3D 12 compute rendering context. Creates its own device unless the context is
-  //! created by ef bl_context_begin_d3d12(). Fails with ef BL_ERROR_INVALID_CREATE_FLAGS when Blend2D was not built
+  //! created by \ref bl_context_begin_d3d12(). Fails with \ref BL_ERROR_INVALID_CREATE_FLAGS when Blend2D was not built
   //! with `BL_BUILD_OPT_GPU_D3D12`. Never falls back to the raster context.
   BL_CONTEXT_CREATE_FLAG_GPU_D3D12 = 0x10000000u
 
@@ -375,7 +375,7 @@ struct BLContextCreateInfo {
 #endif
 };
 
-//! Direct3D 12 context creation info, used by ef bl_context_begin_d3d12().
+//! Direct3D 12 context creation info, used by \ref bl_context_begin_d3d12().
 //!
 //! The pointers are `void*` so that the public headers don't depend on D3D12 headers. Both objects are AddRef'd by the
 //! context and released when it is destroyed, the caller keeps its own references.
@@ -394,10 +394,10 @@ struct BLD3D12ContextCreateInfo {
 #endif
 };
 
-//! Direct3D 12 surface creation info, used by ef bl_d3d12_surface_create().
+//! Direct3D 12 surface creation info, used by \ref bl_d3d12_surface_create().
 //!
 //! A surface owns the device, the queue, the transient memory, the compute pipelines and the render target, which are
-//! expensive to create. Rendering contexts borrow it (see ef bl_context_begin_d3d12_surface()) one at a time, and the
+//! expensive to create. Rendering contexts borrow it (see \ref bl_context_begin_d3d12_surface()) one at a time, and the
 //! pixels stay in the surface from one context to the next.
 struct BLD3D12SurfaceCreateInfo {
   //! `ID3D12Device*` to adopt, or null to let Blend2D create its own device (then `command_queue` must be null).
