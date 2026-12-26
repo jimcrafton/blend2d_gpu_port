@@ -380,6 +380,100 @@ Signature init_pattern_affine(FetchData::Pattern& fetch_data, BLExtendMode exten
   return Signature::from_fetch_type(fetch_type);
 }
 
+// FetchData - Init Pattern (Float)
+// ================================
+
+// Reduces offsets to a single period, which doesn't change the output as these are multiplied by integers only.
+static BL_INLINE void normalize_f32_axis(uint32_t extend_mode, int size, double& x_inc, double& y_inc, double& t) noexcept {
+  if (extend_mode != BL_EXTEND_MODE_PAD) {
+    double period = extend_mode == BL_EXTEND_MODE_REFLECT ? double(size) * 2.0 : double(size);
+    x_inc = fmod(x_inc, period);
+    y_inc = fmod(y_inc, period);
+    t = fmod(t, period);
+  }
+}
+
+Signature init_pattern_f32(FetchData::Pattern& fetch_data, BLExtendMode extend_mode, BLPatternQuality quality, const BLMatrix2D& transform) noexcept {
+  // Positions that are closer to a pixel boundary than this are considered to be at the boundary. This hides rounding
+  // errors of the inverted matrix, which could otherwise turn a pixel aligned pattern into a non-aligned one.
+  constexpr double kPositionEpsilon = 1e-9;
+
+  int w = fetch_data.src.size.w;
+  int h = fetch_data.src.size.h;
+
+  BLMatrix2D inv;
+  if (BL_UNLIKELY(w <= 0 || h <= 0 || BLMatrix2D::invert(inv, transform) != BL_SUCCESS))
+    return Signature::from_pending_flag(1);
+
+  FetchData::Pattern::Float& d = fetch_data.f32;
+  d.extend_x = extend_xFromExtendMode(extend_mode);
+  d.extend_y = extend_yFromExtendMode(extend_mode);
+
+  FetchType fetch_type = quality == BL_PATTERN_QUALITY_NEAREST ? FetchType::kPatternAffineNNAny : FetchType::kPatternAffineBIAny;
+
+  double xx = inv.m00;
+  double xy = inv.m01;
+  double yx = inv.m10;
+  double yy = inv.m11;
+  double tx = inv.m20;
+  double ty = inv.m21;
+
+  if (bool_and(Math::is_near_one(xx), Math::is_near_zero(xy), Math::is_near_zero(yx), Math::is_near_one(yy))) {
+    xx = 1.0;
+    xy = 0.0;
+    yx = 0.0;
+    yy = 1.0;
+
+    double ix, iy;
+    if (quality == BL_PATTERN_QUALITY_NEAREST) {
+      // Rounds a half in the same direction as `init_pattern_fx_fy()`.
+      ix = Math::ceil(tx - 0.5 - kPositionEpsilon);
+      iy = Math::ceil(ty - 0.5 - kPositionEpsilon);
+    }
+    else {
+      ix = Math::floor(tx + 0.5);
+      iy = Math::floor(ty + 0.5);
+    }
+
+    if (quality == BL_PATTERN_QUALITY_NEAREST || bool_and(bl_abs(tx - ix) <= kPositionEpsilon, bl_abs(ty - iy) <= kPositionEpsilon)) {
+      fetch_type = FetchType::kPatternAlignedPad;
+      tx = ix;
+      ty = iy;
+    }
+  }
+
+  if (fetch_type != FetchType::kPatternAlignedPad) {
+    // Move the position to the center of the pixel, however, bilinear filter needs the position relative to the center
+    // of the source pixel.
+    double c = fetch_type == FetchType::kPatternAffineNNAny ? kPositionEpsilon : -0.5;
+    tx += 0.5 * (xx + yx) + c;
+    ty += 0.5 * (xy + yy) + c;
+  }
+
+  normalize_f32_axis(d.extend_x, w, xx, yx, tx);
+  normalize_f32_axis(d.extend_y, h, xy, yy, ty);
+
+  // Prevents undefined behavior during fetch - not finite numbers would propagate to all positions.
+  if (BL_UNLIKELY(!Math::is_finite(xx, xy, yx, yy, tx, ty)))
+    return Signature::from_pending_flag(1);
+
+  if (fetch_type == FetchType::kPatternAlignedPad) {
+    // The fetcher converts these to integers.
+    constexpr double kMaxOffset = 1099511627776.0;
+    tx = bl_clamp(tx, -kMaxOffset, kMaxOffset);
+    ty = bl_clamp(ty, -kMaxOffset, kMaxOffset);
+  }
+
+  d.xx = xx;
+  d.xy = xy;
+  d.yx = yx;
+  d.yy = yy;
+  d.tx = tx;
+  d.ty = ty;
+
+  return Signature::from_fetch_type(fetch_type);
+}
+
 // FetchData - Init Gradient
 // =========================
 

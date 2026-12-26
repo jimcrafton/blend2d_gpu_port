@@ -481,8 +481,10 @@ static BL_INLINE bool init_non_solid_fetch_data(
       fetch_data->extra.format = uint8_t(image_impl->format);
       fetch_data->init_image_source(image_impl, area);
 
-      fetch_data->signature = Pipeline::FetchUtils::init_pattern_affine(
-        fetch_data->pipeline_data.pattern, extend_mode, quality, uint32_t(image_impl->depth) / 8u, *transform);
+      if (ctx_impl->render_target_info.is_float())
+        fetch_data->setup_pattern_f32(extend_mode, quality, *transform);
+      else
+        fetch_data->setup_pattern_affine(extend_mode, quality, uint32_t(image_impl->depth) / 8u, *transform);
       break;
     }
 
@@ -609,11 +611,9 @@ static BLResult BL_CDECL get_style_impl(const BLContextImpl* base_impl, BLContex
 }
 
 // Tests whether pixels of `image` can be used as a source by the rendering context. Floating point pixels cannot be
-// fetched by pipelines that target 8-bit formats.
-//
-// TODO: [Float Pipeline] Floating point targets don't support images yet.
+// fetched by pipelines that target 8-bit formats, floating point targets can use all formats.
 static BL_INLINE bool is_image_source_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
-  return image_impl->format != BL_FORMAT_PRGB128F && !ctx_impl->render_target_info.is_float();
+  return image_impl->format != BL_FORMAT_PRGB128F || ctx_impl->render_target_info.is_float();
 }
 
 // Tests whether pixels of `image` can be used as a mask by the rendering context.
@@ -1692,6 +1692,17 @@ static BL_INLINE void restore_core_state(BLRasterContextImpl* ctx_impl, SavedSta
   on_after_comp_op_changed(ctx_impl);
 }
 
+// Releases the current style if it was changed after the state was saved and replaces it with the saved one.
+static BL_INLINE void discard_style(BLRasterContextImpl* ctx_impl, SavedState* saved_state, ContextFlags context_flags, BLContextStyleSlot slot) noexcept {
+  if (bl_test_flag(context_flags, ContextFlags::kWeakStateBaseStyle << slot))
+    return;
+
+  StyleData* style = &ctx_impl->internal_state.style[slot];
+  if (bl_test_flag(context_flags, ContextFlags::kFetchDataBase << slot))
+    destroy_valid_style(ctx_impl, style);
+  style->copy_from(saved_state->style[slot]);
+}
+
 static void discard_states(BLRasterContextImpl* ctx_impl, SavedState* top_state) noexcept {
   SavedState* saved_state = ctx_impl->saved_state;
   if (saved_state == top_state)
@@ -1700,21 +1711,8 @@ static void discard_states(BLRasterContextImpl* ctx_impl, SavedState* top_state)
   // NOTE: No need to handle parts of states that don't use dynamically allocated memory.
   ContextFlags context_flags = ctx_impl->context_flags;
   do {
-    if ((context_flags & (ContextFlags::kFetchDataFill | ContextFlags::kWeakStateFillStyle)) == ContextFlags::kFetchDataFill) {
-      constexpr uint32_t kSlot = BL_CONTEXT_STYLE_SLOT_FILL;
-      if (saved_state->style[kSlot].has_fetch_data()) {
-        RenderFetchData* fetch_data = saved_state->style[kSlot].get_render_fetch_data();
-        fetch_data->release(ctx_impl);
-      }
-    }
-
-    if ((context_flags & (ContextFlags::kFetchDataStroke | ContextFlags::kWeakStateStrokeStyle)) == ContextFlags::kFetchDataStroke) {
-      constexpr uint32_t kSlot = BL_CONTEXT_STYLE_SLOT_STROKE;
-      if (saved_state->style[kSlot].has_fetch_data()) {
-        RenderFetchData* fetch_data = saved_state->style[kSlot].get_render_fetch_data();
-        fetch_data->release(ctx_impl);
-      }
-    }
+    discard_style(ctx_impl, saved_state, context_flags, BL_CONTEXT_STYLE_SLOT_FILL);
+    discard_style(ctx_impl, saved_state, context_flags, BL_CONTEXT_STYLE_SLOT_STROKE);
 
     if (!bl_test_flag(context_flags, ContextFlags::kWeakStateStrokeOptions)) {
       bl_call_dtor(saved_state->stroke_options.dash_array);
@@ -4096,6 +4094,17 @@ static BLResult BL_CDECL stroke_text_op_i_ext_impl(BLContextImpl* base_impl, con
 // bl::RasterEngine - ContextImpl - Frontend - Blit Image
 // ======================================================
 
+// Initializes fetch data of a blit that uses `transform`, which can be arbitrary.
+static BL_INLINE bool setup_blit_affine(BLRasterContextImpl* ctx_impl, RenderFetchData* fetch_data, const BLImageImpl* image_impl, const BLMatrix2D& transform) noexcept {
+  constexpr BLExtendMode kExtendMode = BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND;
+  BLPatternQuality quality = BLPatternQuality(ctx_impl->hints().pattern_quality);
+
+  if (ctx_impl->render_target_info.is_float())
+    return fetch_data->setup_pattern_f32(kExtendMode, quality, transform);
+  else
+    return fetch_data->setup_pattern_affine(kExtendMode, quality, image_impl->depth / 8u, transform);
+}
+
 template<RenderingMode kRM>
 static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoint* origin, const BLImageCore* img, const BLRectI* img_area) noexcept {
   BL_ASSERT(img->_d.is_image());
@@ -4116,8 +4125,6 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
   BLBox final_box;
 
   if (BL_LIKELY(resolved.unmodified())) {
-    uint32_t img_bytes_per_pixel = image_impl->depth / 8u;
-
     if constexpr (kRM == RenderingMode::kAsync)
       fetch_data->init_style_object_and_destroy_func(img, destroy_fetch_data_image);
 
@@ -4146,7 +4153,14 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
       int64_t start_fx = Math::floor_to_int64(startX);
       int64_t start_fy = Math::floor_to_int64(startY);
 
-      if (!((start_fx | start_fy) & ctx_impl->render_target_info.fpMaskI)) {
+      bool is_float = ctx_impl->render_target_info.is_float();
+      bool is_aligned = !((start_fx | start_fy) & ctx_impl->render_target_info.fpMaskI);
+
+      // Fixed point is only used to position the image if the target is not floating point.
+      if (is_float)
+        is_aligned = is_aligned && bool_and(startX == double(start_fx), startY == double(start_fy));
+
+      if (is_aligned) {
         // Pixel aligned blit. At this point we still don't know whether the area where the pixels will be composited
         // is aligned, but we know for sure that the pixels of `src` image don't require any interpolation.
         int x0 = ix0 >> ctx_impl->render_target_info.fpShiftI;
@@ -4165,9 +4179,17 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
         fetch_data->init_image_source(image_impl, src_rect);
         fetch_data->setup_pattern_blit(x0, y0);
       }
+      else if (is_float) {
+        BLMatrix2D ft(ctx_impl->final_transform());
+        ft.translate(dst.x, dst.y);
+
+        fetch_data->init_image_source(image_impl, src_rect);
+        if (!setup_blit_affine(ctx_impl, fetch_data.ptr(), image_impl, ft))
+          return BL_SUCCESS;
+      }
       else {
         fetch_data->init_image_source(image_impl, src_rect);
-        fetch_data->setup_pattern_fx_fy(BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND, BLPatternQuality(ctx_impl->hints().pattern_quality), img_bytes_per_pixel, start_fx, start_fy);
+        fetch_data->setup_pattern_fx_fy(BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND, BLPatternQuality(ctx_impl->hints().pattern_quality), image_impl->depth / 8u, start_fx, start_fy);
       }
 
       prepare_non_solid_fetch(ctx_impl, di, ds, fetch_data.ptr());
@@ -4178,7 +4200,7 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
     ft.translate(dst.x, dst.y);
 
     fetch_data->init_image_source(image_impl, src_rect);
-    if (!fetch_data->setup_pattern_affine(BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND, BLPatternQuality(ctx_impl->hints().pattern_quality), img_bytes_per_pixel, ft))
+    if (!setup_blit_affine(ctx_impl, fetch_data.ptr(), image_impl, ft))
       return BL_SUCCESS;
 
     prepare_non_solid_fetch(ctx_impl, di, ds, fetch_data.ptr());
@@ -4262,10 +4284,9 @@ static BLResult BL_CDECL blit_scaled_image_d_impl(BLContextImpl* base_impl, cons
     BLMatrix2D ft(rect->w / double(src_rect.w), 0.0, 0.0, rect->h / double(src_rect.h), rect->x, rect->y);
     TransformInternal::multiply(ft, ft, ctx_impl->final_transform());
 
-    uint32_t img_bytes_per_pixel = image_impl->depth / 8u;
     fetch_data->init_image_source(image_impl, src_rect);
 
-    if (!fetch_data->setup_pattern_affine(BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND, BLPatternQuality(ctx_impl->hints().pattern_quality), img_bytes_per_pixel, ft))
+    if (!setup_blit_affine(ctx_impl, fetch_data.ptr(), image_impl, ft))
       return BL_SUCCESS;
 
     prepare_non_solid_fetch(ctx_impl, di, ds, fetch_data.ptr());
@@ -4305,9 +4326,8 @@ static BLResult BL_CDECL blit_scaled_image_i_impl(BLContextImpl* base_impl, cons
     BLMatrix2D transform(double(rect->w) / double(src_rect.w), 0.0, 0.0, double(rect->h) / double(src_rect.h), double(rect->x), double(rect->y));
     TransformInternal::multiply(transform, transform, ctx_impl->final_transform());
 
-    uint32_t img_bytes_per_pixel = image_impl->depth / 8u;
     fetch_data->init_image_source(image_impl, src_rect);
-    if (!fetch_data->setup_pattern_affine(BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND, BLPatternQuality(ctx_impl->hints().pattern_quality), img_bytes_per_pixel, transform))
+    if (!setup_blit_affine(ctx_impl, fetch_data.ptr(), image_impl, transform))
       return BL_SUCCESS;
 
     prepare_non_solid_fetch(ctx_impl, di, ds, fetch_data.ptr());

@@ -173,6 +173,12 @@ struct alignas(16) RenderFetchData : public RenderFetchDataHeader {
     return !signature.has_pending_flag();
   }
 
+  // Only used by floating point targets.
+  BL_INLINE bool setup_pattern_f32(BLExtendMode extend_mode, BLPatternQuality quality, const BLMatrix2D& transform) noexcept {
+    signature = Pipeline::FetchUtils::init_pattern_f32(pipeline_data.pattern, extend_mode, quality, transform);
+    return !signature.has_pending_flag();
+  }
+
   //! \}
 
   //! \name Reference Counting

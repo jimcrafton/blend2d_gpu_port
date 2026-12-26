@@ -716,6 +716,538 @@ static void test_fractional_rects() {
   }
 }
 
+// Float Tests - Images
+// ====================
+
+static const BLFormat image_formats[] = { BL_FORMAT_PRGB128F, BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 };
+
+// Creates an image that has random pixels. Floating point pixels are not limited to [0, 1] range and some of them have a
+// zero alpha, but non-zero color. Bytes of XRGB32 pixels that are not used are random as well.
+static BLImage make_random_image(int w, int h, BLFormat format, uint64_t seed) {
+  BLImage img = make_image(w, h, format);
+  BLImageData data;
+  CHECK_RESULT(img.make_mutable(&data), BL_SUCCESS);
+
+  BLRandom rnd(seed);
+  for (int y = 0; y < h; y++) {
+    uint8_t* line = static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+    for (int x = 0; x < w; x++) {
+      uint32_t v = rnd.next_uint32();
+      if (format == BL_FORMAT_PRGB128F) {
+        Pixel p;
+        p.r = float(rnd.next_double() * 5.0 - 1.0);
+        p.g = float(rnd.next_double());
+        p.b = float(rnd.next_double());
+        p.a = v % 8u == 0 ? 0.0f : v % 8u == 1 ? 1.0f : float(rnd.next_double());
+        memcpy(line + size_t(x) * 16u, &p, 16);
+      }
+      else if (format == BL_FORMAT_A8) {
+        line[x] = uint8_t(v >> 24);
+      }
+      else {
+        // Color must not be greater than alpha.
+        uint32_t a = v >> 24;
+        if (format == BL_FORMAT_PRGB32)
+          v = (a << 24) | ((((v >> 16) & 0xFFu) * a / 255u) << 16) | ((((v >> 8) & 0xFFu) * a / 255u) << 8) | ((v & 0xFFu) * a / 255u);
+        memcpy(line + size_t(x) * 4u, &v, 4);
+      }
+    }
+  }
+  return img;
+}
+
+// Returns a pixel of an image having any format.
+static Pixel source_pixel_at(const BLImage& img, int x, int y) {
+  BLImageData data;
+  img.get_data(&data);
+  const uint8_t* line = static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+
+  if (img.format() == BL_FORMAT_PRGB128F)
+    return pixel_at(img, x, y);
+
+  if (img.format() == BL_FORMAT_A8) {
+    float a = float(line[x]) / 255.0f;
+    return Pixel{a, a, a, a};
+  }
+
+  uint32_t v;
+  memcpy(&v, line + size_t(x) * 4u, 4);
+  float a = img.format() == BL_FORMAT_XRGB32 ? 1.0f : float(v >> 24) / 255.0f;
+  return Pixel{float((v >> 16) & 0xFFu) / 255.0f, float((v >> 8) & 0xFFu) / 255.0f, float(v & 0xFFu) / 255.0f, a};
+}
+
+static void test_image_blit() {
+  printf("Testing images that are not transformed\n");
+
+  constexpr int kW = 150;
+  constexpr int kH = 40;
+
+  struct Case { BLPointI origin; BLRectI area; };
+  static const Case cases[] = {
+    { BLPointI(  0,  0), BLRectI( 0,  0, 150, 40) },
+    { BLPointI(  5,  3), BLRectI( 0,  0, 100, 30) },
+    { BLPointI(-13, -7), BLRectI( 0,  0, 150, 40) },
+    { BLPointI(100, 20), BLRectI( 9,  8, 141, 32) },
+    { BLPointI(-20, 10), BLRectI(30,  5,  90, 21) }
+  };
+
+  for (BLFormat format : image_formats) {
+    BLImage src = make_random_image(kW, kH, format, uint64_t(format) + 10u);
+
+    for (const Case& c : cases) {
+      // Blit with integer and floating point coordinates, scaled blit that doesn't scale, and patterns.
+      for (int mode = 0; mode < 6; mode++) {
+        for (int src_over = 0; src_over < 2; src_over++) {
+          BLImage img = make_image(kW, kH);
+          BLContext ctx(img);
+          CHECK_RESULT(ctx.set_comp_op(src_over ? BL_COMP_OP_SRC_OVER : BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+
+          BLRectI dst(c.origin.x, c.origin.y, c.area.w, c.area.h);
+          BLPattern pattern(src, c.area, BL_EXTEND_MODE_PAD);
+          CHECK_RESULT(pattern.translate(c.origin.x, c.origin.y), BL_SUCCESS);
+
+          BLResult result = BL_SUCCESS;
+          switch (mode) {
+            case 0: result = ctx.blit_image(c.origin, src, c.area); break;
+            case 1: result = ctx.blit_image(BLPoint(c.origin), src, c.area); break;
+            case 2: result = ctx.blit_image(dst, src, c.area); break;
+            case 3: result = ctx.fill_rect(dst, pattern); break;
+            case 4: {
+              // The final translation is an integer, but only if rounding errors are ignored.
+              CHECK_RESULT(ctx.translate(0.1, 0.7), BL_SUCCESS);
+              CHECK_RESULT(ctx.scale(0.3, 0.3), BL_SUCCESS);
+              CHECK_RESULT(ctx.scale(1.0 / 0.3, 1.0 / 0.3), BL_SUCCESS);
+              CHECK_RESULT(ctx.translate(-0.1, -0.7), BL_SUCCESS);
+              CHECK_RESULT(ctx.set_fill_style(pattern), BL_SUCCESS);
+              CHECK_RESULT(ctx.reset_transform(), BL_SUCCESS);
+              result = ctx.fill_rect(dst);
+              break;
+            }
+            default: {
+              CHECK_RESULT(ctx.set_fill_style(pattern), BL_SUCCESS);
+              result = ctx.fill_rect(dst);
+              break;
+            }
+          }
+          CHECK_RESULT(result, BL_SUCCESS);
+          CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+          size_t mismatches = 0;
+          for (int y = 0; y < kH; y++) {
+            for (int x = 0; x < kW; x++) {
+              int sx = x - dst.x;
+              int sy = y - dst.y;
+              Pixel expected {};
+              if (sx >= 0 && sy >= 0 && sx < dst.w && sy < dst.h)
+                expected = source_pixel_at(src, c.area.x + sx, c.area.y + sy);
+              Pixel p = pixel_at(img, x, y);
+              mismatches += memcmp(&p, &expected, sizeof(Pixel)) != 0;
+            }
+          }
+          CHECK(mismatches == 0, "format=%d mode=%d src_over=%d - %zu pixels are wrong", int(format), mode, src_over, mismatches);
+        }
+      }
+    }
+  }
+}
+
+// Applies an extend mode to a pixel index.
+static int extend_index(double i, int size, BLExtendMode mode) {
+  if (mode == BL_EXTEND_MODE_PAD)
+    return int(std::min(std::max(i, 0.0), size - 1.0));
+
+  double period = mode == BL_EXTEND_MODE_REFLECT ? size * 2.0 : double(size);
+  int v = int(i - std::floor(i / period) * period);
+  return v < size ? v : size * 2 - 1 - v;
+}
+
+struct ExtendXY { BLExtendMode mode, x, y; };
+
+static const ExtendXY extend_modes[] = {
+  { BL_EXTEND_MODE_PAD                 , BL_EXTEND_MODE_PAD    , BL_EXTEND_MODE_PAD     },
+  { BL_EXTEND_MODE_REPEAT              , BL_EXTEND_MODE_REPEAT , BL_EXTEND_MODE_REPEAT  },
+  { BL_EXTEND_MODE_REFLECT             , BL_EXTEND_MODE_REFLECT, BL_EXTEND_MODE_REFLECT },
+  { BL_EXTEND_MODE_PAD_X_REPEAT_Y      , BL_EXTEND_MODE_PAD    , BL_EXTEND_MODE_REPEAT  },
+  { BL_EXTEND_MODE_PAD_X_REFLECT_Y     , BL_EXTEND_MODE_PAD    , BL_EXTEND_MODE_REFLECT },
+  { BL_EXTEND_MODE_REPEAT_X_PAD_Y      , BL_EXTEND_MODE_REPEAT , BL_EXTEND_MODE_PAD     },
+  { BL_EXTEND_MODE_REPEAT_X_REFLECT_Y  , BL_EXTEND_MODE_REPEAT , BL_EXTEND_MODE_REFLECT },
+  { BL_EXTEND_MODE_REFLECT_X_PAD_Y     , BL_EXTEND_MODE_REFLECT, BL_EXTEND_MODE_PAD     },
+  { BL_EXTEND_MODE_REFLECT_X_REPEAT_Y  , BL_EXTEND_MODE_REFLECT, BL_EXTEND_MODE_REPEAT  }
+};
+
+// Compares pixels in `box` with an image `area` transformed by `m`, which is calculated in double precision. Returns the
+// greatest error, pixels that use nearest filter and are too close to a boundary of two source pixels are ignored.
+static double compare_with_transformed_image(const BLImage& img, const BLBoxI& box, const BLImage& src, const BLRectI& area, const BLMatrix2D& m, const ExtendXY& extend, bool nearest) {
+  double det = m.m00 * m.m11 - m.m01 * m.m10;
+  double max_error = 0.0;
+
+  for (int y = box.y0; y < box.y1; y++) {
+    for (int x = box.x0; x < box.x1; x++) {
+      double dx = x + 0.5 - m.m20;
+      double dy = y + 0.5 - m.m21;
+      double sx = (dx * m.m11 - dy * m.m10) / det;
+      double sy = (dy * m.m00 - dx * m.m01) / det;
+
+      double expected[4] {};
+      if (nearest) {
+        if (std::abs(sx - std::floor(sx + 0.5)) < 1e-6 || std::abs(sy - std::floor(sy + 0.5)) < 1e-6)
+          continue;
+        Pixel p = source_pixel_at(src, area.x + extend_index(std::floor(sx), area.w, extend.x), area.y + extend_index(std::floor(sy), area.h, extend.y));
+        expected[0] = double(p.r);
+        expected[1] = double(p.g);
+        expected[2] = double(p.b);
+        expected[3] = double(p.a);
+      }
+      else {
+        double fx = std::floor(sx - 0.5);
+        double fy = std::floor(sy - 0.5);
+        double wx = sx - 0.5 - fx;
+        double wy = sy - 0.5 - fy;
+        for (int i = 0; i < 4; i++) {
+          double weight = (i & 1 ? wx : 1.0 - wx) * (i & 2 ? wy : 1.0 - wy);
+          Pixel p = source_pixel_at(src, area.x + extend_index(fx + (i & 1), area.w, extend.x), area.y + extend_index(fy + (i >> 1), area.h, extend.y));
+          expected[0] += double(p.r) * weight;
+          expected[1] += double(p.g) * weight;
+          expected[2] += double(p.b) * weight;
+          expected[3] += double(p.a) * weight;
+        }
+      }
+
+      Pixel p = pixel_at(img, x, y);
+      max_error = std::max(max_error, std::abs(double(p.r) - expected[0]));
+      max_error = std::max(max_error, std::abs(double(p.g) - expected[1]));
+      max_error = std::max(max_error, std::abs(double(p.b) - expected[2]));
+      max_error = std::max(max_error, std::abs(double(p.a) - expected[3]));
+    }
+  }
+  return max_error;
+}
+
+static BLMatrix2D random_pattern_transform(BLRandom& rnd, int kind) {
+  auto rand = [&](double lo, double hi) { return lo + rnd.next_double() * (hi - lo); };
+  double tx = rand(-200.0, 200.0);
+  double ty = rand(-200.0, 200.0);
+  double sx = rand(0.05, 6.0);
+  double sy = rand(0.05, 6.0);
+
+  BLMatrix2D m = BLMatrix2D::make_translation(tx, ty);
+  switch (kind % 6) {
+    case 0: m = BLMatrix2D::make_translation(std::floor(tx), std::floor(ty)); break;
+    case 1: break;
+    case 2: m.scale(sx, sy); break;
+    case 3: m.scale(-sx, kind & 1 ? sy : -sy); break;
+    case 4: m.rotate(rand(-4.0, 4.0)); m.scale(sx, sy); break;
+    default: m.rotate(rand(-4.0, 4.0)); m.skew(rand(-1.0, 1.0), 0.2); m.scale(sx, -sy); break;
+  }
+  return m;
+}
+
+static void test_image_transform() {
+  printf("Testing transformed images against double precision\n");
+
+  constexpr int kW = 130;
+  constexpr int kH = 60;
+
+  BLRandom rnd(0x9876);
+  double max_pattern_error = 0.0;
+  double max_blit_error = 0.0;
+
+  for (int n = 0; n < 1296; n++) {
+    const ExtendXY& extend = extend_modes[n % 9];
+    int kind = (n / 9) % 6;
+    BLFormat format = image_formats[(n / 54) % 4];
+    bool nearest = (n / 216) & 1;
+
+    // Images that have a single row or column are special.
+    int w = n % 11 == 0 ? 1 : 1 + int(rnd.next_uint32() % 60u);
+    int h = n % 13 == 0 ? 1 : 1 + int(rnd.next_uint32() % 60u);
+    BLImage src = make_random_image(w, h, format, uint64_t(n));
+
+    BLRectI area(0, 0, w, h);
+    if (n & 1) {
+      area.x = int(rnd.next_uint32() % unsigned(w));
+      area.y = int(rnd.next_uint32() % unsigned(h));
+      area.w = 1 + int(rnd.next_uint32() % unsigned(w - area.x));
+      area.h = 1 + int(rnd.next_uint32() % unsigned(h - area.y));
+    }
+
+    BLMatrix2D m = random_pattern_transform(rnd, kind);
+    BLImage img = make_image(kW, kH);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+    CHECK_RESULT(ctx.set_pattern_quality(nearest ? BL_PATTERN_QUALITY_NEAREST : BL_PATTERN_QUALITY_BILINEAR), BL_SUCCESS);
+
+    BLPattern pattern(src, area, extend.mode, m);
+    if (n & 2) {
+      CHECK_RESULT(ctx.fill_all(pattern), BL_SUCCESS);
+    }
+    else {
+      // Pattern transformation is combined with the transformation of the rendering context.
+      BLMatrix2D translation = BLMatrix2D::make_translation(-3.25, 7.5);
+      CHECK_RESULT(pattern.post_transform(translation), BL_SUCCESS);
+      CHECK_RESULT(ctx.translate(3.25, -7.5), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_fill_style(pattern), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(), BL_SUCCESS);
+    }
+    CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
+
+    double error = compare_with_transformed_image(img, BLBoxI(0, 0, kW, kH), src, area, m, extend, nearest);
+    max_pattern_error = std::max(max_pattern_error, error);
+    CHECK(error <= (nearest ? 0.0 : 1e-5), "pattern n=%d format=%d nearest=%d extend=%d kind=%d error=%g", n, int(format), nearest, int(extend.mode), kind, error);
+
+    // Blits always use PAD - pixels at edges are only partially covered, so only compare what is inside of a clip box.
+    if (extend.mode == BL_EXTEND_MODE_PAD) {
+      m = BLMatrix2D::make_translation(rnd.next_double() * -5.0, rnd.next_double() * -5.0);
+      if (kind >= 2)
+        m.scale((kW + 10.0) / area.w, (kH + 10.0) / area.h);
+
+      BLBoxI box(3, 3, std::min(kW, int(m.m20 + area.w * m.m00) - 1), std::min(kH, int(m.m21 + area.h * m.m11) - 1));
+      if (box.x0 < box.x1 && box.y0 < box.y1) {
+        CHECK_RESULT(ctx.reset_transform(), BL_SUCCESS);
+        CHECK_RESULT(ctx.clear_all(), BL_SUCCESS);
+        CHECK_RESULT(ctx.clip_to_rect(BLRectI(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0)), BL_SUCCESS);
+        if (kind >= 4) {
+          CHECK_RESULT(ctx.set_transform(m), BL_SUCCESS);
+          CHECK_RESULT(ctx.blit_image(BLPoint(0.0, 0.0), src, area), BL_SUCCESS);
+        }
+        else {
+          CHECK_RESULT(ctx.blit_image(BLRect(m.m20, m.m21, area.w * m.m00, area.h * m.m11), src, area), BL_SUCCESS);
+        }
+        CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
+
+        error = compare_with_transformed_image(img, box, src, area, m, extend, nearest);
+        max_blit_error = std::max(max_blit_error, error);
+        CHECK(error <= (nearest ? 0.0 : 1e-5), "blit n=%d format=%d nearest=%d kind=%d error=%g", n, int(format), nearest, kind, error);
+      }
+    }
+  }
+  printf("  max error: patterns %g, blits %g\n", max_pattern_error, max_blit_error);
+}
+
+// Tests translations that are very close to whole pixels.
+static void test_image_subpixel_translation() {
+  printf("Testing subpixel translation of images\n");
+
+  constexpr int kSize = 40;
+  const ExtendXY& pad = extend_modes[0];
+  BLImage src = make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 5);
+  BLRectI area(0, 0, kSize, kSize);
+
+  // Translation that is smaller than the precision of the rasterizer (1/256) must not be ignored.
+  static const double offsets[] = { 0.001, 0.003, 0.5, 0.999, -0.001, 1e-5 };
+  for (double offset : offsets) {
+    BLImage img = make_image(kSize, kSize);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.blit_image(BLPoint(offset, 2.0 + offset), src), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    double error = compare_with_transformed_image(img, BLBoxI(2, 4, kSize - 2, kSize - 2), src, area, BLMatrix2D::make_translation(offset, 2.0 + offset), pad, false);
+    CHECK(error <= 1e-5, "offset=%g error=%g", offset, error);
+  }
+
+  // Rounding errors of the transformation matrix must be ignored, so the output is still exact.
+  for (int mode = 0; mode < 2; mode++) {
+    BLImage img = make_image(kSize, kSize);
+    BLContext ctx(img);
+    for (int i = 0; i < 10; i++)
+      CHECK_RESULT(ctx.translate(0.1, 0.1), BL_SUCCESS);
+    CHECK(ctx.user_transform().m20 != 1.0, "translation is exact, so there is nothing to test");
+
+    if (mode)
+      CHECK_RESULT(ctx.blit_image(BLPoint(0.0, 0.0), src), BL_SUCCESS);
+    else
+      CHECK_RESULT(ctx.fill_all(BLPattern(src)), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    size_t mismatches = 0;
+    for (int y = 2; y < kSize; y++) {
+      for (int x = 2; x < kSize; x++) {
+        Pixel a = pixel_at(img, x, y);
+        Pixel b = pixel_at(src, x - 1, y - 1);
+        mismatches += memcmp(&a, &b, sizeof(Pixel)) != 0;
+      }
+    }
+    CHECK(mismatches == 0, "mode=%d - %zu pixels are wrong", mode, mismatches);
+  }
+
+  // Samples of an image, which is downscaled by an even number, are exactly between two pixels. Rounding errors must not
+  // change which one is selected by the nearest filter.
+  BLImage wide = make_random_image(1200, 1, BL_FORMAT_PRGB128F, 6);
+  for (int scale = 2; scale <= 40; scale += 2) {
+    for (int translation = 0; translation < 5; translation++) {
+      BLImage img = make_image(30, 1);
+      BLContext ctx(img);
+      CHECK_RESULT(ctx.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST), BL_SUCCESS);
+      for (int i = 0; i < translation * 10; i++)
+        CHECK_RESULT(ctx.translate(0.1, 0.0), BL_SUCCESS);
+      CHECK_RESULT(ctx.scale(1.0 / scale, 1.0), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(BLPattern(wide)), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      size_t mismatches = 0;
+      for (int x = translation; x < 30; x++) {
+        Pixel a = pixel_at(img, x, 0);
+        Pixel b = pixel_at(wide, (x - translation) * scale + scale / 2, 0);
+        mismatches += memcmp(&a, &b, sizeof(Pixel)) != 0;
+      }
+      CHECK(mismatches == 0, "scale=1/%d translation=%d - %zu pixels are wrong", scale, translation, mismatches);
+    }
+  }
+
+  // A pixel that is not finite must not affect pixels that don't use it.
+  {
+    BLImage inf_src = make_image(kSize, kSize);
+    BLImageData data;
+    CHECK_RESULT(inf_src.make_mutable(&data), BL_SUCCESS);
+    Pixel p { std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 1.0f };
+    memcpy(static_cast<uint8_t*>(data.pixel_data) + 10 * data.stride + 10 * sizeof(Pixel), &p, sizeof(Pixel));
+
+    BLImage img = make_image(kSize, kSize);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.blit_image(BLPoint(0.0, 0.5), inf_src), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    size_t affected = 0;
+    for (int y = 0; y < kSize; y++)
+      for (int x = 0; x < kSize; x++)
+        affected += !std::isfinite(pixel_at(img, x, y).r);
+    CHECK(affected == 2, "%zu pixels are not finite", affected);
+  }
+}
+
+// Tests that images are placed the same way as in an 8-bit rendering context.
+static void test_image_geometry() {
+  printf("Testing geometry of images against an 8-bit rendering context\n");
+
+  constexpr int kW = 130;
+  constexpr int kH = 60;
+
+  // Neighboring pixels of this image are similar so quantized weights of the 8-bit context are not important.
+  BLImage smooth = make_image(40, 30, BL_FORMAT_PRGB32);
+  BLImageData data;
+  CHECK_RESULT(smooth.make_mutable(&data), BL_SUCCESS);
+  for (int y = 0; y < 30; y++) {
+    for (int x = 0; x < 40; x++) {
+      uint32_t p = 0xFF000000u | (uint32_t(x * 6) << 16) | (uint32_t(y * 8) << 8) | uint32_t(x * 2 + y * 3);
+      memcpy(static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride + size_t(x) * 4u, &p, 4);
+    }
+  }
+
+  BLRandom rnd(0x5555);
+  int max_diff = 0;
+
+  for (int n = 0; n < 540; n++) {
+    const ExtendXY& extend = extend_modes[n % 9];
+    int kind = (n / 9) % 6;
+
+    // Half of a pixel is rounded the same way if the pattern is only translated.
+    BLMatrix2D m = random_pattern_transform(rnd, kind);
+    bool nearest = kind == 0 || (n / 54) % 3 == 0;
+    if (kind == 1 && nearest)
+      m = BLMatrix2D::make_translation(std::floor(m.m20) + 0.25 * (n & 3), std::floor(m.m21) + 0.25 * ((n >> 2) & 3));
+
+    BLImage out[2];
+    for (int i = 0; i < 2; i++) {
+      out[i] = make_image(kW, kH, i ? BL_FORMAT_PRGB128F : BL_FORMAT_PRGB32);
+      BLContextCreateInfo create_info {};
+      create_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+
+      BLContext ctx(out[i], create_info);
+      CHECK_RESULT(ctx.set_pattern_quality(nearest ? BL_PATTERN_QUALITY_NEAREST : BL_PATTERN_QUALITY_BILINEAR), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(BLPattern(smooth, extend.mode, m)), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    }
+    CHECK_RESULT(out[1].convert(BL_FORMAT_PRGB32), BL_SUCCESS);
+
+    BLImageData ad, bd;
+    out[0].get_data(&ad);
+    out[1].get_data(&bd);
+
+    int diff = 0;
+    size_t different_pixels = 0;
+    for (int y = 0; y < kH; y++) {
+      const uint8_t* ap = static_cast<const uint8_t*>(ad.pixel_data) + y * ad.stride;
+      const uint8_t* bp = static_cast<const uint8_t*>(bd.pixel_data) + y * bd.stride;
+      for (int x = 0; x < kW; x++) {
+        int pixel_diff = 0;
+        for (int i = 0; i < 4; i++)
+          pixel_diff = std::max(pixel_diff, std::abs(int(ap[x * 4 + i]) - int(bp[x * 4 + i])));
+        different_pixels += pixel_diff != 0;
+        diff = std::max(diff, pixel_diff);
+      }
+    }
+
+    if (nearest && kind <= 1) {
+      CHECK(diff == 0, "n=%d extend=%d kind=%d differs by %d", n, int(extend.mode), kind, diff);
+    }
+    else if (nearest) {
+      // The 8-bit context uses fixed point, so it can pick a different pixel if the position is close to a boundary.
+      CHECK(different_pixels <= 4, "n=%d extend=%d kind=%d - %zu pixels differ", n, int(extend.mode), kind, different_pixels);
+    }
+    else {
+      max_diff = std::max(max_diff, diff);
+      CHECK(diff <= 3, "n=%d extend=%d kind=%d differs by %d", n, int(extend.mode), kind, diff);
+    }
+  }
+  printf("  max difference of bilinear filter: %d\n", max_diff);
+}
+
+// Tests patterns combined with masks and coverage.
+static void test_image_coverage() {
+  printf("Testing images with coverage, masks, and alpha\n");
+
+  constexpr int kSize = 100;
+  BLImage src = make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 77);
+  BLPattern pattern(src);
+
+  BLImage mask = make_image(kSize, kSize, BL_FORMAT_A8);
+  {
+    BLContext ctx(mask);
+    CHECK_RESULT(ctx.fill_circle(50.0, 50.0, 47.3, BLRgba32(0xB4FFFFFFu)), BL_SUCCESS);
+  }
+
+  for (int mode = 0; mode < 4; mode++) {
+    for (int src_copy = 0; src_copy < 2; src_copy++) {
+      // The first image contains coverage and the second one the pattern.
+      BLImage out[2] = { make_image(kSize, kSize), make_image(kSize, kSize) };
+      BLRgba white(1.0f, 1.0f, 1.0f, 1.0f);
+
+      for (int i = 0; i < 2; i++) {
+        BLContext ctx(out[i]);
+        if (i)
+          CHECK_RESULT(ctx.set_fill_style(pattern), BL_SUCCESS);
+        else
+          CHECK_RESULT(ctx.set_fill_style(white), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_comp_op(src_copy ? BL_COMP_OP_SRC_COPY : BL_COMP_OP_SRC_OVER), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_global_alpha(0.7), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_fill_alpha(0.9), BL_SUCCESS);
+
+        switch (mode) {
+          case 0: CHECK_RESULT(ctx.fill_rect(BLRectI(5, 5, 80, 80)), BL_SUCCESS); break;
+          case 1: CHECK_RESULT(ctx.fill_rect(BLRect(5.3, 5.6, 80.7, 80.1)), BL_SUCCESS); break;
+          case 2: CHECK_RESULT(ctx.fill_triangle(1.3, 2.0, 97.0, 40.0, 20.0, 95.0), BL_SUCCESS); break;
+          default: CHECK_RESULT(ctx.fill_mask(BLPointI(0, 0), mask), BL_SUCCESS); break;
+        }
+        CHECK_RESULT(ctx.end(), BL_SUCCESS);
+      }
+
+      double max_error = 0.0;
+      for (int y = 0; y < kSize; y++) {
+        for (int x = 0; x < kSize; x++) {
+          double m = double(pixel_at(out[0], x, y).a);
+          Pixel s = pixel_at(src, x, y);
+          Pixel p = pixel_at(out[1], x, y);
+          max_error = std::max(max_error, std::abs(double(p.r) - double(s.r) * m));
+          max_error = std::max(max_error, std::abs(double(p.g) - double(s.g) * m));
+          max_error = std::max(max_error, std::abs(double(p.b) - double(s.b) * m));
+          max_error = std::max(max_error, std::abs(double(p.a) - double(s.a) * m));
+        }
+      }
+      CHECK(max_error <= 1e-6, "mode=%d src_copy=%d error=%g", mode, src_copy, max_error);
+    }
+  }
+}
+
 // Float Tests - Masks and Threads
 // ===============================
 
@@ -784,7 +1316,7 @@ static void test_masks() {
 }
 
 // Renders many operations, which depend on each other, so everything that is supported by floating point targets is used.
-static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFace& face, const BLImage& mask) {
+static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFace& face, const BLImage& mask, const BLImage* images) {
   BLRandom rnd(seed);
   int w = 1 + int(rnd.next_uint32() % 700u);
   int h = 1 + int(rnd.next_uint32() % 500u);
@@ -827,7 +1359,10 @@ static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFa
     BLRect rect(x(), 0.0, rand(0.1, w), rand(0.1, h));
     rect.y = y();
 
-    switch (rnd.next_uint32() % 16u) {
+    const BLImage& image = images[rnd.next_uint32() % 4u];
+    BLMatrix2D image_transform = random_pattern_transform(rnd, i);
+
+    switch (rnd.next_uint32() % 21u) {
       case 0: result = ctx.fill_rect(BLRectI(int(rect.x), int(rect.y), int(rect.w) + 1, int(rect.h) + 1), color); break;
       case 1: result = ctx.fill_rect(rect, color); break;
       case 2: result = ctx.fill_mask(BLPointI(int(rect.x), int(rect.y)), mask, color); break;
@@ -861,6 +1396,24 @@ static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFa
           result = ctx.restore();
           saved--;
         }
+        break;
+      }
+
+      case 15: result = ctx.blit_image(BLPointI(int(rect.x), int(rect.y)), image); break;
+      case 16: result = ctx.blit_image(BLPoint(rect.x, rect.y), image); break;
+      case 17: result = ctx.blit_image(rect, image, BLRectI(5, 7, 60, 40)); break;
+      case 18: result = ctx.set_pattern_quality(rnd.next_uint32() & 1u ? BL_PATTERN_QUALITY_NEAREST : BL_PATTERN_QUALITY_BILINEAR); break;
+
+      case 19: {
+        // The pattern goes out of scope before it's used by asynchronous rendering.
+        BLPattern pattern(image, extend_modes[i % 9].mode, image_transform);
+        if (i & 1)
+          CHECK_RESULT(ctx.fill_path(rand_path(5), pattern), BL_SUCCESS);
+        else
+          CHECK_RESULT(ctx.fill_mask(BLPointI(int(rect.x), int(rect.y)), mask, pattern), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_fill_style(pattern), BL_SUCCESS);
+        CHECK_RESULT(ctx.fill_rect(rect), BL_SUCCESS);
+        result = ctx.fill_circle(rect.x, rect.y, rect.w * 0.3);
         break;
       }
 
@@ -898,11 +1451,14 @@ static void test_threads() {
   CHECK_RESULT(face.create_from_data(font_data, 0), BL_SUCCESS);
 
   BLImage mask = make_a8_mask(150, 130, 0x1111);
+  BLImage images[4];
+  for (size_t i = 0; i < 4; i++)
+    images[i] = make_random_image(90, 70, image_formats[i], i);
 
   for (uint32_t seed = 0; seed < 150; seed++) {
-    BLImage reference = render_mixed_scene(0, seed, face, mask);
+    BLImage reference = render_mixed_scene(0, seed, face, mask, images);
     for (uint32_t thread_count : thread_counts) {
-      BLImage img = render_mixed_scene(thread_count, seed, face, mask);
+      BLImage img = render_mixed_scene(thread_count, seed, face, mask, images);
       CHECK(img.equals(reference), "seed=%u threads=%u", seed, thread_count);
     }
   }
@@ -1124,6 +1680,13 @@ static void test_external_target() {
     render(img);
     CHECK(img.equals(reference), "bottom_up=%d", bottom_up);
 
+    // Such data can be used as a source as well.
+    BLImage copy = make_image(kW, kH);
+    BLContext ctx(copy);
+    CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), img), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    CHECK(copy.equals(reference), "bottom_up=%d", bottom_up);
+
     bool padding_ok = true;
     for (int y = 0; y < kH; y++)
       for (int x = kW * 16; x < kStride; x++)
@@ -1180,13 +1743,6 @@ static void test_refusals() {
       CHECK_RESULT(ctx.stroke_line(1.0, 1.0, 30.0, 20.0, gradient), BL_ERROR_NOT_IMPLEMENTED);
 
       for (const BLImage& src : images) {
-        BLPattern pattern(src);
-        CHECK_RESULT(ctx.set_fill_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.fill_all(pattern), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), src), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.blit_image(BLPoint(1.5, 1.5), src), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.blit_image(BLRectI(1, 1, 20, 20), src), BL_ERROR_NOT_IMPLEMENTED);
-
         // Only aligned A8 masks are implemented.
         CHECK_RESULT(ctx.fill_mask(BLPoint(1.5, 1.5), src), BL_ERROR_NOT_IMPLEMENTED);
         if (src.format() != BL_FORMAT_A8 || pass) {
@@ -1203,6 +1759,8 @@ static void test_refusals() {
 
         CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
         CHECK_RESULT(ctx.fill_all(white), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.fill_all(BLPattern(images[2])), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), images[2]), BL_ERROR_NOT_IMPLEMENTED);
         CHECK_RESULT(ctx.fill_triangle(1.0, 1.0, 30.0, 1.0, 1.0, 30.0, white), BL_ERROR_NOT_IMPLEMENTED);
       }
       CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
@@ -1226,6 +1784,11 @@ static int run() {
   test_operators();
   test_exact_coverage();
   test_fractional_rects();
+  test_image_blit();
+  test_image_transform();
+  test_image_subpixel_translation();
+  test_image_geometry();
+  test_image_coverage();
   test_masks();
   test_threads();
   test_triangle_coverage();
@@ -1236,6 +1799,7 @@ static int run() {
   test_refusals();
 
   printf("%d checks, %d failures\n", check_count, failure_count);
+  fflush(stdout);
   return failure_count ? 1 : 0;
 }
 

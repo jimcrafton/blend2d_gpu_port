@@ -1033,6 +1033,20 @@ struct alignas(16) FetchData {
       };
     };
 
+    //! Pattern data used by floating point targets, see \ref FetchUtils::init_pattern_f32().
+    //!
+    //! The source position of a pixel is always calculated from its [x, y] position in double precision.
+    struct alignas(16) Float {
+      //! Inverted transformation matrix - maps the center of a pixel at [x, y] to the source position.
+      //!
+      //! If the pattern is aligned `tx` and `ty` are integers and the rest of the matrix is not used.
+      double xx, xy;
+      double yx, yy;
+      double tx, ty;
+      //! Extend mode of each axis - PAD, REPEAT, or REFLECT.
+      uint32_t extend_x, extend_y;
+    };
+
     //! Source image data.
     SourceData src;
 
@@ -1041,6 +1055,8 @@ struct alignas(16) FetchData {
       Simple simple;
       //! Affine pattern data.
       Affine affine;
+      //! Pattern data used by floating point targets.
+      Float f32;
     };
   };
 
@@ -1174,6 +1190,16 @@ Signature init_pattern_affine(
   BLExtendMode extend_mode,
   BLPatternQuality quality,
   uint32_t bytes_per_pixel,
+  const BLMatrix2D& transform) noexcept;
+
+//! Initializes a pattern that is used by a floating point target, regardless of the `transform`.
+//!
+//! \note Only `kPatternAlignedPad`, `kPatternAffineNNAny`, and `kPatternAffineBIAny` fetch types are used, all of them
+//! support all extend modes.
+Signature init_pattern_f32(
+  FetchData::Pattern& fetch_data,
+  BLExtendMode extend_mode,
+  BLPatternQuality quality,
   const BLMatrix2D& transform) noexcept;
 
 Signature init_gradient(

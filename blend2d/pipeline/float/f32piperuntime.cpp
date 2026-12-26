@@ -30,6 +30,30 @@ static BL_INLINE FillFunc get_fill_func_f32(FillType fill_type) noexcept {
   }
 }
 
+template<FormatExt kFormat>
+static BL_INLINE FetchFunc get_fetch_pattern_func_f32(FetchType fetch_type) noexcept {
+  switch (fetch_type) {
+    case FetchType::kPatternAlignedBlit: return Float::fetch_pattern_blit<kFormat>;
+    case FetchType::kPatternAlignedPad : return Float::fetch_pattern_aligned<kFormat>;
+    case FetchType::kPatternAffineNNAny: return Float::fetch_pattern_nearest<kFormat>;
+    case FetchType::kPatternAffineBIAny: return Float::fetch_pattern_bilinear<kFormat>;
+    default                            : return nullptr;
+  }
+}
+
+static BL_INLINE FetchFunc get_fetch_func_f32(FetchType fetch_type, FormatExt src_format) noexcept {
+  if (fetch_type == FetchType::kSolid)
+    return Float::fetch_solid;
+
+  switch (src_format) {
+    case FormatExt::kPRGB128F: return get_fetch_pattern_func_f32<FormatExt::kPRGB128F>(fetch_type);
+    case FormatExt::kPRGB32  : return get_fetch_pattern_func_f32<FormatExt::kPRGB32>(fetch_type);
+    case FormatExt::kXRGB32  : return get_fetch_pattern_func_f32<FormatExt::kXRGB32>(fetch_type);
+    case FormatExt::kA8      : return get_fetch_pattern_func_f32<FormatExt::kA8>(fetch_type);
+    default                  : return nullptr;
+  }
+}
+
 static BLResult BL_CDECL bl_pipe_float_runtime_get(PipeRuntime* self_, uint32_t signature, DispatchData* dispatch_data, PipeLookupCache* cache) noexcept {
   bl_unused(self_);
 
@@ -44,8 +68,7 @@ static BLResult BL_CDECL bl_pipe_float_runtime_get(PipeRuntime* self_, uint32_t 
       default: break;
     }
 
-    if (s.fetch_type() == FetchType::kSolid)
-      fetch_func = Float::fetch_solid;
+    fetch_func = get_fetch_func_f32(s.fetch_type(), s.src_format());
   }
 
   if (!fill_func || !fetch_func)

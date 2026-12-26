@@ -685,6 +685,68 @@ static void test_context_fill_mask_release() {
   }
 }
 
+// The rendering context must release all styles when it ends, even if there are saved states that were not restored.
+static void test_context_style_release() {
+  INFO("Testing whether styles are released when the rendering ends with saved states");
+
+  static uint32_t destroy_count;
+  static uint32_t pixel_data[8 * 8];
+
+  // P - set pattern, C - set color, N - disable style, S - save, R - restore, F - fill and stroke.
+  static const char* const sequences[] = {
+    "PF", "SPF", "PSF", "PSPF", "PSCF", "PSNF", "SPSPF", "PSSPF", "PSPSCF", "SPSCSPF", "PSPRF", "PSPSPRF", "PSCSPRSF"
+  };
+
+  for (uint32_t thread_count = 0; thread_count <= 2; thread_count += 2) {
+    for (const char* sequence : sequences) {
+      uint32_t create_count = 0;
+      destroy_count = 0;
+
+      BLImage dst;
+      EXPECT_SUCCESS(dst.create(32, 32, BL_FORMAT_PRGB32));
+
+      BLContextCreateInfo create_info {};
+      create_info.thread_count = thread_count;
+
+      BLContext ctx;
+      EXPECT_SUCCESS(ctx.begin(dst, create_info));
+
+      for (const char* p = sequence; *p; p++) {
+        // Each slot has its own image so each reference is accounted for.
+        for (uint32_t slot = 0; slot <= BL_CONTEXT_STYLE_SLOT_MAX_VALUE; slot++) {
+          if (*p == 'P') {
+            BLImage image;
+            EXPECT_SUCCESS(image.create_from_data(8, 8, BL_FORMAT_PRGB32, pixel_data, 8 * 4, BL_DATA_ACCESS_READ, [](void*, void*, void*) noexcept { destroy_count++; }, nullptr));
+            EXPECT_SUCCESS(ctx.set_style(BLContextStyleSlot(slot), BLPattern(image)));
+            create_count++;
+          }
+          else if (*p == 'C') {
+            EXPECT_SUCCESS(ctx.set_style(BLContextStyleSlot(slot), BLRgba32(0xFFFFFFFFu)));
+          }
+          else if (*p == 'N') {
+            EXPECT_SUCCESS(ctx.disable_style(BLContextStyleSlot(slot)));
+          }
+        }
+
+        if (*p == 'S')
+          EXPECT_SUCCESS(ctx.save());
+
+        if (*p == 'R')
+          EXPECT_SUCCESS(ctx.restore());
+
+        if (*p == 'F') {
+          EXPECT_SUCCESS(ctx.fill_rect(BLRect(1.0, 1.0, 20.0, 20.0)));
+          EXPECT_SUCCESS(ctx.stroke_rect(BLRect(1.0, 1.0, 20.0, 20.0)));
+        }
+      }
+
+      EXPECT_SUCCESS(ctx.end());
+      EXPECT_EQ(destroy_count, create_count)
+        .message("%u of %u images destroyed (sequence=%s thread_count=%u)", destroy_count, create_count, sequence, thread_count);
+    }
+  }
+}
+
 static void render_strokes_with_options(BLImage& dst, uint32_t thread_count) {
   BLContextCreateInfo create_info {};
   create_info.thread_count = thread_count;
@@ -808,6 +870,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_blit_fill_clip(ctx);
   test_context_fill_mask_threads();
   test_context_fill_mask_release();
+  test_context_style_release();
   test_context_stroke_options_threads();
   test_context_prgb128f_refused();
 }
