@@ -98,7 +98,7 @@ enum class ExtendMode : uint8_t {
 enum class MaskCommandType : uint32_t {
   //! End or repeat (whether it repeats actually depends on repeat count, which is 1 for end).
   kEndOrRepeat = 0,
-  //! Constant mask.
+  //! Constant mask, already multiplied with global alpha - an integer or bits of a `float` if the target is floating point.
   kCMask = 1,
   //! Variable mask, already multiplied with global alpha.
   kVMaskA8WithGA = 2,
