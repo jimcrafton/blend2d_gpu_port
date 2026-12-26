@@ -126,12 +126,12 @@ public:
   BL_INLINE uint32_t fixed_band_height_shift() const noexcept { return _fixed_band_height_shift; }
   BL_INLINE const BLBoxI& bounding_box() const noexcept { return _bounding_box; }
 
-  BL_INLINE void init_data(EdgeList<CoordT>* band_edges, uint32_t band_count, uint32_t band_capacity, uint32_t band_height) noexcept {
+  BL_INLINE void init_data(EdgeList<CoordT>* band_edges, uint32_t band_count, uint32_t band_capacity, uint32_t band_height, uint32_t fp_shift) noexcept {
     _band_edges = band_edges;
     _band_count = band_count;
     _band_capacity = band_capacity;
     _band_height = band_height;
-    _fixed_band_height_shift = IntOps::ctz(band_height) + Pipeline::A8Info::kShift;
+    _fixed_band_height_shift = IntOps::ctz(band_height) + fp_shift;
   }
 
   BL_INLINE void reset_bounding_box() noexcept {

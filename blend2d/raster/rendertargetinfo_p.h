@@ -35,14 +35,14 @@ struct RenderTargetInfo {
   uint32_t full_alpha_bits;
   //! Fixed point shift (able to multiply / divide by fp_scale).
   int fpShiftI;
-  //! Fixed point scale as int (either 256 or 65536).
+  //! Fixed point scale as int (either 256, 4096, or 65536).
   int fpScaleI;
   //! Fixed point mask calculated as `fpScaleI - 1`.
   int fpMaskI;
 
   //! Full alpha (255, 65535, or 1.0) stored as `double`.
   double full_alpha_d;
-  //! Fixed point scale as double (either 256.0 or 65536.0).
+  //! Fixed point scale as double (either 256.0, 4096.0, or 65536.0).
   double fp_scale_d;
 
   //! \name Accessors

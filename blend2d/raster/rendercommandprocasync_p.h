@@ -115,11 +115,11 @@ public:
     return BL_SUCCESS;
   }
 
-  BL_INLINE void init_band(uint32_t band_id, uint32_t band_height, uint32_t fp_scale) noexcept {
+  BL_INLINE void init_band(uint32_t band_id, uint32_t band_height, uint32_t fp_shift) noexcept {
     _bandY0 = band_id * band_height;
     _bandY1 = _bandY0 + band_height;
-    _bandFixedY0 = _bandY0 * fp_scale;
-    _bandFixedY1 = _bandY1 * fp_scale;
+    _bandFixedY0 = _bandY0 << fp_shift;
+    _bandFixedY1 = _bandY1 << fp_shift;
   }
 
   //! \}
@@ -199,11 +199,13 @@ static CommandStatus fillBoxMaskA(ProcData& proc_data, const RenderCommand& comm
   return CommandStatus(box_i.y1 <= int(proc_data.bandY1()));
 }
 
-static CommandStatus fill_analytic(ProcData& proc_data, const RenderCommand& command, int32_t prevBandFy1, int32_t nextBandFy0) noexcept {
+template<typename FpInfo>
+static CommandStatus fill_analytic_t(ProcData& proc_data, const RenderCommand& command, int32_t prevBandFy1, int32_t nextBandFy0) noexcept {
   // Rasterizer options to use - do not change unless you are improving the existing rasterizers.
+  using Rasterizer = AnalyticRasterizer<FpInfo>;
   constexpr uint32_t kRasterizerOptions =
-    AnalyticRasterizer::kOptionBandOffset     |
-    AnalyticRasterizer::kOptionRecordMinXMaxX ;
+    Rasterizer::kOptionBandOffset     |
+    Rasterizer::kOptionRecordMinXMaxX ;
 
   WorkData& work_data = *proc_data.work_data();
   SlotData::Analytic& proc_state = proc_data.state_data_at(command._payload.analytic.state_slot_index).analytic;
@@ -282,7 +284,7 @@ static CommandStatus fill_analytic(ProcData& proc_data, const RenderCommand& com
                         cell_storage.bit_ptr_top, cell_storage.bit_stride,
                         cell_storage.cell_ptr_top, cell_storage.cell_stride);
 
-  AnalyticRasterizer ras;
+  Rasterizer ras;
   ras.init(cell_storage.bit_ptr_top, cell_storage.bit_stride,
            cell_storage.cell_ptr_top, cell_storage.cell_stride,
            bandY0, band_height);
@@ -309,7 +311,7 @@ AdvanceY:
 
     for (;;) {
 Rasterize:
-      if (ras.template rasterize<kRasterizerOptions | AnalyticRasterizer::kOptionBandingMode>()) {
+      if (ras.template rasterize<kRasterizerOptions | Rasterizer::kOptionBandingMode>()) {
         // The edge is fully rasterized.
 EdgeDone:
         const EdgePoint<int>* pts = current->cur;
@@ -421,6 +423,13 @@ SaveState:
   }
 
   return CommandStatus(!edges && !active);
+}
+
+static BL_INLINE CommandStatus fill_analytic(ProcData& proc_data, const RenderCommand& command, int32_t prevBandFy1, int32_t nextBandFy0) noexcept {
+  if (proc_data.work_data()->fp_shift() == Pipeline::A8Info::kShift)
+    return fill_analytic_t<Pipeline::A8Info>(proc_data, command, prevBandFy1, nextBandFy0);
+  else
+    return fill_analytic_t<Pipeline::F32Info>(proc_data, command, prevBandFy1, nextBandFy0);
 }
 
 static CommandStatus process_command(ProcData& proc_data, const RenderCommand& command, int32_t prevBandFy1, int32_t nextBandFy0) noexcept {

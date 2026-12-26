@@ -132,9 +132,9 @@ public:
   //! Destination image data.
   BLImageData dst_data;
 
-  //! Minimum safe coordinate for integral transformation (scaled by 256.0 or 65536.0).
+  //! Minimum safe coordinate for integral transformation (scaled by `fp_scale_d`).
   double fp_min_safe_coord_d;
-  //! Maximum safe coordinate for integral transformation (scaled by 256.0 or 65536.0).
+  //! Maximum safe coordinate for integral transformation (scaled by `fp_scale_d`).
   double fp_max_safe_coord_d;
 
   //! Pointers to essential transformations that can be applied to styles.

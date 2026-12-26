@@ -58,6 +58,15 @@ struct A8Info {
   };
 };
 
+//! Fixed point constants used to rasterize geometry of floating point targets, see \ref A8Info.
+struct F32Info {
+  enum : uint32_t {
+    kShift = 12,
+    kScale = 1 << kShift,
+    kMask = kScale - 1
+  };
+};
+
 //! Pipeline fill-type.
 //!
 //! A unique id describing how a mask of each composited pixel is calculated.
@@ -838,11 +847,12 @@ struct FillData {
     }
   }
 
-  //! Decomposes a box specified in 24.8 fixed point into mask commands used by floating point targets.
+  //! Decomposes a box specified in 20.12 fixed point into mask commands used by floating point targets.
   //!
-  //! Coverage of a pixel is an integer in [0, 65536] range, so each mask is only rounded once, when it's multiplied by
-  //! `alpha`. This means that masks of a scanline don't depend on bands the box was split into.
-  void init_box_u_f32_24x8(float alpha, int x0, int y0, int x1, int y1, BoxUToMaskData& mask_data) noexcept {
+  //! Coverage of a pixel is an integer in [0, 1 << 24] range, which is always representable by float, so each mask is only
+  //! rounded once, when it's multiplied by `alpha`. This means that masks of a scanline don't depend on bands the box was
+  //! split into.
+  void init_box_u_f32_20x12(float alpha, int x0, int y0, int x1, int y1, BoxUToMaskData& mask_data) noexcept {
     // The rendering engine should never pass out-of-range alpha.
     BL_ASSERT(alpha >= 0.0f && alpha <= 1.0f);
 
@@ -850,32 +860,36 @@ struct FillData {
     BL_ASSERT(x0 < x1);
     BL_ASSERT(y0 < y1);
 
-    uint32_t ax0 = uint32_t(x0) >> 8;
-    uint32_t ay0 = uint32_t(y0) >> 8;
-    uint32_t ax1 = uint32_t(x1 + 0xFF) >> 8;
-    uint32_t ay1 = uint32_t(y1 + 0xFF) >> 8;
+    constexpr uint32_t kShift = F32Info::kShift;
+    constexpr uint32_t kScale = F32Info::kScale;
+    constexpr uint32_t kMask = F32Info::kMask;
+
+    uint32_t ax0 = uint32_t(x0) >> kShift;
+    uint32_t ay0 = uint32_t(y0) >> kShift;
+    uint32_t ax1 = (uint32_t(x1) + kMask) >> kShift;
+    uint32_t ay1 = (uint32_t(y1) + kMask) >> kShift;
 
     uint32_t w = ax1 - ax0;
     uint32_t h = ay1 - ay0;
 
-    // Coverage of the first and last column and row, in 1/256 units. If there is only one it's described by the first.
-    uint32_t cx1 = (uint32_t(x1 - 1) & 0xFFu) + 1u;
-    uint32_t cy1 = (uint32_t(y1 - 1) & 0xFFu) + 1u;
-    uint32_t cx0 = (w == 1 ? cx1 : 256u) - (uint32_t(x0) & 0xFFu);
-    uint32_t cy0 = (h == 1 ? cy1 : 256u) - (uint32_t(y0) & 0xFFu);
+    // Coverage of the first and last column and row, in 1/kScale units. If there is only one it's described by the first.
+    uint32_t cx1 = (uint32_t(x1 - 1) & kMask) + 1u;
+    uint32_t cy1 = (uint32_t(y1 - 1) & kMask) + 1u;
+    uint32_t cx0 = (w == 1 ? cx1 : kScale) - (uint32_t(x0) & kMask);
+    uint32_t cy0 = (h == 1 ? cy1 : kScale) - (uint32_t(y0) & kMask);
 
     // Span of fully covered columns, can be empty.
-    uint32_t inner_x0 = ax0 + uint32_t(cx0 != 256u);
-    uint32_t inner_x1 = w == 1 ? ax1 : ax1 - uint32_t(cx1 != 256u);
+    uint32_t inner_x0 = ax0 + uint32_t(cx0 != kScale);
+    uint32_t inner_x1 = w == 1 ? ax1 : ax1 - uint32_t(cx1 != kScale);
 
     MaskCommand* mask_cmd = mask_data.mask_cmd;
-    float mask_scale = alpha * (1.0f / 65536.0f);
+    float mask_scale = alpha * (1.0f / float(kScale * kScale));
 
     auto add_scanlines = [&](uint32_t cy, uint32_t n) noexcept {
       if (ax0 < inner_x0)
         (mask_cmd++)->init_cmask_f32(ax0, inner_x0, float(cx0 * cy) * mask_scale);
       if (inner_x0 < inner_x1)
-        (mask_cmd++)->init_cmask_f32(inner_x0, inner_x1, float(256u * cy) * mask_scale);
+        (mask_cmd++)->init_cmask_f32(inner_x0, inner_x1, float(kScale * cy) * mask_scale);
       if (inner_x1 < ax1)
         (mask_cmd++)->init_cmask_f32(inner_x1, ax1, float(cx1 * cy) * mask_scale);
       (mask_cmd++)->init_repeat(n);
@@ -883,7 +897,7 @@ struct FillData {
 
     add_scanlines(cy0, 1);
     if (h > 2)
-      add_scanlines(256u, h - 2);
+      add_scanlines(kScale, h - 2);
     if (h > 1)
       add_scanlines(cy1, 1);
 

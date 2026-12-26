@@ -2844,8 +2844,10 @@ static BL_INLINE BLResult fill_clipped_box_f(BLRasterContextImpl* ctx_impl, Disp
 
 template<>
 BL_INLINE BLResult fill_clipped_box_f<kSync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept {
-  if (isBoxAligned24x8(box_u))
-    return fill_clipped_box_a<kSync>(ctx_impl, di, ds, BLBoxI(box_u.x0 >> 8, box_u.y0 >> 8, box_u.x1 >> 8, box_u.y1 >> 8));
+  const RenderTargetInfo& rti = ctx_impl->render_target_info;
+
+  if (is_fixed_box_aligned(box_u, rti.fpMaskI))
+    return fill_clipped_box_a<kSync>(ctx_impl, di, ds, BLBoxI(box_u.x0 >> rti.fpShiftI, box_u.y0 >> rti.fpShiftI, box_u.x1 >> rti.fpShiftI, box_u.y1 >> rti.fpShiftI));
   else
     return fill_clipped_box_u<kSync>(ctx_impl, di, ds, box_u);
 }
@@ -2857,9 +2859,11 @@ BL_INLINE BLResult fill_clipped_box_f<kAsync>(BLRasterContextImpl* ctx_impl, Dis
 
   uint8_t qy0 = uint8_t(box_u.y0 >> ctx_impl->command_quantization_shift_fp());
 
-  if (isBoxAligned24x8(box_u)) {
+  const RenderTargetInfo& rti = ctx_impl->render_target_info;
+
+  if (is_fixed_box_aligned(box_u, rti.fpMaskI)) {
     di.add_fill_type(Pipeline::FillType::kBoxA);
-    command->init_fill_box_a(BLBoxI(box_u.x0 >> 8, box_u.y0 >> 8, box_u.x1 >> 8, box_u.y1 >> 8));
+    command->init_fill_box_a(BLBoxI(box_u.x0 >> rti.fpShiftI, box_u.y0 >> rti.fpShiftI, box_u.x1 >> rti.fpShiftI, box_u.y1 >> rti.fpShiftI));
   }
   else {
     di.add_fill_type(Pipeline::FillType::kMask);
@@ -3790,7 +3794,7 @@ static BL_INLINE BLResult fill_unclipped_mask_d(BLRasterContextImpl* ctx_impl, D
       mask_rect.h = y1 - y0;
 
       // Pixel aligned fill with a pixel aligned mask.
-      if (isBoxAligned24x8(dst_box_u)) {
+      if (is_fixed_box_aligned(dst_box_u, ctx_impl->render_target_info.fpMaskI)) {
         return fill_clipped_box_masked_a<kRM>(ctx_impl, di, ds, BLBoxI(x0, y0, x1, y1), mask, BLPointI(mask_rect.x, mask_rect.y));
       }
 
@@ -4440,6 +4444,7 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   uint32_t band_height = calculate_band_height(format, size, options);
   uint32_t band_count = (uint32_t(size.h) + band_height - 1) >> IntOps::ctz(band_height);
   uint32_t command_quantization_shift = calculate_command_quantization_shift(band_height, band_count);
+  uint32_t fp_shift = uint32_t(render_target_info_by_component_type[target_component_type].fpShiftI);
 
   size_t zeroed_memory_size = calculate_zeroed_memory_size(uint32_t(size.w), band_height);
 
@@ -4454,7 +4459,7 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   // Not a real loop, just a scope we can escape early via 'break'.
   do {
     // Step 1: Initialize edge storage of the sync worker.
-    result = ctx_impl->sync_work_data.init_band_data(band_height, band_count, command_quantization_shift);
+    result = ctx_impl->sync_work_data.init_band_data(band_height, band_count, command_quantization_shift, fp_shift);
     if (result != BL_SUCCESS)
       break;
 

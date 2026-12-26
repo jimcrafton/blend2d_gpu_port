@@ -195,7 +195,9 @@ public:
 
 template<typename CompOp>
 struct FillAnalytic_F32 {
-  //! Full coverage of a pixel - cells hold twice the area in subpixels, which are `1 << A8Info::kShift` in each direction.
+  //! Full coverage of a pixel - cells have the same format as cells used by 8-bit pipelines, which means that they hold
+  //! twice the area in subpixels, which are `1 << A8Info::kShift` in each direction. The rasterizer uses more precise
+  //! coordinates if the target is floating point, but it rounds the area to this format.
   static constexpr uint32_t kFullCoverageShift = A8Info::kShift * 2u + 1u;
   static constexpr uint32_t kFullCoverage = 1u << kFullCoverageShift;
 

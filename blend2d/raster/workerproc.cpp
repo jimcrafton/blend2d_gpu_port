@@ -20,9 +20,6 @@
 namespace bl::RasterEngine {
 namespace WorkerProc {
 
-// TODO: [Rendering Context] HARDCODED.
-static const uint32_t fp_scale = 256;
-
 // bl::RasterEngine::WorkerProc - ProcessJobs
 // ==========================================
 
@@ -174,7 +171,7 @@ static void process_band(CommandProcAsync::ProcData& proc_data, uint32_t current
   WorkData* work_data = proc_data.work_data();
 
   // Initialize the `proc_data` with the current band.
-  proc_data.init_band(current_band_id, work_data->band_height(), fp_scale);
+  proc_data.init_band(current_band_id, work_data->band_height(), work_data->fp_shift());
 
   BLBitWord* bit_set_ptr = proc_data.pending_command_bit_set_data();
   BLBitWord* bitSetEndMinus1 = proc_data.pending_command_bit_set_end() - 1;

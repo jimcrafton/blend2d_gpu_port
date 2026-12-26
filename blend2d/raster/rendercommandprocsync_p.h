@@ -53,7 +53,7 @@ static BL_INLINE BLResult fill_box_u(WorkData& work_data, const Pipeline::Dispat
       return BL_SUCCESS;
   }
   else {
-    fill_data.init_box_u_f32_24x8(bl_bit_cast<float>(alpha), box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData);
+    fill_data.init_box_u_f32_20x12(bl_bit_cast<float>(alpha), box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData);
   }
 
   call_pipeline(work_data, dispatch_data, fill_data, fetch_data);
@@ -83,9 +83,11 @@ static BL_INLINE BLResult fill_box_masked_a(WorkData& work_data, const Pipeline:
   return BL_SUCCESS;
 }
 
-static BL_NOINLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const EdgeStorage<int>* edge_storage, BLFillRule fill_rule, const void* fetch_data) noexcept {
+template<typename FpInfo>
+static BL_NOINLINE BLResult fill_analytic_t(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const EdgeStorage<int>* edge_storage, BLFillRule fill_rule, const void* fetch_data) noexcept {
   // Rasterizer options to use - do not change unless you are improving the existing rasterizers.
-  constexpr uint32_t kRasterizerOptions = AnalyticRasterizer::kOptionBandOffset | AnalyticRasterizer::kOptionRecordMinXMaxX;
+  using Rasterizer = AnalyticRasterizer<FpInfo>;
+  constexpr uint32_t kRasterizerOptions = Rasterizer::kOptionBandOffset | Rasterizer::kOptionRecordMinXMaxX;
 
   // Can only be called if there is something to fill.
   BL_ASSERT(edge_storage != nullptr);
@@ -95,8 +97,8 @@ static BL_NOINLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::D
   uint32_t band_height = edge_storage->band_height();
   uint32_t band_height_mask = band_height - 1;
 
-  const uint32_t y_start = (uint32_t(edge_storage->bounding_box().y0)                          ) >> Pipeline::A8Info::kShift;
-  const uint32_t y_end   = (uint32_t(edge_storage->bounding_box().y1) + Pipeline::A8Info::kMask) >> Pipeline::A8Info::kShift;
+  const uint32_t y_start = (uint32_t(edge_storage->bounding_box().y0)                          ) >> FpInfo::kShift;
+  const uint32_t y_end   = (uint32_t(edge_storage->bounding_box().y1) + FpInfo::kMask) >> FpInfo::kShift;
 
   size_t required_width = IntOps::align_up(uint32_t(work_data.dst_size().w) + 1u + BL_PIPE_PIXELS_PER_ONE_BIT, BL_PIPE_PIXELS_PER_ONE_BIT);
   size_t required_height = band_height;
@@ -132,7 +134,7 @@ static BL_NOINLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::D
                         cell_storage.bit_ptr_top, cell_storage.bit_stride,
                         cell_storage.cell_ptr_top, cell_storage.cell_stride);
 
-  AnalyticRasterizer ras;
+  Rasterizer ras;
   ras.init(cell_storage.bit_ptr_top, cell_storage.bit_stride,
            cell_storage.cell_ptr_top, cell_storage.cell_stride,
            band_id * band_height, band_height);
@@ -155,7 +157,7 @@ static BL_NOINLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::D
 
       for (;;) {
 Rasterize:
-        if (ras.template rasterize<kRasterizerOptions | AnalyticRasterizer::kOptionBandingMode>()) {
+        if (ras.template rasterize<kRasterizerOptions | Rasterizer::kOptionBandingMode>()) {
           // The edge is fully rasterized.
           const EdgePoint<int>* pts = current->cur;
           while (pts != current->end) {
@@ -249,6 +251,13 @@ SaveState:
 
   work_zone->clear();
   return BL_SUCCESS;
+}
+
+static BL_INLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const EdgeStorage<int>* edge_storage, BLFillRule fill_rule, const void* fetch_data) noexcept {
+  if (work_data.fp_shift() == Pipeline::A8Info::kShift)
+    return fill_analytic_t<Pipeline::A8Info>(work_data, dispatch_data, alpha, edge_storage, fill_rule, fetch_data);
+  else
+    return fill_analytic_t<Pipeline::F32Info>(work_data, dispatch_data, alpha, edge_storage, fill_rule, fetch_data);
 }
 
 } // {CommandProcSync}

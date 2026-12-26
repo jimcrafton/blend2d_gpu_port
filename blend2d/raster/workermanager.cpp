@@ -106,7 +106,7 @@ BLResult WorkerManager::init(BLRasterContextImpl* ctx_impl, const BLContextCreat
       WorkerSynchronization* synchronization = &_synchronization;
       for (uint32_t i = 0; i < n; i++) {
         bl_call_ctor(*work_data_storage[i], ctx_impl, synchronization, i + 1);
-        work_data_storage[i]->init_band_data(ctx_impl->band_height(), ctx_impl->band_count(), ctx_impl->command_quantization_shift_aa());
+        work_data_storage[i]->init_band_data(ctx_impl->band_height(), ctx_impl->band_count(), ctx_impl->command_quantization_shift_aa(), ctx_impl->sync_work_data.fp_shift());
       }
     }
 

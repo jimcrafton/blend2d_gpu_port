@@ -32,8 +32,8 @@ const RenderTargetInfo render_target_info_by_component_type[RenderTargetInfo::kP
   ROW(kPixelComponentUInt8, 8, 255, 255),
   ROW(kPixelComponentUInt16, 16, 65535, 65535),
 
-  // The rasterizer always uses 8 fixed point bits, 0x3F800000 is a binary representation of 1.0f.
-  ROW(kPixelComponentFloat32, 8, 1.0, 0x3F800000u)
+  // NOTE: 0x3F800000 is a binary representation of 1.0f.
+  ROW(kPixelComponentFloat32, Pipeline::F32Info::kShift, 1.0, 0x3F800000u)
 
   #undef ROW
 };

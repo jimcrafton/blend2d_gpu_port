@@ -121,8 +121,8 @@ static double exact_coverage(const Polygon& polygon, int x, int y) {
   return std::abs(area) * 0.5;
 }
 
-// Calculates exact coverage of an arbitrary polygon by accumulating signed areas in double precision. The winding number
-// must be -1, 0, or 1 everywhere.
+// Calculates exact coverage of an arbitrary polygon by accumulating signed areas in double precision. If edges cross each
+// other the coverage of such pixel is not its real area, but it's what an analytic rasterizer is supposed to calculate.
 class ExactRasterizer {
 public:
   int _w, _h;
@@ -164,13 +164,16 @@ public:
     } while (x < x1);
   }
 
-  std::vector<double> finish() const {
+  std::vector<double> finish(BLFillRule fill_rule = BL_FILL_RULE_NON_ZERO) const {
     std::vector<double> out;
     for (int y = 0; y < _h; y++) {
       double cover = 0.0;
       for (int x = 0; x < _w; x++) {
         cover += _cells[size_t(y) * size_t(_w + 1) + size_t(x)];
-        out.push_back(std::min(std::abs(cover), 1.0));
+        double m = std::abs(cover);
+        if (fill_rule == BL_FILL_RULE_EVEN_ODD)
+          m = std::abs(m - 2.0 * std::floor(m * 0.5 + 0.5));
+        out.push_back(std::min(m, 1.0));
       }
     }
     return out;
@@ -447,8 +450,164 @@ static void test_triangle_coverage() {
   }
 
   printf("  pixels=%u mean=%.5f max=%.5f\n", unsigned(stats.count), stats.mean(), stats.max);
-  CHECK(stats.mean() <= 0.0020, "mean error is %.6f", stats.mean());
-  CHECK(stats.max <= 0.0100, "max error is %.6f", stats.max);
+  CHECK(stats.mean() <= 0.0002, "mean error is %.6f", stats.mean());
+  CHECK(stats.max <= 0.0010, "max error is %.6f", stats.max);
+}
+
+// Tests polygons having edges that cross each other. The 8-bit context is only measured to know how accurate it is, which
+// is important for tests that compare both contexts.
+static void test_polygon_coverage() {
+  printf("Testing coverage of self-intersecting polygons\n");
+
+  constexpr int kW = 200;
+  constexpr int kH = 120;
+  constexpr size_t kPointCount = 12;
+
+  BLRandom rnd(0x9876);
+  CoverageStats stats[2];
+
+  for (int n = 0; n < 600; n++) {
+    BLFillRule fill_rule = n & 1 ? BL_FILL_RULE_EVEN_ODD : BL_FILL_RULE_NON_ZERO;
+    ExactRasterizer reference(kW, kH);
+    BLPoint pts[kPointCount];
+
+    for (BLPoint& pt : pts) {
+      pt.x = rnd.next_double() * kW;
+      pt.y = rnd.next_double() * kH;
+    }
+    for (size_t i = 0; i < kPointCount; i++)
+      reference.add_line(pts[i], pts[(i + 1) % kPointCount]);
+    std::vector<double> exact = reference.finish(fill_rule);
+
+    for (int i = 0; i < 2; i++) {
+      BLContextCreateInfo create_info {};
+      create_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+
+      BLImage img = make_image(kW, kH, i ? BL_FORMAT_PRGB32 : BL_FORMAT_PRGB128F);
+      BLContext ctx(img, create_info);
+      CHECK_RESULT(ctx.set_fill_rule(fill_rule), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_polygon(pts, kPointCount, BLRgba32(0xFFFFFFFFu)), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      BLImageData data;
+      img.get_data(&data);
+
+      for (int y = 0; y < kH; y++) {
+        // All components of a pixel are the same.
+        const uint8_t* line = static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+        for (int x = 0; x < kW; x++) {
+          double e = exact[size_t(y * kW + x)];
+          double error = std::abs(e - (i ? double(line[x * 4]) / 255.0 : double(pixel_at(img, x, y).a)));
+          if ((e > 1e-9 && e < 1.0 - 1e-9) || error > 1e-9)
+            stats[i].add(error);
+        }
+      }
+    }
+  }
+
+  printf("  mean=%.5f max=%.5f (8-bit context mean=%.5f max=%.5f)\n", stats[0].mean(), stats[0].max, stats[1].mean(), stats[1].max);
+  CHECK(stats[0].mean() <= 0.0002, "mean error is %.6f", stats[0].mean());
+  CHECK(stats[0].max <= 0.0020, "max error is %.6f", stats[0].max);
+}
+
+// Tests that accumulated coverage doesn't overflow if a path covers the same area many times.
+static void test_winding_number() {
+  printf("Testing paths that have a high winding number\n");
+
+  for (int count : { 63, 64, 127, 128, 129, 255, 256, 1000, 4096 }) {
+    for (int mode = 0; mode < 3; mode++) {
+      BLPath path;
+      for (int i = 0; i < count; i++) {
+        path.move_to(2.25, 2.0);
+        path.line_to(40.0, 2.0);
+        path.line_to(40.0, 30.0);
+        path.line_to(2.25, 30.0);
+        path.close();
+      }
+
+      BLImage img = make_image(44, 32);
+      BLContextCreateInfo create_info {};
+      create_info.thread_count = mode == 2 ? 2 : 0;
+
+      BLContext ctx(img, create_info);
+      CHECK_RESULT(ctx.set_fill_rule(mode == 1 ? BL_FILL_RULE_EVEN_ODD : BL_FILL_RULE_NON_ZERO), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_path(path, BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      double e = mode == 1 ? double(count & 1) : 1.0;
+      CHECK_PIXEL(img,  1, 10, 0.0, 0.0, 0.0, 0.0, 0.0);
+      CHECK_PIXEL(img, 20, 10, e, e, e, e, 0.0);
+      CHECK_PIXEL(img, 39, 29, e, e, e, e, 0.0);
+      CHECK_PIXEL(img, 41, 10, 0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+  }
+
+  // Polygons that cancel each other out must leave nothing behind, even if their area has to be rounded.
+  BLRandom rnd(0x2468);
+  for (int n = 0; n < 200; n++) {
+    BLPoint pts[2][7];
+    for (size_t i = 0; i < 7; i++) {
+      pts[0][i].x = rnd.next_double() * 100.0;
+      pts[0][i].y = rnd.next_double() * 80.0;
+      pts[1][6 - i] = pts[0][i];
+    }
+
+    BLPath path;
+    CHECK_RESULT(path.add_polygon(pts[0], 7), BL_SUCCESS);
+    CHECK_RESULT(path.add_polygon(pts[1], 7), BL_SUCCESS);
+
+    BLImage img = make_image(100, 80);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.fill_path(path, BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    CHECK(img.equals(make_image(100, 80)), "n=%d", n);
+  }
+}
+
+// Tests coordinates close to the maximum size of an image, which have the greatest fixed point representation.
+static void test_large_targets() {
+  printf("Testing coverage of large targets\n");
+
+  constexpr int kLarge = 65535;
+  constexpr int kSmall = 9;
+
+  for (int vertical = 0; vertical < 2; vertical++) {
+    for (uint32_t thread_count = 0; thread_count <= 2; thread_count += 2) {
+      BLContextCreateInfo create_info {};
+      create_info.thread_count = thread_count;
+
+      BLImage img = vertical ? make_image(kSmall, kLarge) : make_image(kLarge, kSmall);
+      BLContext ctx(img, create_info);
+
+      auto point = [&](double a, double b) { return vertical ? BLPoint(b, a) : BLPoint(a, b); };
+
+      // The first triangle spans the whole target, others are small, and there is a fractional rectangle at the end.
+      Polygon triangles[3] = {
+        { point(0.3, 0.4), point(65534.7, 1.3), point(70.1, 2.9) },
+        { point(65500.3, 3.2), point(65534.9, 5.1), point(65510.2, 5.9) },
+        { point(65529.1, 6.1), point(65534.3, 6.4), point(65531.7, 8.8) }
+      };
+      for (const Polygon& triangle : triangles)
+        CHECK_RESULT(ctx.fill_polygon(triangle.data(), triangle.size(), BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+      BLPoint r0 = point(65520.25, 6.5), r1 = point(65525.5, 8.125);
+      CHECK_RESULT(ctx.fill_rect(BLRect(r0.x, r0.y, r1.x - r0.x, r1.y - r0.y), BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      double max_error = 0.0;
+      Polygon rect { r0, BLPoint(r1.x, r0.y), r1, BLPoint(r0.x, r1.y) };
+      for (int a = 0; a < kLarge; a += a == 200 ? 65200 : 1) {
+        for (int b = 0; b < kSmall; b++) {
+          int x = vertical ? b : a;
+          int y = vertical ? a : b;
+          double transparent = 1.0 - exact_coverage(rect, x, y);
+          for (const Polygon& triangle : triangles)
+            transparent *= 1.0 - exact_coverage(triangle, x, y);
+          max_error = std::max(max_error, std::abs(1.0 - transparent - double(pixel_at(img, x, y).a)));
+        }
+      }
+      CHECK(max_error <= 0.001, "vertical=%d threads=%u error=%g", vertical, thread_count, max_error);
+    }
+  }
 }
 
 // Tests filled and stroked cubic curves. The reference stroke is calculated by offsetting points of the curve in the
@@ -497,8 +656,8 @@ static void test_curve_coverage() {
 
   struct TestCase { const char* name; int op; double scale; double tolerance; double max_error; };
   static const TestCase test_cases[] = {
-    { "fill   default"         , 0,  1.0, 0.0   , 0.0200 },
-    { "fill   tolerance=0.0005", 0,  1.0, 0.0005, 0.0100 },
+    { "fill   default"         , 0,  1.0, 0.0   , 0.0120 },
+    { "fill   tolerance=0.0005", 0,  1.0, 0.0005, 0.0010 },
     { "stroke default"         , 1,  1.0, 0.0   , 0.0500 },
     { "stroke default scale=10", 1, 10.0, 0.0   , 0.0800 }
   };
@@ -590,12 +749,14 @@ static void test_approximation_options() {
 static void test_exact_coverage() {
   printf("Testing coverage that is exactly representable\n");
 
-  // All coordinates are multiplies of 1/256, so the rasterizer doesn't round anything.
-  static const double widths[] = { 1.0 / 256.0, 2.0 / 256.0, 0.25, 0.5, 255.0 / 256.0 };
+  // All coordinates are multiplies of 1/4096, so the rasterizer doesn't round them. Area is exact as well if coordinates
+  // are multiplies of 1/256, otherwise it can be rounded to a multiply of 1/131072.
+  static const double widths[] = { 1.0 / 256.0, 2.0 / 256.0, 0.25, 0.5, 255.0 / 256.0, 1.0 / 4096.0, 77.0 / 4096.0, 4095.0 / 4096.0 };
   const BLFillRule rules[] = { BL_FILL_RULE_NON_ZERO, BL_FILL_RULE_EVEN_ODD };
 
   for (BLFillRule rule : rules) {
     for (double cw : widths) {
+      double epsilon = cw * 256.0 == std::floor(cw * 256.0) ? 0.0 : 1.0 / 131072.0;
       BLImage img = make_image(150, 4);
       BLContext ctx(img);
       CHECK_RESULT(ctx.clear_all(), BL_SUCCESS);
@@ -616,7 +777,7 @@ static void test_exact_coverage() {
         for (int x = 0; x < 150; x++) {
           double cx = x < 10 || x > 140 ? 0.0 : x == 10 || x == 140 ? cw : 1.0;
           double e = cx * cy;
-          CHECK_PIXEL(img, x, y, e, e, e, e, 0.0);
+          CHECK_PIXEL(img, x, y, e, e, e, e, epsilon);
         }
       }
     }
@@ -658,27 +819,30 @@ static void test_fractional_rects() {
 
   constexpr int kW = 150;
   constexpr int kH = 20;
+  constexpr int kScale = 4096;
   static const double alphas[] = { 1.0, 0.7, 1.0 / 512.0 };
 
   BLRandom rnd(0x4321);
   const BLRgba color(4.0f, 0.5f, -0.25f, 1.0f);
 
   for (int n = 0; n < 1500; n++) {
-    // Small rectangles are important, because edges can share the same pixel. Coordinates are multiplies of 1/256.
-    int max_w = n % 3 == 0 ? 512 : kW * 256;
-    int max_h = n % 5 <= 1 ? 512 : kH * 256;
-    int x0 = int(rnd.next_uint32() % unsigned(kW * 256 - 1));
-    int y0 = int(rnd.next_uint32() % unsigned(kH * 256 - 1));
-    int x1 = std::min(x0 + 1 + int(rnd.next_uint32() % unsigned(max_w)), kW * 256);
-    int y1 = std::min(y0 + 1 + int(rnd.next_uint32() % unsigned(max_h)), kH * 256);
+    // Small rectangles are important, because edges can share the same pixel. Coordinates are multiplies of 1/4096.
+    int max_w = n % 3 == 0 ? kScale * 2 : kW * kScale;
+    int max_h = n % 5 <= 1 ? kScale * 2 : kH * kScale;
+    int x0 = int(rnd.next_uint32() % unsigned(kW * kScale - 1));
+    int y0 = int(rnd.next_uint32() % unsigned(kH * kScale - 1));
+    int x1 = std::min(x0 + 1 + int(rnd.next_uint32() % unsigned(max_w)), kW * kScale);
+    int y1 = std::min(y0 + 1 + int(rnd.next_uint32() % unsigned(max_h)), kH * kScale);
 
     // Only some edges are fractional.
-    if (n & 0x10) x0 &= ~0xFF;
-    if (n & 0x20) x1 = (x1 + 0xFF) & ~0xFF;
-    if (n & 0x40) y0 &= ~0xFF;
-    if (n & 0x80) y1 = (y1 + 0xFF) & ~0xFF;
+    if (n & 0x10) x0 &= ~(kScale - 1);
+    if (n & 0x20) x1 = (x1 + kScale - 1) & ~(kScale - 1);
+    if (n & 0x40) y0 &= ~(kScale - 1);
+    if (n & 0x80) y1 = (y1 + kScale - 1) & ~(kScale - 1);
 
-    BLRect rect(x0 / 256.0, y0 / 256.0, (x1 - x0) / 256.0, (y1 - y0) / 256.0);
+    double rx0 = double(x0) / kScale, rx1 = double(x1) / kScale;
+    double ry0 = double(y0) / kScale, ry1 = double(y1) / kScale;
+    BLRect rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
     double alpha = alphas[n % 3];
     bool src_copy = (n & 4) != 0;
 
@@ -700,9 +864,9 @@ static void test_fractional_rects() {
 
     double max_error = 0.0;
     for (int y = 0; y < kH; y++) {
-      double cy = std::max(std::min(y + 1.0, y1 / 256.0) - std::max(double(y), y0 / 256.0), 0.0);
+      double cy = std::max(std::min(y + 1.0, ry1) - std::max(double(y), ry0), 0.0);
       for (int x = 0; x < kW; x++) {
-        double cx = std::max(std::min(x + 1.0, x1 / 256.0) - std::max(double(x), x0 / 256.0), 0.0);
+        double cx = std::max(std::min(x + 1.0, rx1) - std::max(double(x), rx0), 0.0);
         double m = cx * cy * alpha;
         Pixel p = pixel_at(img, x, y);
 
@@ -1033,7 +1197,7 @@ static void test_image_subpixel_translation() {
   BLImage src = make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 5);
   BLRectI area(0, 0, kSize, kSize);
 
-  // Translation that is smaller than the precision of the rasterizer (1/256) must not be ignored.
+  // Translation that is smaller than the precision of the rasterizer (1/4096) must not be ignored.
   static const double offsets[] = { 0.001, 0.003, 0.5, 0.999, -0.001, 1e-5 };
   for (double offset : offsets) {
     BLImage img = make_image(kSize, kSize);
@@ -2422,7 +2586,8 @@ static BLImage render_scene(BLFormat format, int w, int h, uint64_t seed, BLFont
 
     case 2: {
       BLPath path;
-      path.move_to(x(), y());
+      double sx = x(), sy = y();
+      path.move_to(sx, sy);
       for (int i = 0; i < 6; i++) {
         double x0 = x(), y0 = y(), x1 = x(), y1 = y(), x2 = x(), y2 = y();
         path.cubic_to(x0, y0, x1, y1, x2, y2);
@@ -2489,11 +2654,12 @@ static void test_cross_check() {
 
   BLImage mask = make_a8_mask(150, 130, 0x2222);
 
-  // NOTE: The 8-bit context truncates coverage twice (when it's calculated and when it's multiplied by alpha) and rounds
-  // colors multiple times. In very rare cases these errors add up to more than 2.5 levels - for example the component that
-  // differs by 3 (seed=2144) should be 90.56, but it's 88 in the 8-bit context. So a difference of 3 is only tolerated if
-  // it's exceptional. If there are more of them, verify which context is wrong first.
-  constexpr size_t kMaxExceptionalCount = 4;
+  // NOTE: The 8-bit context truncates coordinates to 1/256 of a pixel, so its coverage alone can be wrong by 4 levels (see
+  // `test_polygon_coverage()`). In addition, it truncates coverage twice (when it's calculated and when it's multiplied by
+  // alpha) and rounds colors multiple times. So a difference of 3 or more is tolerated if it's exceptional. If there are
+  // more of them, verify which context is wrong first.
+  constexpr int kMaxDiff = 5;
+  constexpr size_t kMaxExceptionalCount = 1000;
   int max_diff = 0;
   size_t histogram[4] {};
 
@@ -2522,10 +2688,10 @@ static void test_cross_check() {
     }
 
     max_diff = std::max(max_diff, scene_diff);
-    CHECK(scene_diff <= 3, "seed=%u size=%dx%d differs by %d", seed, w, h, scene_diff);
+    CHECK(scene_diff <= kMaxDiff, "seed=%u size=%dx%d differs by %d", seed, w, h, scene_diff);
   }
 
-  CHECK(histogram[3] <= kMaxExceptionalCount, "%zu components differ by 3", histogram[3]);
+  CHECK(histogram[3] <= kMaxExceptionalCount, "%zu components differ by 3 or more", histogram[3]);
   printf("  max=%d, components that differ by 0: %zu, 1: %zu, 2: %zu, more: %zu\n", max_diff, histogram[0], histogram[1], histogram[2], histogram[3]);
 }
 
@@ -2657,6 +2823,9 @@ static int run() {
   test_masks();
   test_threads();
   test_triangle_coverage();
+  test_polygon_coverage();
+  test_winding_number();
+  test_large_targets();
   test_curve_coverage();
   test_approximation_options();
   test_cross_check();

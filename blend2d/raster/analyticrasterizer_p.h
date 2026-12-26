@@ -160,6 +160,12 @@ struct AnalyticActiveEdge {
 //! Since the rasterizer requires dense cell buffer and expects this buffer to be zero initialized, the compositor
 //! should zero all cells and bits it processes so the buffer is ready for another rasterization. Blend2D does this
 //! implicitly, so this is just a note for anyone wondering how this works.
+//!
+//! \tparam FpInfo Fixed point format of coordinates - \ref Pipeline::A8Info or \ref Pipeline::F32Info. The format of cells
+//! is always the same, so if coordinates are more precise than \ref Pipeline::A8Info the area is rounded before it's added
+//! to a cell. This makes the maximum winding number independent of `FpInfo`. Cover is never rounded, so rounding errors
+//! don't propagate to other cells.
+template<typename FpInfo>
 struct AnalyticRasterizer : public AnalyticState {
   // Compile-time dispatched features the rasterizer supports.
   enum Options : uint32_t {
@@ -195,7 +201,13 @@ struct AnalyticRasterizer : public AnalyticState {
   //! Recorded maximum X, only updated when `kOptionRecordMinXMaxX` is set.
   uint32_t _cellMaxX;
 
-  typedef Pipeline::A8Info A8Info;
+  //! Fixed point format of coordinates (the name is historical, it's not \ref Pipeline::A8Info if the target is float).
+  typedef FpInfo A8Info;
+
+  //! Shift that converts cover to cells.
+  static inline constexpr uint32_t kCellCoverShift = uint32_t(Pipeline::A8Info::kShift) * 2u + 1u - uint32_t(FpInfo::kShift);
+  //! Shift that converts area to cells.
+  static inline constexpr uint32_t kCellAreaShift = (uint32_t(FpInfo::kShift) - uint32_t(Pipeline::A8Info::kShift)) * 2u;
 
   //! \name Initialization
   //! \{
@@ -666,14 +678,14 @@ VertRightToLeftSingleFirstOrLast:
               bit_ptr = PtrOps::offset(bit_ptr, bit_stride<OPTIONS>());
 
               cov1 = apply_sign_mask(uint32_t(_yDlt));
-              area = cov1 * area;
+              area = cell_area(cov1 * area);
               cell_add(cell_ptr, _ex0 + 2, area);
 
               cov0 = full_cover - cov1;
-              cov1 = IntOps::shl(cov1, 9) - area;
-              area = cov0 * (uint32_t(_fx0) + A8Info::kScale);
+              cov1 = cell_cover(cov1) - area;
+              area = cell_area(cov0 * (uint32_t(_fx0) + A8Info::kScale));
 
-              cov0 = IntOps::shl(cov0, 9) - area;
+              cov0 = cell_cover(cov0) - area;
               cov1 = cov1 + area;
 
               cell_add(cell_ptr, _ex0 + 0, cov0);
@@ -817,16 +829,16 @@ VertRightToLeftSingleInLoop:
               _yDlt &= A8Info::kMask;
 
               cov0 = apply_sign_mask(uint32_t(_yDlt));
-              cov1 = cov0 * (area + A8Info::kScale);
+              cov1 = cell_area(cov0 * (area + A8Info::kScale));
 
-              cov0 = IntOps::shl(cov0, 9) - cov1;
+              cov0 = cell_cover(cov0) - cov1;
               cell_add(cell_ptr, _ex0 + 0, cov0);
               _ex0++;
 
               cov0 = apply_sign_mask(A8Info::kScale - uint32_t(_yDlt));
-              area = cov0 * uint32_t(_fx0);
+              area = cell_area(cov0 * uint32_t(_fx0));
 
-              cov0 = IntOps::shl(cov0, 9) - area + cov1;
+              cov0 = cell_cover(cov0) - area + cov1;
               cell_add(cell_ptr, _ex0 + 0, cov0);
               cell_add(cell_ptr, _ex0 + 1, area);
               cell_ptr = PtrOps::offset(cell_ptr, cell_stride());
@@ -1191,6 +1203,22 @@ HorzLeftToRightInside:
     return AnalyticUtils::apply_sign_mask(cover, _sign_mask);
   }
 
+  //! Converts a signed `cover` to the format used by cells.
+  static BL_INLINE uint32_t cell_cover(uint32_t cover) noexcept { return IntOps::shl(cover, kCellCoverShift); }
+
+  //! Converts a signed `area` to the format used by cells.
+  //!
+  //! Halves are rounded away from zero, so areas that only differ by a sign always cancel each other out.
+  static BL_INLINE uint32_t cell_area(uint32_t area) noexcept {
+    if constexpr (kCellAreaShift == 0u) {
+      return area;
+    }
+    else {
+      constexpr uint32_t kHalf = (1u << kCellAreaShift) >> 1u;
+      return IntOps::sar(area + kHalf + IntOps::sar(area, 31u), kCellAreaShift);
+    }
+  }
+
   template<typename X>
   BL_INLINE void cell_add(uint32_t* cell_ptr, X x, uint32_t value) const noexcept {
     BL_ASSERT(x >= 0);
@@ -1205,7 +1233,8 @@ HorzLeftToRightInside:
 
     using U = std::make_unsigned_t<X>;
 
-    cell_ptr[size_t(U(x)) + 0] += IntOps::shl(cover, 9) - area;
+    area = cell_area(area);
+    cell_ptr[size_t(U(x)) + 0] += cell_cover(cover) - area;
     cell_ptr[size_t(U(x)) + 1] += area;
   }
 

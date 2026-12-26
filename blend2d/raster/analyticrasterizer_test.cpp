@@ -31,18 +31,20 @@ static bool check_rasterizer_state(const AnalyticState& a, const AnalyticState& 
          a._savedFy1 == b._savedFy1;
 }
 
-UNIT(analytic_rasterizer, BL_TEST_GROUP_RENDERING_UTILITIES) {
+template<typename FpInfo>
+static void test_analytic_rasterizer() noexcept {
   int w = 1000;
   int h = 1000;
 
-  typedef Pipeline::A8Info A8Info;
+  typedef FpInfo A8Info;
+  typedef AnalyticRasterizer<FpInfo> Rasterizer;
 
   uint32_t max_band_height = 64;
   uint32_t edge_count = BrokenAPI::has_arg("--quick") ? 5000 : 100000;
 
   for (uint32_t band_height_shift = 0; band_height_shift < IntOps::ctz(max_band_height); band_height_shift++) {
     uint32_t band_height = 1 << band_height_shift;
-    INFO("Testing advanceToY() correctness [band_height=%u]", band_height);
+    INFO("Testing advanceToY() correctness [fp_shift=%u band_height=%u]", uint32_t(FpInfo::kShift), band_height);
 
     // TODO: Wrap this logic into something, now it's duplicated 3x.
     size_t required_width = IntOps::align_up(uint32_t(w) + 1u + BL_PIPE_PIXELS_PER_ONE_BIT, BL_PIPE_PIXELS_PER_ONE_BIT);
@@ -89,8 +91,8 @@ UNIT(analytic_rasterizer, BL_TEST_GROUP_RENDERING_UTILITIES) {
       uint32_t bandY0 = uint32_t(y0 >> A8Info::kShift);
       uint32_t bandY1 = bandY0 + band_height;
 
-      AnalyticRasterizer a;
-      AnalyticRasterizer b;
+      Rasterizer a;
+      Rasterizer b;
 
       // We don't really care of the cell storage here, can be the same...
       a.init(cell_storage.bit_ptr_top, cell_storage.bit_stride,
@@ -116,8 +118,8 @@ UNIT(analytic_rasterizer, BL_TEST_GROUP_RENDERING_UTILITIES) {
       EXPECT_TRUE(b_prepared);
 
       constexpr uint32_t kRasterizerOptions =
-        AnalyticRasterizer::kOptionBandOffset |
-        AnalyticRasterizer::kOptionBandingMode;
+        Rasterizer::kOptionBandOffset |
+        Rasterizer::kOptionBandingMode;
 
       uint32_t iteration = 0;
       for (;;) {
@@ -155,6 +157,11 @@ UNIT(analytic_rasterizer, BL_TEST_GROUP_RENDERING_UTILITIES) {
 
     free(buffer);
   }
+}
+
+UNIT(analytic_rasterizer, BL_TEST_GROUP_RENDERING_UTILITIES) {
+  test_analytic_rasterizer<Pipeline::A8Info>();
+  test_analytic_rasterizer<Pipeline::F32Info>();
 }
 
 } // {bl::RasterEngine}

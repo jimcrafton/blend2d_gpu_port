@@ -21,9 +21,10 @@ namespace bl::RasterEngine {
 // The purpose of this file is to share as much as possible between both sync and async implementations.
 
 // TODO: [Rendering Context] SIMD idea: shift left by 24 and check whether all bytes are zero.
-static BL_INLINE bool isBoxAligned24x8(const BLBoxI& box) noexcept {
+//! Tests whether a fixed point `box` is aligned to pixels, `fp_mask` selects the fraction.
+static BL_INLINE bool is_fixed_box_aligned(const BLBoxI& box, int fp_mask) noexcept {
   if (BL_TARGET_ARCH_BITS < 64) {
-    return ((box.x0 | box.y0 | box.x1 | box.y1) & 0xFF) == 0;
+    return ((box.x0 | box.y0 | box.x1 | box.y1) & fp_mask) == 0;
   }
   else {
     // Compilers like this one more than the previous code in 64-bit mode.
@@ -33,7 +34,7 @@ static BL_INLINE bool isBoxAligned24x8(const BLBoxI& box) noexcept {
     memcpy(&a, &box.x0, sizeof(uint64_t));
     memcpy(&b, &box.x1, sizeof(uint64_t));
 
-    return ((a | b) & 0x000000FF000000FF) == 0;
+    return ((a | b) & (uint64_t(uint32_t(fp_mask)) * 0x0000000100000001u)) == 0;
   }
 }
 

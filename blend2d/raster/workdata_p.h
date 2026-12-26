@@ -49,8 +49,10 @@ public:
   uint8_t _commandQuantizationShiftAA;
   //! Quantization shift of vertical coordinates - used to store quantized coordinates in command queue (fractional coordinates).
   uint8_t _command_quantization_shift_fp;
+  //! Fixed point shift used by the target, see \ref RenderTargetInfo::fpShiftI.
+  uint8_t _fp_shift {};
   //! Reserved.
-  uint8_t reserved[2] {};
+  uint8_t reserved[1] {};
   //! Id of the worker that uses this WorkData.
   uint32_t _worker_id {};
   //! Band height.
@@ -88,14 +90,16 @@ public:
     ctx_data.pixel_origin = pixel_origin;
   }
 
-  BLResult init_band_data(uint32_t band_height, uint32_t band_count, uint32_t command_quantization_shift) noexcept;
+  BLResult init_band_data(uint32_t band_height, uint32_t band_count, uint32_t command_quantization_shift, uint32_t fp_shift) noexcept;
 
   BL_INLINE_NODEBUG bool is_sync() const noexcept { return _worker_id == kSyncWorkerId; }
   BL_INLINE_NODEBUG const BLSizeI& dst_size() const noexcept { return ctx_data.dst.size; }
   BL_INLINE_NODEBUG uint32_t worker_id() const noexcept { return _worker_id; }
   BL_INLINE_NODEBUG uint32_t band_height() const noexcept { return _band_height; }
-  BL_INLINE_NODEBUG uint32_t band_height_fixed() const noexcept { return _band_height << 8; }
+  BL_INLINE_NODEBUG uint32_t band_height_fixed() const noexcept { return _band_height << _fp_shift; }
   BL_INLINE_NODEBUG uint32_t band_count() const noexcept { return edge_storage.band_count(); }
+
+  BL_INLINE_NODEBUG uint32_t fp_shift() const noexcept { return _fp_shift; }
 
   BL_INLINE_NODEBUG uint32_t command_quantization_shift_aa() const noexcept { return _commandQuantizationShiftAA; }
   BL_INLINE_NODEBUG uint32_t command_quantization_shift_fp() const noexcept { return _command_quantization_shift_fp; }

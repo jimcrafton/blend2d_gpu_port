@@ -20,6 +20,7 @@ WorkData::WorkData(BLRasterContextImpl* ctx_impl, WorkerSynchronization* synchro
     clip_mode(BL_CLIP_MODE_ALIGNED_RECT),
     _commandQuantizationShiftAA(0),
     _command_quantization_shift_fp(0),
+    _fp_shift(0),
     reserved{},
     _worker_id(worker_id),
     _band_height(0),
@@ -38,11 +39,11 @@ WorkData::~WorkData() noexcept {
 // bl::RasterEngine::WorkData - Initialization
 // ===========================================
 
-BLResult WorkData::init_band_data(uint32_t band_height, uint32_t band_count, uint32_t command_quantization_shift) noexcept {
+BLResult WorkData::init_band_data(uint32_t band_height, uint32_t band_count, uint32_t command_quantization_shift, uint32_t fp_shift) noexcept {
   // Can only happen if the storage was already allocated.
   if (band_count <= edge_storage.band_capacity()) {
     _band_height = band_height;
-    edge_storage.init_data(edge_storage.band_edges(), band_count, edge_storage.band_capacity(), band_height);
+    edge_storage.init_data(edge_storage.band_edges(), band_count, edge_storage.band_capacity(), band_height, fp_shift);
   }
   else {
     size_t allocated_size = 0;
@@ -60,11 +61,12 @@ BLResult WorkData::init_band_data(uint32_t band_height, uint32_t band_count, uin
 
     uint32_t band_capacity = uint32_t(allocated_size / kEdgeListSize);
     _band_height = band_height;
-    edge_storage.init_data(edges, band_count, band_capacity, band_height);
+    edge_storage.init_data(edges, band_count, band_capacity, band_height, fp_shift);
   }
 
   _commandQuantizationShiftAA = uint8_t(command_quantization_shift);
-  _command_quantization_shift_fp = uint8_t(command_quantization_shift + 8);
+  _command_quantization_shift_fp = uint8_t(command_quantization_shift + fp_shift);
+  _fp_shift = uint8_t(fp_shift);
 
   return BL_SUCCESS;
 }
