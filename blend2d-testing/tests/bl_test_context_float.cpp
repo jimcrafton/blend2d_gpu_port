@@ -1248,6 +1248,505 @@ static void test_image_coverage() {
   }
 }
 
+// Float Tests - Gradients
+// =======================
+
+static constexpr double kPI = 3.14159265358979323846;
+
+static BLGradientStop make_stop(double offset, double r, double g, double b, double a) {
+  auto cvt = [](double v) { return uint32_t(v * 65535.0 + 0.5); };
+  return BLGradientStop(offset, BLRgba64(cvt(r), cvt(g), cvt(b), cvt(a)));
+}
+
+// Creates a random gradient of the given type that is visible in an image of size [w, h].
+static BLGradient make_random_gradient(BLRandom& rnd, BLGradientType type, BLExtendMode extend_mode, int w, int h) {
+  auto rand = [&](double lo, double hi) { return lo + rnd.next_double() * (hi - lo); };
+
+  BLGradient gradient;
+  double x0 = rand(0.0, w);
+  double y0 = rand(0.0, h);
+
+  switch (type) {
+    case BL_GRADIENT_TYPE_LINEAR:
+      gradient.create(BLLinearGradientValues(x0, y0, rand(0.0, w), rand(0.0, h)), extend_mode);
+      break;
+
+    case BL_GRADIENT_TYPE_RADIAL: {
+      // The focal point can be outside of the outer circle and the focal circle can be greater than the outer one.
+      double r0 = rand(1.0, h);
+      double angle = rand(0.0, 7.0);
+      double distance = rand(0.0, 1.3) * r0;
+      double r1 = rnd.next_uint32() & 1u ? 0.0 : rand(0.0, 1.3) * r0;
+      gradient.create(BLRadialGradientValues(x0, y0, x0 + std::cos(angle) * distance, y0 + std::sin(angle) * distance, r0, r1), extend_mode);
+      break;
+    }
+
+    default:
+      gradient.create(BLConicGradientValues(x0, y0, rand(-10.0, 10.0), rnd.next_uint32() & 1u ? 1.0 : rand(0.2, 5.0)), extend_mode);
+      break;
+  }
+
+  // Every third stop has the same offset as the previous one, some gradients neither start at 0 nor end at 1.
+  size_t count = 1u + rnd.next_uint32() % 7u;
+  bool opaque = (rnd.next_uint32() & 1u) != 0;
+  double offset = rnd.next_uint32() & 1u ? 0.0 : rand(0.0, 0.3);
+  for (size_t i = 0; i < count; i++) {
+    BLGradientStop stop = make_stop(offset, rnd.next_double(), rnd.next_double(), rnd.next_double(), opaque ? 1.0 : rnd.next_double());
+    CHECK_RESULT(gradient.add_stop(stop.offset, stop.rgba), BL_SUCCESS);
+    if (i % 3 != 1)
+      offset = std::min(offset + rand(0.05, 0.5), 1.0);
+  }
+  return gradient;
+}
+
+// Returns a premultiplied color of a gradient at `t` after an extend mode is applied.
+static void expected_gradient_color(double out[4], const BLGradient& gradient, double t, BLExtendMode extend_mode) {
+  if (extend_mode == BL_EXTEND_MODE_REPEAT)
+    t -= std::floor(t);
+  else if (extend_mode == BL_EXTEND_MODE_REFLECT)
+    t = std::abs(t - 2.0 * std::floor(t / 2.0 + 0.5));
+
+  const BLGradientStop* stops = gradient.stops();
+  size_t count = gradient.size();
+
+  BLRgba64 a = stops[0].rgba;
+  BLRgba64 b = a;
+  double w = 0.0;
+
+  for (size_t i = 0; i < count; i++) {
+    if (t < stops[i].offset) {
+      if (i) {
+        b = stops[i].rgba;
+        w = (t - stops[i - 1].offset) / (stops[i].offset - stops[i - 1].offset);
+      }
+      break;
+    }
+    a = stops[i].rgba;
+    b = a;
+  }
+
+  auto mix = [&](uint32_t x, uint32_t y) { return (double(x) * (1.0 - w) + double(y) * w) / 65535.0; };
+  out[3] = mix(a.a(), b.a());
+  out[0] = mix(a.r(), b.r()) * out[3];
+  out[1] = mix(a.g(), b.g()) * out[3];
+  out[2] = mix(a.b(), b.b()) * out[3];
+}
+
+// Returns an offset of a gradient at [x, y] in user space.
+static double expected_gradient_offset(const BLGradient& gradient, double x, double y) {
+  switch (gradient.type()) {
+    case BL_GRADIENT_TYPE_LINEAR: {
+      BLLinearGradientValues v = gradient.linear();
+      double dx = v.x1 - v.x0;
+      double dy = v.y1 - v.y0;
+      return ((x - v.x0) * dx + (y - v.y0) * dy) / (dx * dx + dy * dy);
+    }
+
+    case BL_GRADIENT_TYPE_RADIAL: {
+      // Solve |p - (focal + t * (center - focal))| = r1 + t * (r0 - r1).
+      BLRadialGradientValues v = gradient.radial();
+      double qx = x - v.x1, qy = y - v.y1;
+      double dx = v.x0 - v.x1, dy = v.y0 - v.y1, dr = v.r0 - v.r1;
+
+      double qa = dx * dx + dy * dy - dr * dr;
+      double qb = -2.0 * (qx * dx + qy * dy + v.r1 * dr);
+      double qc = qx * qx + qy * qy - v.r1 * v.r1;
+      double s = std::sqrt(std::abs(qb * qb - 4.0 * qa * qc));
+
+      double t0 = (-qb - s) / (2.0 * qa);
+      double t1 = (-qb + s) / (2.0 * qa);
+      double lo = std::min(t0, t1);
+      double hi = std::max(t0, t1);
+      return v.r1 + hi * dr < 0.0 && v.r1 + lo * dr >= 0.0 ? lo : hi;
+    }
+
+    default: {
+      BLConicGradientValues v = gradient.conic();
+      double t = (std::atan2(y - v.y0, x - v.x0) - v.angle) / (2.0 * kPI);
+      return (t - std::floor(t)) * v.repeat;
+    }
+  }
+}
+
+static void test_gradient_ramp() {
+  printf("Testing precision of gradients\n");
+
+  constexpr int kW = 4096;
+  BLImage img = make_image(kW, 1);
+  BLGradient gradient(BLLinearGradientValues(0.0, 0.0, kW, 0.0));
+  gradient.add_stop(0.0, BLRgba64(0u, 0u, 0u, 0xFFFFu));
+  gradient.add_stop(1.0, BLRgba64(6554u, 6554u, 6554u, 0xFFFFu));
+
+  BLContext ctx(img);
+  CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+  CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+  int levels = 1;
+  double max_error = 0.0;
+  for (int x = 0; x < kW; x++) {
+    Pixel p = pixel_at(img, x, 0);
+    if (x)
+      levels += p.r > pixel_at(img, x - 1, 0).r;
+    max_error = std::max(max_error, std::abs(double(p.r) - (x + 0.5) / kW * 6554.0 / 65535.0));
+  }
+  CHECK(levels == kW, "gradient has %d levels", levels);
+  CHECK(max_error <= 1e-7, "error=%g", max_error);
+
+  // Colors of these stops are the same if they are converted to 8 bits.
+  gradient.reset_stops();
+  gradient.add_stop(0.0, BLRgba64(0x8000u, 0x8000u, 0x8000u, 0xFFFFu));
+  gradient.add_stop(1.0, BLRgba64(0x80FFu, 0x80FFu, 0x80FFu, 0xFFFFu));
+  ctx.begin(img);
+  CHECK_RESULT(ctx.set_fill_style(gradient), BL_SUCCESS);
+  CHECK_RESULT(ctx.fill_all(), BL_SUCCESS);
+  CHECK_RESULT(ctx.end(), BL_SUCCESS);
+  CHECK(pixel_at(img, kW - 1, 0).r - pixel_at(img, 0, 0).r > 0.0038f, "subtle gradient is a solid color");
+}
+
+static void test_gradient_transform() {
+  printf("Testing gradients against double precision\n");
+
+  constexpr int kW = 130;
+  constexpr int kH = 60;
+
+  BLRandom rnd(0x1357);
+  size_t pixel_count = 0;
+  size_t skipped_count[3] {};
+  double max_error[3] {};
+
+  for (int n = 0; n < 1800; n++) {
+    BLGradientType type = BLGradientType(n % 3);
+    BLExtendMode extend_mode = BLExtendMode((n / 3) % 3);
+    BLGradient gradient = make_random_gradient(rnd, type, extend_mode, kW, kH);
+
+    // The final transformation is composed of the transformation of the gradient and of the rendering context.
+    BLMatrix2D m = BLMatrix2D::make_identity();
+    if ((n / 9) % 4) {
+      m.translate(kW * 0.5, kH * 0.5);
+      m.rotate(rnd.next_double() * 6.0);
+      m.scale(0.3 + rnd.next_double() * 2.0, ((n / 9) & 1 ? -1.0 : 1.0) * (0.3 + rnd.next_double() * 2.0));
+      m.skew(rnd.next_double() - 0.5, 0.0);
+      m.translate(kW * -0.5, kH * -0.5);
+    }
+
+    BLImage img = make_image(kW, kH);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+    if (n & 1) {
+      CHECK_RESULT(gradient.set_transform(m), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+    }
+    else {
+      CHECK_RESULT(ctx.set_transform(m), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_fill_style(gradient), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(), BL_SUCCESS);
+    }
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    double det = m.m00 * m.m11 - m.m01 * m.m10;
+    double error = 0.0;
+    BLExtendMode effective_mode = type == BL_GRADIENT_TYPE_CONIC ? BL_EXTEND_MODE_REPEAT : extend_mode;
+
+    for (int y = 0; y < kH; y++) {
+      for (int x = 0; x < kW; x++) {
+        double dx = x + 0.5 - m.m20;
+        double dy = y + 0.5 - m.m21;
+        double t = expected_gradient_offset(gradient, (dx * m.m11 - dy * m.m10) / det, (dy * m.m00 - dx * m.m01) / det);
+
+        // Skip pixels that are too close to a hard stop.
+        double expected[3][4];
+        double eps = 1e-8 * std::max(1.0, std::abs(t));
+        for (int i = 0; i < 3; i++)
+          expected_gradient_color(expected[i], gradient, t + eps * (i - 1), effective_mode);
+
+        pixel_count++;
+        bool skip = false;
+        for (int i = 0; i < 4; i++)
+          skip |= !(std::abs(expected[0][i] - expected[2][i]) <= 1e-5);
+        if (skip) {
+          skipped_count[type]++;
+          continue;
+        }
+
+        Pixel p = pixel_at(img, x, y);
+        error = std::max(error, std::abs(double(p.r) - expected[1][0]));
+        error = std::max(error, std::abs(double(p.g) - expected[1][1]));
+        error = std::max(error, std::abs(double(p.b) - expected[1][2]));
+        error = std::max(error, std::abs(double(p.a) - expected[1][3]));
+      }
+    }
+    max_error[type] = std::max(max_error[type], error);
+    CHECK(error <= 1e-5, "n=%d type=%d extend=%d error=%g", n, int(type), int(extend_mode), error);
+  }
+
+  printf("  max error: linear %g, radial %g, conic %g\n", max_error[0], max_error[1], max_error[2]);
+  printf("  skipped pixels: linear %zu, radial %zu, conic %zu of %zu\n", skipped_count[0], skipped_count[1], skipped_count[2], pixel_count);
+
+  // Offsets of radial gradients can be very large if the focal point is close to the outer circle or outside of it.
+  CHECK(skipped_count[0] < pixel_count / 100000, "%zu pixels were skipped", skipped_count[0]);
+  CHECK(skipped_count[1] < pixel_count / 200, "%zu pixels were skipped", skipped_count[1]);
+  CHECK(skipped_count[2] < pixel_count / 100000, "%zu pixels were skipped", skipped_count[2]);
+}
+
+// Tests that gradients have the same geometry as in an 8-bit rendering context.
+//
+// NOTE: The 8-bit context is not precise if a radial gradient is rotated, if its radius is small or its focal point is close
+// to the outer circle, or if a conic gradient uses non-uniform scaling or repeats a fractional number of times, so these are
+// not compared.
+static void test_gradient_geometry() {
+  printf("Testing geometry of gradients against an 8-bit rendering context\n");
+
+  constexpr int kW = 130;
+  constexpr int kH = 100;
+
+  BLRandom rnd(0x2468);
+  auto rand = [&](double lo, double hi) { return lo + rnd.next_double() * (hi - lo); };
+  int max_diff[3] {};
+
+  for (int n = 0; n < 540; n++) {
+    int type = n % 3;
+    BLExtendMode extend_mode = BLExtendMode((n / 3) % 3);
+
+    BLGradient gradient;
+    double x0 = rand(30.0, 100.0);
+    double y0 = rand(30.0, 70.0);
+    if (type == 0)
+      gradient.create(BLLinearGradientValues(x0, y0, x0 + rand(80.0, 200.0), y0 + rand(-90.0, 90.0)), extend_mode);
+    else if (type == 1)
+      gradient.create(BLRadialGradientValues(x0, y0, x0 + rand(-30.0, 30.0), y0 + rand(-30.0, 30.0), rand(90.0, 200.0), rand(0.0, 30.0)), extend_mode);
+    else
+      gradient.create(BLConicGradientValues(x0, y0, rand(-7.0, 7.0), 1.0));
+
+    // Starts and ends with the same color, so there is no discontinuity.
+    gradient.add_stop(0.0, BLRgba32(0xFF103050u));
+    gradient.add_stop(0.4, BLRgba32(0xFF60A020u));
+    gradient.add_stop(1.0, BLRgba32(0xFF103050u));
+
+    BLImage out[2];
+    for (int i = 0; i < 2; i++) {
+      out[i] = make_image(kW, kH, i ? BL_FORMAT_PRGB128F : BL_FORMAT_PRGB32);
+      BLContextCreateInfo create_info {};
+      create_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+
+      BLContext ctx(out[i], create_info);
+      if ((n & 1) && type != 1)
+        CHECK_RESULT(ctx.rotate(0.01 * n, 65.0, 50.0), BL_SUCCESS);
+      if (n & 2)
+        CHECK_RESULT(ctx.scale(1.5), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_fill_style(gradient), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    }
+    CHECK_RESULT(out[1].convert(BL_FORMAT_PRGB32), BL_SUCCESS);
+
+    BLImageData ad, bd;
+    out[0].get_data(&ad);
+    out[1].get_data(&bd);
+
+    int diff = 0;
+    for (int y = 0; y < kH; y++) {
+      const uint8_t* ap = static_cast<const uint8_t*>(ad.pixel_data) + y * ad.stride;
+      const uint8_t* bp = static_cast<const uint8_t*>(bd.pixel_data) + y * bd.stride;
+      for (int x = 0; x < kW * 4; x++)
+        diff = std::max(diff, std::abs(int(ap[x]) - int(bp[x])));
+    }
+    max_diff[type] = std::max(max_diff[type], diff);
+    CHECK(diff <= 3, "n=%d type=%d extend=%d differs by %d", n, type, int(extend_mode), diff);
+  }
+  printf("  max difference: linear %d, radial %d, conic %d\n", max_diff[0], max_diff[1], max_diff[2]);
+}
+
+// Tests gradients that have a special geometry or special stops.
+static void test_gradient_special_cases() {
+  printf("Testing special cases of gradients\n");
+
+  constexpr int kSize = 100;
+  double inf = std::numeric_limits<double>::infinity();
+  double nan = std::numeric_limits<double>::quiet_NaN();
+
+  // Offset from 0 to 1 is stored in the red channel.
+  auto with_stops = [](BLGradient gradient) {
+    gradient.add_stop(0.0, BLRgba64(0u, 0u, 0u, 0xFFFFu));
+    gradient.add_stop(1.0, BLRgba64(0xFFFFu, 0u, 0u, 0xFFFFu));
+    return gradient;
+  };
+
+  auto render = [&](const BLGradient& gradient, double scale = 1.0) {
+    BLImage img = make_image(kSize, kSize);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.scale(scale), BL_SUCCESS);
+    CHECK_RESULT(ctx.set_fill_style(gradient), BL_SUCCESS);
+    CHECK_RESULT(ctx.fill_all(), BL_SUCCESS);
+    CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    return img;
+  };
+
+  // Compares each pixel with a color returned by `func(x, y)`, which accepts the center of the pixel.
+  auto check = [&](const char* name, const BLImage& img, double alpha, auto&& func) {
+    double max_error = 0.0;
+    for (int y = 0; y < kSize; y++) {
+      for (int x = 0; x < kSize; x++) {
+        Pixel p = pixel_at(img, x, y);
+        double error = std::max(std::abs(double(p.r) - func(x + 0.5, y + 0.5)), std::abs(double(p.a) - alpha));
+        max_error = std::max(max_error, error == error ? error : inf);
+      }
+    }
+    CHECK(max_error <= 1e-6, "%s: error=%g", name, max_error);
+  };
+
+  auto one = [](double, double) { return 1.0; };
+  auto zero = [](double, double) { return 0.0; };
+  auto clamp01 = [](double v) { return std::min(std::max(v, 0.0), 1.0); };
+  auto distance = [](double x, double y) { return std::sqrt((x - 50.0) * (x - 50.0) + (y - 50.0) * (y - 50.0)); };
+
+  for (BLExtendMode extend_mode : { BL_EXTEND_MODE_PAD, BL_EXTEND_MODE_REPEAT, BL_EXTEND_MODE_REFLECT })
+    check("linear without direction", render(with_stops(BLGradient(BLLinearGradientValues(50.0, 50.0, 50.0, 50.0), extend_mode))), 1.0, one);
+
+  check("radial without radius", render(with_stops(BLGradient(BLRadialGradientValues(50.0, 50.0, 50.0, 50.0, 0.0)))), 1.0, one);
+  check("radial having the same circles", render(with_stops(BLGradient(BLRadialGradientValues(50.0, 50.0, 50.0, 50.0, 30.0, 30.0)))), 1.0,
+    [&](double x, double y) { return distance(x, y) >= 30.0 ? 1.0 : 0.0; });
+
+  // Radius that is small before the transformation is applied.
+  check("radial having a small radius", render(with_stops(BLGradient(BLRadialGradientValues(0.05, 0.05, 0.05, 0.05, 0.04))), 1000.0), 1.0,
+    [&](double x, double y) { return clamp01(distance(x, y) / 40.0); });
+
+  check("radial having a greater focal radius", render(with_stops(BLGradient(BLRadialGradientValues(50.0, 50.0, 50.0, 50.0, 10.0, 40.0)))), 1.0,
+    [&](double x, double y) { return clamp01((40.0 - distance(x, y)) / 30.0); });
+
+  // The focal point is at the circle. The distance [30, 40] is exact, but rounding errors can move the scaled one to
+  // either side of the circle.
+  for (int i = 1; i <= 40; i++) {
+    double s = i * 0.025;
+    check("radial having a focal point at the circle", render(with_stops(BLGradient(BLRadialGradientValues(50.0, 50.0, 50.0 - 30.0 * s, 50.0 - 40.0 * s, 50.0 * s)))), 1.0,
+      [&](double x, double y) {
+        double qx = x - (50.0 - 30.0 * s);
+        double qy = y - (50.0 - 40.0 * s);
+        double b = qx * 30.0 * s + qy * 40.0 * s;
+        return b <= 0.0 ? 1.0 : clamp01((qx * qx + qy * qy) / (2.0 * b));
+      });
+  }
+
+  // The gradient must start at its angle even if it repeats a fractional number of times.
+  check("conic having a fractional repeat", render(with_stops(BLGradient(BLConicGradientValues(50.0, 50.0, 1.0, 1.5)))), 1.0,
+    [&](double x, double y) {
+      double t = (std::atan2(y - 50.0, x - 50.0) - 1.0) / (2.0 * kPI);
+      t = (t - std::floor(t)) * 1.5;
+      return t - std::floor(t);
+    });
+
+  // Gradients that cannot be rendered.
+  check("no stops", render(BLGradient(BLLinearGradientValues(0.0, 0.0, 50.0, 50.0))), 0.0, zero);
+  check("degenerate transformation", render(with_stops(BLGradient(BLLinearGradientValues(0.0, 0.0, 50.0, 50.0))), 0.0), 0.0, zero);
+  check("infinite linear", render(with_stops(BLGradient(BLLinearGradientValues(0.0, 0.0, inf, 50.0)))), 0.0, zero);
+  check("infinite radial", render(with_stops(BLGradient(BLRadialGradientValues(0.0, 0.0, 0.0, 0.0, inf)))), 0.0, zero);
+  check("NaN conic", render(with_stops(BLGradient(BLConicGradientValues(0.0, 0.0, nan)))), 0.0, zero);
+
+  // Values that overflow must not produce NaNs.
+  for (double v : { 1e-300, 1e-160, 1e150, 1e200 }) {
+    BLGradient gradients[] = {
+      BLGradient(BLLinearGradientValues(0.0, 0.0, v, v), BL_EXTEND_MODE_REFLECT),
+      BLGradient(BLRadialGradientValues(v, 0.0, 0.0, 0.0, v * 2.0, v), BL_EXTEND_MODE_REPEAT),
+      BLGradient(BLConicGradientValues(v, v, v, v))
+    };
+    for (const BLGradient& gradient : gradients) {
+      BLImage img = render(with_stops(gradient));
+      bool ok = true;
+      for (int y = 0; y < kSize; y++) {
+        for (int x = 0; x < kSize; x++) {
+          Pixel p = pixel_at(img, x, y);
+          ok &= p.r >= 0.0f && p.r <= 1.0f && (p.a == 0.0f || p.a == 1.0f);
+        }
+      }
+      CHECK(ok, "type=%d v=%g", int(gradient.type()), v);
+    }
+  }
+
+  // A single stop is a solid color. Two stops at the same offset are a sharp edge - centers of pixels that have
+  // `x + y == 69` are exactly at the edge, all of them must have the same color.
+  {
+    BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 70.0, 70.0));
+    gradient.add_stop(0.3, BLRgba64(0xFFFFu, 0u, 0u, 0x8000u));
+    check("single stop", render(gradient), 1.0 - (1.0 - 32768.0 / 65535.0) * (1.0 - 32768.0 / 65535.0),
+      [](double, double) { return 1.0 - (1.0 - 32768.0 / 65535.0) * (1.0 - 32768.0 / 65535.0); });
+
+    gradient.reset_stops();
+    gradient.add_stop(0.0, BLRgba32(0xFF000000u));
+    gradient.add_stop(0.5, BLRgba32(0xFF000000u));
+    gradient.add_stop(0.5, BLRgba32(0xFFFF0000u));
+    gradient.add_stop(1.0, BLRgba32(0xFFFF0000u));
+    check("hard stop", render(gradient), 1.0, [](double x, double y) { return x + y >= 70.0 ? 1.0 : 0.0; });
+
+    // Stops in the middle are only used if they are at the edge.
+    gradient.reset_stops();
+    gradient.add_stop(0.0, BLRgba32(0xFF000000u));
+    gradient.add_stop(0.5, BLRgba32(0xFF000000u));
+    gradient.add_stop(0.5, BLRgba32(0xFF00FF00u));
+    gradient.add_stop(0.5, BLRgba32(0xFFFF0000u));
+    check("three stops at the same offset", render(gradient), 1.0, [](double x, double y) { return x + y >= 70.0 ? 1.0 : 0.0; });
+  }
+}
+
+// Tests gradients combined with masks and coverage. The result must be the same as if the gradient was an image.
+static void test_gradient_coverage() {
+  printf("Testing gradients with coverage, masks, and alpha\n");
+
+  constexpr int kSize = 100;
+  BLImage mask = make_image(kSize, kSize, BL_FORMAT_A8);
+  {
+    BLContext ctx(mask);
+    CHECK_RESULT(ctx.fill_circle(50.0, 50.0, 47.3, BLRgba32(0xB4FFFFFFu)), BL_SUCCESS);
+  }
+
+  BLRandom rnd(0x7531);
+  for (int n = 0; n < 120; n++) {
+    BLGradient gradient = make_random_gradient(rnd, BLGradientType(n % 3), BLExtendMode((n / 3) % 3), kSize, kSize);
+
+    BLImage image = make_image(kSize, kSize);
+    {
+      BLContext ctx(image);
+      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+    }
+
+    BLImage out[2] = { make_image(kSize, kSize), make_image(kSize, kSize) };
+    for (int i = 0; i < 2; i++) {
+      BLContext ctx(out[i]);
+      CHECK_RESULT(ctx.fill_all(BLRgba(0.2f, 0.9f, 0.4f, 0.8f)), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_comp_op(n & 1 ? BL_COMP_OP_SRC_COPY : BL_COMP_OP_SRC_OVER), BL_SUCCESS);
+      if (n & 2)
+        CHECK_RESULT(ctx.set_global_alpha(0.7), BL_SUCCESS);
+
+      for (uint32_t slot = 0; slot <= BL_CONTEXT_STYLE_SLOT_MAX_VALUE; slot++) {
+        if (i)
+          CHECK_RESULT(ctx.set_style(BLContextStyleSlot(slot), BLPattern(image)), BL_SUCCESS);
+        else
+          CHECK_RESULT(ctx.set_style(BLContextStyleSlot(slot), gradient), BL_SUCCESS);
+      }
+
+      CHECK_RESULT(ctx.fill_rect(BLRectI(5, 5, 30, 30)), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_rect(BLRect(35.3, 5.6, 50.7, 30.1)), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_triangle(1.3, 42.0, 97.0, 40.0, 20.0, 95.0), BL_SUCCESS);
+      CHECK_RESULT(ctx.stroke_circle(50.0, 50.0, 40.0), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_mask(BLPointI(0, 0), mask), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    }
+
+    double max_error = 0.0;
+    for (int y = 0; y < kSize; y++) {
+      for (int x = 0; x < kSize; x++) {
+        Pixel a = pixel_at(out[0], x, y);
+        Pixel b = pixel_at(out[1], x, y);
+        max_error = std::max(max_error, std::abs(double(a.r) - double(b.r)));
+        max_error = std::max(max_error, std::abs(double(a.g) - double(b.g)));
+        max_error = std::max(max_error, std::abs(double(a.b) - double(b.b)));
+        max_error = std::max(max_error, std::abs(double(a.a) - double(b.a)));
+      }
+    }
+    CHECK(max_error <= 1e-6, "n=%d error=%g", n, max_error);
+  }
+}
+
 // Float Tests - Masks and Threads
 // ===============================
 
@@ -1362,7 +1861,7 @@ static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFa
     const BLImage& image = images[rnd.next_uint32() % 4u];
     BLMatrix2D image_transform = random_pattern_transform(rnd, i);
 
-    switch (rnd.next_uint32() % 21u) {
+    switch (rnd.next_uint32() % 24u) {
       case 0: result = ctx.fill_rect(BLRectI(int(rect.x), int(rect.y), int(rect.w) + 1, int(rect.h) + 1), color); break;
       case 1: result = ctx.fill_rect(rect, color); break;
       case 2: result = ctx.fill_mask(BLPointI(int(rect.x), int(rect.y)), mask, color); break;
@@ -1414,6 +1913,22 @@ static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFa
         CHECK_RESULT(ctx.set_fill_style(pattern), BL_SUCCESS);
         CHECK_RESULT(ctx.fill_rect(rect), BL_SUCCESS);
         result = ctx.fill_circle(rect.x, rect.y, rect.w * 0.3);
+        break;
+      }
+
+      case 20:
+      case 21: {
+        // The gradient is changed before it's used by asynchronous rendering, which must not affect it.
+        BLGradient gradient = make_random_gradient(rnd, BLGradientType(rnd.next_uint32() % 3u), BLExtendMode(rnd.next_uint32() % 3u), w, h);
+        if (i & 1)
+          CHECK_RESULT(gradient.set_transform(image_transform), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_stroke_style(gradient), BL_SUCCESS);
+        CHECK_RESULT(ctx.stroke_rect(rect), BL_SUCCESS);
+        CHECK_RESULT(ctx.fill_path(rand_path(5), gradient), BL_SUCCESS);
+        CHECK_RESULT(gradient.add_stop(0.5, BLRgba32(0xFFFF00FFu)), BL_SUCCESS);
+        CHECK_RESULT(ctx.fill_mask(BLPointI(int(rect.x), int(rect.y)), mask, gradient), BL_SUCCESS);
+        CHECK_RESULT(gradient.reset_stops(), BL_SUCCESS);
+        result = ctx.stroke_circle(rect.x, rect.y, rect.w * 0.3);
         break;
       }
 
@@ -1736,12 +2251,6 @@ static void test_refusals() {
 
     // The second pass uses a non-integral transformation.
     for (int pass = 0; pass < 2; pass++) {
-      // Styles.
-      CHECK_RESULT(ctx.set_fill_style(gradient), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.set_stroke_style(gradient), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.fill_all(gradient), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.stroke_line(1.0, 1.0, 30.0, 20.0, gradient), BL_ERROR_NOT_IMPLEMENTED);
-
       for (const BLImage& src : images) {
         // Only aligned A8 masks are implemented.
         CHECK_RESULT(ctx.fill_mask(BLPoint(1.5, 1.5), src), BL_ERROR_NOT_IMPLEMENTED);
@@ -1761,6 +2270,7 @@ static void test_refusals() {
         CHECK_RESULT(ctx.fill_all(white), BL_ERROR_NOT_IMPLEMENTED);
         CHECK_RESULT(ctx.fill_all(BLPattern(images[2])), BL_ERROR_NOT_IMPLEMENTED);
         CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), images[2]), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.fill_all(gradient), BL_ERROR_NOT_IMPLEMENTED);
         CHECK_RESULT(ctx.fill_triangle(1.0, 1.0, 30.0, 1.0, 1.0, 30.0, white), BL_ERROR_NOT_IMPLEMENTED);
       }
       CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
@@ -1789,6 +2299,11 @@ static int run() {
   test_image_subpixel_translation();
   test_image_geometry();
   test_image_coverage();
+  test_gradient_ramp();
+  test_gradient_transform();
+  test_gradient_geometry();
+  test_gradient_special_cases();
+  test_gradient_coverage();
   test_masks();
   test_threads();
   test_triangle_coverage();

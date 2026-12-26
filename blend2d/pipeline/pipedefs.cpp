@@ -792,5 +792,121 @@ Signature init_gradient(
   }
 }
 
+// FetchData - Init Gradient (Float)
+// =================================
+
+// A radial gradient is a set of circles having a center at `focal + t * d` and a radius `fr + t * dr`, where `d` and `dr`
+// are differences between the outer and the focal circle. The position `t` of a point `q`, which is relative to the
+// focal point, is a solution of:
+//
+//   a*t^2 + 2*b*t - c = 0
+//
+//   Where: a = dr^2 - |d|^2
+//          b = fr*dr + dot(q, d)
+//          c = |q|^2 - fr^2
+Signature init_gradient_f32(
+  FetchData::Gradient& fetch_data,
+  BLGradientType gradient_type,
+  BLExtendMode extend_mode,
+  const void* values, const BLGradientStop* stops, size_t stop_count, const BLMatrix2D& transform) noexcept {
+
+  BL_ASSERT(stop_count > 0u);
+
+  fetch_data.stops.data = stops;
+  fetch_data.stops.size = stop_count;
+
+  BLMatrix2D inv;
+  if (BLMatrix2D::invert(inv, transform) != BL_SUCCESS)
+    return Signature::from_pending_flag(1);
+
+  FetchData::Gradient::Float& d = fetch_data.f32;
+  d = FetchData::Gradient::Float{};
+  d.extend_mode = extend_mode;
+
+  // Move the position to the center of the pixel.
+  BLPoint origin(inv.m20 + (inv.m00 + inv.m10) * 0.5, inv.m21 + (inv.m01 + inv.m11) * 0.5);
+  FetchType fetch_type = FetchType::kGradientLinearNNPad;
+
+  switch (gradient_type) {
+    case BL_GRADIENT_TYPE_LINEAR: {
+      const BLLinearGradientValues& v = *static_cast<const BLLinearGradientValues*>(values);
+      if (BL_UNLIKELY(!Math::is_finite(v.x0, v.y0, v.x1, v.y1)))
+        return Signature::from_pending_flag(1);
+
+      double ax = v.x1 - v.x0;
+      double ay = v.y1 - v.y0;
+      double dist = ax * ax + ay * ay;
+
+      d.xx = (ax * inv.m00 + ay * inv.m01) / dist;
+      d.yx = (ax * inv.m10 + ay * inv.m11) / dist;
+      d.tx = (ax * (origin.x - v.x0) + ay * (origin.y - v.y0)) / dist;
+
+      // The gradient has no direction if both points are the same. Use the last color according to the SVG specification.
+      if (!Math::is_finite(d.xx, d.yx, d.tx)) {
+        d.xx = 0.0;
+        d.yx = 0.0;
+        d.tx = 1.0;
+        d.extend_mode = BL_EXTEND_MODE_PAD;
+      }
+      return Signature::from_fetch_type(fetch_type);
+    }
+
+    case BL_GRADIENT_TYPE_RADIAL: {
+      const BLRadialGradientValues& v = *static_cast<const BLRadialGradientValues*>(values);
+
+      d.dx = v.x0 - v.x1;
+      d.dy = v.y0 - v.y1;
+      d.dr = v.r0 - v.r1;
+      d.fr = v.r1;
+
+      double sq_dr = Math::square(d.dr);
+      double sq_dist = Math::square(d.dx) + Math::square(d.dy);
+
+      if (BL_UNLIKELY(!Math::is_finite(sq_dr, sq_dist, d.fr)))
+        return Signature::from_pending_flag(1);
+
+      // Ignore a rounding error if the circles touch each other, otherwise it would be random which solution is used.
+      d.a = sq_dr - sq_dist;
+      if (bl_abs(d.a) <= (sq_dr + sq_dist) * 1e-12)
+        d.a = 0.0;
+
+      origin -= BLPoint(v.x1, v.y1);
+      fetch_type = FetchType::kGradientRadialNNPad;
+      break;
+    }
+
+    case BL_GRADIENT_TYPE_CONIC: {
+      const BLConicGradientValues& v = *static_cast<const BLConicGradientValues*>(values);
+      if (BL_UNLIKELY(!Math::is_finite(v.angle, v.repeat)))
+        return Signature::from_pending_flag(1);
+
+      // Conic gradients always repeat.
+      d.offset = -Math::frac(v.angle / Math::kPI_MUL_2);
+      d.repeat = v.repeat;
+      d.extend_mode = BL_EXTEND_MODE_REPEAT;
+
+      origin -= BLPoint(v.x0, v.y0);
+      fetch_type = FetchType::kGradientConicNN;
+      break;
+    }
+
+    default:
+      // Should not happen, but be defensive.
+      return Signature::from_pending_flag(1);
+  }
+
+  if (BL_UNLIKELY(!Math::is_finite(inv.m00, inv.m01, inv.m10, inv.m11, origin.x, origin.y)))
+    return Signature::from_pending_flag(1);
+
+  d.xx = inv.m00;
+  d.xy = inv.m01;
+  d.yx = inv.m10;
+  d.yy = inv.m11;
+  d.tx = origin.x;
+  d.ty = origin.y;
+
+  return Signature::from_fetch_type(fetch_type);
+}
+
 } // {FetchUtils}
 } // {bl::Pipeline}

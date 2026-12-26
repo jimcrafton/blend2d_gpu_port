@@ -1133,8 +1133,43 @@ struct alignas(16) FetchData {
       uint32_t rori;
     };
 
-    //! Precomputed lookup table.
-    LUT lut;
+    //! Gradient data used by floating point targets, see \ref FetchUtils::init_gradient_f32().
+    //!
+    //! The position is always calculated from [x, y] position of a pixel in double precision.
+    struct alignas(16) Float {
+      //! Linear gradient: `xx`, `yx`, and `tx` map a pixel at [x, y] to the gradient offset, the rest is not used.
+      //!
+      //! Other gradients: Inverted transformation matrix, which maps the center of a pixel at [x, y] to a position that
+      //! is relative to the focal point (radial gradient) or to the center point (conic gradient).
+      double xx, xy;
+      double yx, yy;
+      double tx, ty;
+
+      union {
+        //! Radial gradient - see `init_gradient_f32()` for more details.
+        struct { double dx, dy, dr, fr, a; };
+        //! Conic gradient - offset at zero angle and the number of repetitions.
+        struct { double offset, repeat; };
+      };
+
+      //! Extend mode - PAD, REPEAT, or REFLECT.
+      uint32_t extend_mode;
+    };
+
+    //! Array of gradient stops, used by floating point targets instead of `lut`.
+    struct Stops {
+      //! Gradient stops, owned by the gradient.
+      const BLGradientStop* data;
+      //! Number of gradient stops.
+      size_t size;
+    };
+
+    union {
+      //! Precomputed lookup table.
+      LUT lut;
+      //! Gradient stops, only used together with `f32`.
+      Stops stops;
+    };
     //! Union of all possible gradient data types.
     union {
       //! Linear gradient specific data.
@@ -1143,6 +1178,8 @@ struct alignas(16) FetchData {
       Radial radial;
       //! Conic gradient specific data.
       Conic conic;
+      //! Data of all gradient types used by floating point targets.
+      Float f32;
     };
   };
 
@@ -1209,6 +1246,18 @@ Signature init_gradient(
   BLGradientQuality quality,
   const void* values,
   const void* lut_data, uint32_t lut_size,
+  const BLMatrix2D& transform) noexcept;
+
+//! Initializes a gradient that is used by a floating point target.
+//!
+//! \note `stops` are not copied, the caller must keep them alive. Only `kGradientLinearNNPad`, `kGradientRadialNNPad`,
+//! and `kGradientConicNN` fetch types are used, all of them support all extend modes.
+Signature init_gradient_f32(
+  FetchData::Gradient& fetch_data,
+  BLGradientType gradient_type,
+  BLExtendMode extend_mode,
+  const void* values,
+  const BLGradientStop* stops, size_t stop_count,
   const BLMatrix2D& transform) noexcept;
 
 } // {FetchUtils}

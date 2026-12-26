@@ -6,8 +6,10 @@
 #ifndef BLEND2D_PIPELINE_FLOAT_F32FETCH_P_H_INCLUDED
 #define BLEND2D_PIPELINE_FLOAT_F32FETCH_P_H_INCLUDED
 
+#include <blend2d/core/gradient.h>
 #include <blend2d/pipeline/pipedefs_p.h>
 #include <blend2d/pipeline/float/f32pixel_p.h>
+#include <blend2d/support/math_p.h>
 #include <blend2d/support/memops_p.h>
 
 //! \cond INTERNAL
@@ -223,6 +225,183 @@ static void BL_CDECL fetch_pattern_bilinear(const ContextData* ctx_data, const v
     out[i].g = float(lerp_f64(lerp_f64(a.g, b.g, wx), lerp_f64(c.g, e.g, wx), wy));
     out[i].b = float(lerp_f64(lerp_f64(a.b, b.b, wx), lerp_f64(c.b, e.b, wx), wy));
     out[i].a = float(lerp_f64(lerp_f64(a.a, b.a, wx), lerp_f64(c.a, e.a, wx), wy));
+  }
+}
+
+//! Offsets that are this close to the next gradient stop use the next stop. This hides rounding errors, which could
+//! otherwise make edges of hard stops noisy when the edge crosses centers of many pixels.
+static constexpr double kGradientEpsilon = 1e-10;
+
+//! Calculates colors of a gradient from its stops.
+struct GradientInterpolator {
+  const BLGradientStop* stops;
+  size_t size;
+
+  //! Range of offsets of the current segment, which is only a cache - it has no effect on the output.
+  double start, end;
+  double c0[4];
+  double c1[4];
+
+  BL_INLINE GradientInterpolator(const FetchData::Gradient* d) noexcept
+    : stops(d->stops.data),
+      size(d->stops.size),
+      start(0.0),
+      end(0.0) {}
+
+  static BL_INLINE void unpack(double out[4], const BLRgba64& c) noexcept {
+    out[0] = double(int(c.r())) / 65535.0;
+    out[1] = double(int(c.g())) / 65535.0;
+    out[2] = double(int(c.b())) / 65535.0;
+    out[3] = double(int(c.a())) / 65535.0;
+  }
+
+  BL_NOINLINE void find_segment(double t) noexcept {
+    // Find the first stop that has an offset greater than `t`. If more stops have the same offset the segment before
+    // them ends with the first one and the segment after them starts with the last one.
+    size_t i = 0;
+    size_t n = size;
+    while (n) {
+      size_t half = n / 2u;
+      if (stops[i + half].offset <= t) {
+        i += half + 1u;
+        n -= half + 1u;
+      }
+      else {
+        n = half;
+      }
+    }
+
+    // There is a single color before the first stop and after the last stop.
+    start = i > 0u ? stops[i - 1u].offset : -Math::inf<double>();
+    end = i < size ? stops[i].offset : Math::inf<double>();
+    unpack(c0, stops[i > 0u ? i - 1u : i].rgba);
+    unpack(c1, stops[i < size ? i : i - 1u].rgba);
+  }
+
+  //! Returns a color at `t`, which must be finite.
+  BL_INLINE F32Pixel color_at(double t) noexcept {
+    if (!(t >= start && t < end))
+      find_segment(t);
+
+    // Color components are premultiplied after they are interpolated. The weight is zero if one end is infinite.
+    double w = (t - start) / (end - start);
+    if (!(w > 0.0))
+      w = 0.0;
+
+    double a = c0[3] + (c1[3] - c0[3]) * w;
+    return F32Pixel{
+      float((c0[0] + (c1[0] - c0[0]) * w) * a),
+      float((c0[1] + (c1[1] - c0[1]) * w) * a),
+      float((c0[2] + (c1[2] - c0[2]) * w) * a),
+      float(a)
+    };
+  }
+};
+
+//! Applies an extend mode to `t`, the result is always finite.
+static BL_INLINE double extend_gradient_offset(double t, uint32_t extend_mode) noexcept {
+  t += kGradientEpsilon;
+
+  // All positions outside of [0, 1] have the same color (this also handles NaNs).
+  if (extend_mode == BL_EXTEND_MODE_PAD)
+    return t > -1.0 ? bl_min(t, 2.0) : -1.0;
+
+  if (extend_mode == BL_EXTEND_MODE_REPEAT) {
+    t -= Math::floor(t);
+    return t >= 0.0 && t < 1.0 ? t : 0.0;
+  }
+
+  t -= Math::floor(t * 0.5) * 2.0;
+  if (!(t >= 0.0 && t < 2.0))
+    t = 0.0;
+  return t <= 1.0 ? t : 2.0 - t;
+}
+
+static void BL_CDECL fetch_gradient_linear(const ContextData* ctx_data, const void* fetch_data, void* dst, int x, int y, size_t n) noexcept {
+  bl_unused(ctx_data);
+
+  const FetchData::Gradient* d = static_cast<const FetchData::Gradient*>(fetch_data);
+  F32Pixel* out = static_cast<F32Pixel*>(dst);
+
+  GradientInterpolator interpolator(d);
+  double ty = double(y) * d->f32.yx + d->f32.tx;
+
+  for (size_t i = 0; i < n; i++) {
+    double t = double(x + int(i)) * d->f32.xx + ty;
+    out[i] = interpolator.color_at(extend_gradient_offset(t, d->f32.extend_mode));
+  }
+}
+
+//! Returns a position of a point `q`, see `init_gradient_f32()` that describes the equation.
+//!
+//! There are two circles that cross each point, the one that has a greater position is used unless it has a negative
+//! radius. Points that are not crossed by any circle use an absolute value of the discriminant like 8-bit pipelines.
+static BL_INLINE double radial_gradient_offset(const FetchData::Gradient::Float& d, double qx, double qy) noexcept {
+  constexpr double kInfinity = Math::inf<double>();
+
+  double b = d.fr * d.dr + qx * d.dx + qy * d.dy;
+  double c = qx * qx + qy * qy - d.fr * d.fr;
+  double t0, t1;
+
+  if (d.a == 0.0) {
+    // The circles touch each other (or they are the same), so one of the solutions is infinite.
+    double t = b != 0.0 ? c / (2.0 * b) : c >= 0.0 ? kInfinity : -kInfinity;
+    t0 = b < 0.0 ? t : -kInfinity;
+    t1 = b < 0.0 ? kInfinity : t;
+  }
+  else {
+    double discriminant = b * b + d.a * c;
+    double s = Math::sqrt(bl_abs(discriminant));
+
+    // Avoid subtracting numbers that could be nearly the same.
+    bool is_real = discriminant >= 0.0;
+    t0 = is_real && b < 0.0 ? c / (b - s) : -(b + s) / d.a;
+    t1 = is_real && b > 0.0 ? c / (b + s) : (s - b) / d.a;
+
+    if (d.a < 0.0)
+      BLInternal::swap(t0, t1);
+  }
+
+  // Only possible if the focal circle is greater than the outer circle.
+  if (d.dr < 0.0 && d.fr + t1 * d.dr < 0.0 && d.fr + t0 * d.dr >= 0.0)
+    return t0;
+  return t1;
+}
+
+static void BL_CDECL fetch_gradient_radial(const ContextData* ctx_data, const void* fetch_data, void* dst, int x, int y, size_t n) noexcept {
+  bl_unused(ctx_data);
+
+  const FetchData::Gradient* d = static_cast<const FetchData::Gradient*>(fetch_data);
+  F32Pixel* out = static_cast<F32Pixel*>(dst);
+
+  GradientInterpolator interpolator(d);
+  double tx = double(y) * d->f32.yx + d->f32.tx;
+  double ty = double(y) * d->f32.yy + d->f32.ty;
+
+  for (size_t i = 0; i < n; i++) {
+    double fx = double(x + int(i));
+    double t = radial_gradient_offset(d->f32, fx * d->f32.xx + tx, fx * d->f32.xy + ty);
+    out[i] = interpolator.color_at(extend_gradient_offset(t, d->f32.extend_mode));
+  }
+}
+
+static void BL_CDECL fetch_gradient_conic(const ContextData* ctx_data, const void* fetch_data, void* dst, int x, int y, size_t n) noexcept {
+  bl_unused(ctx_data);
+
+  const FetchData::Gradient* d = static_cast<const FetchData::Gradient*>(fetch_data);
+  F32Pixel* out = static_cast<F32Pixel*>(dst);
+
+  GradientInterpolator interpolator(d);
+  double tx = double(y) * d->f32.yx + d->f32.tx;
+  double ty = double(y) * d->f32.yy + d->f32.ty;
+
+  for (size_t i = 0; i < n; i++) {
+    double fx = double(x + int(i));
+    double t = atan2(fx * d->f32.xy + ty, fx * d->f32.xx + tx) / Math::kPI_MUL_2 + d->f32.offset;
+
+    // The gradient always starts at its angle, even if it doesn't repeat an integral number of times.
+    t = extend_gradient_offset(t, BL_EXTEND_MODE_REPEAT) * d->f32.repeat;
+    out[i] = interpolator.color_at(extend_gradient_offset(t, BL_EXTEND_MODE_REPEAT));
   }
 }
 

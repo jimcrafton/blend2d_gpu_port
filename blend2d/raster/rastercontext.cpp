@@ -426,6 +426,13 @@ public:
   }
 };
 
+static BL_INLINE bool is_gradient_opaque(const BLGradientStop* stops, size_t stop_count) noexcept {
+  for (size_t i = 0; i < stop_count; i++)
+    if (stops[i].rgba.a() != 0xFFFFu)
+      return false;
+  return true;
+}
+
 template<typename Applier>
 static BL_INLINE bool init_non_solid_fetch_data(
     BLRasterContextImpl* ctx_impl,
@@ -505,6 +512,25 @@ static BL_INLINE bool init_non_solid_fetch_data(
         style_transform_type = transform_storage.type();
       }
       applier.init_computed_transform(ctx_impl, *transform, transform_type);
+
+      if (ctx_impl->render_target_info.is_float()) {
+        // Floating point targets calculate colors from gradient stops, so they need neither LUT nor BLGradientInfo.
+        const BLGradientStop* stops = gradient_impl->stops;
+        size_t stop_count = gradient_impl->size;
+
+        if (!stop_count) {
+          applier.mark_as_nop();
+          if constexpr (Applier::kIsExplicit)
+            return false;
+          break;
+        }
+
+        fetch_data->extra.format = uint8_t(is_gradient_opaque(stops, stop_count) ? FormatExt::kFRGB128F : FormatExt::kPRGB128F);
+        fetch_data->signature = Pipeline::FetchUtils::init_gradient_f32(
+          fetch_data->pipeline_data.gradient, GradientInternal::get_gradient_type(gradient), GradientInternal::get_extend_mode(gradient),
+          gradient_impl->values, stops, stop_count, *transform);
+        break;
+      }
 
       BLGradientInfo gradient_info = GradientInternal::ensure_info(gradient_impl);
       fetch_data->extra.format = uint8_t(gradient_info.format);
@@ -624,9 +650,8 @@ static BL_INLINE bool is_mask_image_supported(const BLRasterContextImpl* ctx_imp
 }
 
 static BL_INLINE bool is_style_supported(const BLRasterContextImpl* ctx_impl, const BLObjectCore* style, BLObjectType style_type) noexcept {
-  // TODO: [Float Pipeline] Floating point targets don't support gradients yet.
   if (style_type != BL_OBJECT_TYPE_PATTERN)
-    return !ctx_impl->render_target_info.is_float();
+    return true;
   return is_image_source_supported(ctx_impl, ImageInternal::get_impl(&PatternInternal::get_impl(static_cast<const BLPatternCore*>(style))->image));
 }
 

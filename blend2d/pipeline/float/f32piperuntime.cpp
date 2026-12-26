@@ -42,8 +42,13 @@ static BL_INLINE FetchFunc get_fetch_pattern_func_f32(FetchType fetch_type) noex
 }
 
 static BL_INLINE FetchFunc get_fetch_func_f32(FetchType fetch_type, FormatExt src_format) noexcept {
-  if (fetch_type == FetchType::kSolid)
-    return Float::fetch_solid;
+  switch (fetch_type) {
+    case FetchType::kSolid              : return Float::fetch_solid;
+    case FetchType::kGradientLinearNNPad: return Float::fetch_gradient_linear;
+    case FetchType::kGradientRadialNNPad: return Float::fetch_gradient_radial;
+    case FetchType::kGradientConicNN    : return Float::fetch_gradient_conic;
+    default                             : break;
+  }
 
   switch (src_format) {
     case FormatExt::kPRGB128F: return get_fetch_pattern_func_f32<FormatExt::kPRGB128F>(fetch_type);
