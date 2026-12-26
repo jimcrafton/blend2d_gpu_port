@@ -508,7 +508,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Time (30 images of about 400x300 on 1920x1080, GCC no-JIT, synchronous, 8-bit / float with 8-bit source / float with float source):** 1:1 6.3 / 4.9 / 4.2 ms; fractional 14.6 / 84.0 / 68.2 ms; scaled 25.1 / 82.7 / 67.3 ms; rotated repeat 25.4 / 98.5 / 83.1 ms.
   * **Suites:** same configurations and results as F3: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
 
-* **Task F5 - gradients - WRITTEN 2026-12-26, waiting for the engineer's confirmation.**
+* **Task F5 - gradients - DONE 2026-12-26 (confirmed by the engineer).**
   * **Works on `BL_FORMAT_PRGB128F` targets:** linear, radial and conic gradients as fill / stroke style, also with masks; pad, repeat and reflect. The gradient quality hint is ignored, there is no dithering.
   * **Pipeline:** `FetchUtils::init_gradient_f32()` and three fetchers that calculate the position of each pixel in double precision and interpolate the stops directly (unpremultiplied, then premultiplied). No lookup table and no `BLGradientInfo`; stops are not copied, the retained gradient owns them. Offsets within 1e-10 below a stop use that stop, which keeps hard edges free of noise.
   * **Results:** a 0 to 0.1 ramp over 4096 px has 4096 levels; largest error against the double-precision reference 7.6e-8 (limit 1e-5; 0.2 % of the pixels, nearly all radial, are skipped because they are too close to a hard stop); at most 1 level from the 8-bit context where it is accurate.
@@ -518,6 +518,18 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Tests:** `bl_test_context_float` (489202 checks) has new gradient tests, and gradients in the thread scenes. In a scratch copy with identical sources: 8-bit output byte-identical to F4 (GCC no-JIT and MSVC JIT); ASAN/UBSAN and ThreadSanitizer reported nothing; all 8 deliberate defects were caught.
   * **Time (30 rectangles of 400x300 on 1920x1080, GCC no-JIT, synchronous, 8-bit / float):** linear 1.6 / 14.8 ms; radial 4.1 / 30.4 ms; conic 18.5 / 83.3 ms.
   * **Suites:** same configurations and results as F4: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
+
+* **Task F6 - the other operators - WRITTEN 2026-12-26, waiting for the engineer's confirmation.**
+  * **Works on `BL_FORMAT_PRGB128F` targets:** all 29 composition operators, with every style, image, mask and thread count that worked before.
+  * **Pipeline:** one `Formula_*` struct per operator in `f32compop_p.h`, wrapped by `CompOp_TypeA` (the mask multiplies the source) or `CompOp_TypeB` (the mask interpolates the output, also used for type C). `get_comp_op_fill_func_f32()` in `f32piperuntime.cpp` picks them; the types match `comp_op_info_table`. No simplifier or context change was needed.
+  * **Colors outside 0..1:** Porter-Duff operators, `PLUS` and `MODULATE` never clamp color; `PLUS` clamps alpha only. `MINUS` and `LINEAR_BURN` clamp at 0, so negative destination colors become 0 even if the source is transparent. Blend modes (`MULTIPLY` onward) are only defined for 0..1; the tested unusual values (alpha near 0, colors up to 1e6) give no NaN or infinity. Products above about 1e38 can overflow.
+  * **Dodge and burn** compare before they divide, so they need no guard value (8-bit uses 0.001). **`LINEAR_BURN`** multiplies the source by the mask, as 8-bit does.
+  * **Results:** largest error against the double-precision reference 5.2e-7 (limit 1e-6, relative for values above 1); at most 2 levels from the 8-bit JIT.
+  * **8-bit bug found, not fixed:** JIT pipelines use the unused byte of `XRGB32` sources as alpha if it's not 0xFF. Blits: `COLOR_DODGE`, `COLOR_BURN`, `LINEAR_LIGHT`, `SOFT_LIGHT`. Pattern fills: nearly all operators, including `SRC_OVER` and `SRC_COPY`. The JIT comparison sets the byte to 0xFF. Float targets are not affected.
+  * **8-bit comments found wrong, not changed:** the formulas of `EXCLUSION` and `MINUS` in `compopsimplifyimpl_p.h` lack `Sca.(1 - Da)`; the JIT code is right.
+  * **Tests:** `bl_test_context_float` (496511 checks with JIT, 495575 without, where the JIT comparison is skipped) has four new operator tests, and random operators in the thread scenes. In a scratch copy with identical sources: 8-bit output byte-identical to F5 (GCC no-JIT); ASAN/UBSAN and ThreadSanitizer reported nothing; all 8 deliberate defects were caught.
+  * **Time (30 circles of radius 195 on 1920x1080, GCC no-JIT, synchronous, float):** `SRC_OVER` 2.8 ms, `PLUS` 4.9 ms, `MULTIPLY` 7.2 ms, `OVERLAY` 9.0 ms, `COLOR_DODGE` 12.4 ms, `SOFT_LIGHT` 17.9 ms.
+  * **Suites:** same configurations and results as F5: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
