@@ -24,9 +24,11 @@ struct RenderFetchData;
 
 //! Source data that belongs to a \ref RenderCommand, but stored separately.
 union RenderCommandSource {
-  //! Solid data - only holds the first 8 bytes of \ref Pipeline::FetchData::Solid, which is enough for all targets that
-  //! support asynchronous rendering. The size of \ref RenderCommand is important, so it doesn't provide more storage.
+  //! Solid data - only holds the first 8 bytes of \ref Pipeline::FetchData::Solid, which is enough for 8-bit targets.
   uint64_t solid_prgb64;
+  //! Solid data used by floating point targets, which need 16 bytes. The size of \ref RenderCommand is important, so the
+  //! data is allocated by `WorkerManager` and stays valid until the batch is finished (it's never released explicitly).
+  const Pipeline::FetchData::Solid* solid_data;
   //! Fetch data.
   RenderFetchData* fetch_data;
 
@@ -49,6 +51,9 @@ enum class RenderCommandType : uint8_t {
 enum class RenderCommandFlags : uint8_t {
   //! No flags specified.
   kNoFlags = 0x00u,
+
+  //! The command holds `_source.solid_data` (the operation is solid, but the data doesn't fit into the command).
+  kHasSolidDataPtr = 0x08u,
 
   //! The command holds `_source.fetch_data` (the operation is non-solid, fetch-data is valid and used).
   kHasStyleFetchData = 0x10u,
@@ -275,11 +280,13 @@ struct RenderCommand {
     return &_payload.box.box_i;
   }
 
-  //! Returns `_source.solid_prgb64` or `_source.fetch_data` casted properly to `Pipeline::FetchData` type.
+  //! Returns `_source.solid_prgb64`, `_source.solid_data`, or `_source.fetch_data` casted properly to `Pipeline::FetchData` type.
   BL_INLINE const void* get_pipe_fetch_data() const noexcept {
     const void* data = &_source.solid_prgb64;
     if (has_style_fetch_data())
       data = &_source.fetch_data->pipeline_data;
+    else if (has_flag(RenderCommandFlags::kHasSolidDataPtr))
+      data = _source.solid_data;
     return data;
   }
 

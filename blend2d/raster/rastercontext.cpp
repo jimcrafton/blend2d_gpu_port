@@ -608,12 +608,19 @@ static BLResult BL_CDECL get_style_impl(const BLContextImpl* base_impl, BLContex
   }
 }
 
-// Tests whether pixels of `image` can be used as a source or mask by the rendering context. Floating point pixels cannot
-// be fetched by pipelines that target 8-bit formats.
+// Tests whether pixels of `image` can be used as a source by the rendering context. Floating point pixels cannot be
+// fetched by pipelines that target 8-bit formats.
 //
-// TODO: [Float Pipeline] Floating point targets don't support images and masks yet.
+// TODO: [Float Pipeline] Floating point targets don't support images yet.
 static BL_INLINE bool is_image_source_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
   return image_impl->format != BL_FORMAT_PRGB128F && !ctx_impl->render_target_info.is_float();
+}
+
+// Tests whether pixels of `image` can be used as a mask by the rendering context.
+static BL_INLINE bool is_mask_image_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
+  if (ctx_impl->render_target_info.is_float())
+    return image_impl->format == BL_FORMAT_A8;
+  return image_impl->format != BL_FORMAT_PRGB128F;
 }
 
 static BL_INLINE bool is_style_supported(const BLRasterContextImpl* ctx_impl, const BLObjectCore* style, BLObjectType style_type) noexcept {
@@ -1794,7 +1801,7 @@ static BLResult BL_CDECL restore_impl(BLContextImpl* base_impl, const BLContextC
       on_after_flatten_tolerance_changed(ctx_impl);
       on_after_offset_parameter_changed(ctx_impl);
 
-      context_flags_to_keep &= ~ContextFlags::kSharedStateFill;
+      context_flags_to_keep &= ~(ContextFlags::kSharedStateFill | ContextFlags::kSharedStateStrokeBase);
     }
 
     if (!bl_test_flag(current_flags, ContextFlags::kWeakStateClip)) {
@@ -2010,7 +2017,7 @@ static BLResult BL_CDECL set_approximation_options_impl(BLContextImpl* base_impl
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
   on_before_config_change(ctx_impl);
-  ctx_impl->context_flags &= ~(ContextFlags::kWeakStateConfig | ContextFlags::kSharedStateFill);
+  ctx_impl->context_flags &= ~(ContextFlags::kWeakStateConfig | ContextFlags::kSharedStateFill | ContextFlags::kSharedStateStrokeBase);
 
   BLApproximationOptions& dst = ctx_impl->internal_state.approximation_options;
   dst.flatten_mode = uint8_t(flatten_mode);
@@ -2535,7 +2542,20 @@ static BL_INLINE BLResult enqueue_command(
   constexpr uint32_t kRetainsStyleFetchDataShift = IntOps::bit_shift_of(uint32_t(RenderCommandFlags::kRetainsStyleFetchData));
 
   if (fetch_data->is_solid()) {
-    command->_source.solid_prgb64 = static_cast<RenderFetchDataSolid*>(fetch_data)->pipeline_data.prgb64;
+    const Pipeline::FetchData::Solid& solid = static_cast<RenderFetchDataSolid*>(fetch_data)->pipeline_data;
+
+    if (ctx_impl->render_target_info.is_float()) {
+      Pipeline::FetchData::Solid* solid_data = mgr._allocator.allocNoAlignT<Pipeline::FetchData::Solid>();
+      if (BL_UNLIKELY(!solid_data))
+        return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
+
+      *solid_data = solid;
+      command->add_flags(RenderCommandFlags::kHasSolidDataPtr);
+      command->_source.solid_data = solid_data;
+    }
+    else {
+      command->_source.solid_prgb64 = solid.prgb64;
+    }
   }
   else {
     uint32_t batch_id = mgr.current_batch_id();
@@ -2889,9 +2909,13 @@ BL_NOINLINE BLResult fill_clipped_edges<kAsync>(BLRasterContextImpl* ctx_impl, D
     return result;
   }
 
-  return enqueue_command(ctx_impl, command, qy0, ds.fetch_data, [&](RenderCommand* command) noexcept {
+  result = enqueue_command(ctx_impl, command, qy0, ds.fetch_data, [&](RenderCommand* command) noexcept {
     command->_payload.analytic.state_slot_index = ctx_impl->worker_mgr().next_state_slot_index();
   });
+
+  if (BL_UNLIKELY(result != BL_SUCCESS))
+    work_data.revert_edge_builder();
+  return result;
 }
 
 // bl::RasterEngine - ContextImpl - Internals - Fill Unclipped Path
@@ -3283,6 +3307,10 @@ BL_NOINLINE BLResult fill_clipped_box_masked_a<kAsync>(
 
   return enqueue_command(ctx_impl, command, qy0, ds.fetch_data, [&](RenderCommand* command) noexcept {
     ObjectInternal::retain_impl<RCMode::kMaybe>(command->_payload.box_mask_a.mask_image_i.ptr);
+
+    // The command must be marked, otherwise the mask would not be released when the batch is finished.
+    command->add_flags(RenderCommandFlags::kRetainsMaskImageData);
+    ctx_impl->worker_mgr()._command_appender.mark_fetch_data();
   });
 }
 
@@ -3794,7 +3822,7 @@ static BLResult BL_CDECL fill_mask_d_impl(BLContextImpl* base_impl, const BLPoin
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, ImageInternal::get_impl(mask))))
+  if (BL_UNLIKELY(!is_mask_image_supported(ctx_impl, ImageInternal::get_impl(mask))))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI mask_rect;
@@ -3811,7 +3839,7 @@ static BLResult BL_CDECL fill_mask_d_rgba32_impl(BLContextImpl* base_impl, const
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, ImageInternal::get_impl(mask))))
+  if (BL_UNLIKELY(!is_mask_image_supported(ctx_impl, ImageInternal::get_impl(mask))))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI mask_rect;
@@ -3828,7 +3856,7 @@ static BLResult BL_CDECL fill_mask_d_ext_impl(BLContextImpl* base_impl, const BL
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, ImageInternal::get_impl(mask))))
+  if (BL_UNLIKELY(!is_mask_image_supported(ctx_impl, ImageInternal::get_impl(mask))))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI mask_rect;
@@ -3853,7 +3881,7 @@ static BLResult BL_CDECL fill_mask_i_impl(BLContextImpl* base_impl, const BLPoin
 
   BLImageImpl* mask_impl = ImageInternal::get_impl(mask);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, mask_impl)))
+  if (BL_UNLIKELY(!is_mask_image_supported(ctx_impl, mask_impl)))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLBoxI dst_box;
@@ -3878,7 +3906,7 @@ static BLResult BL_CDECL fill_mask_i_rgba32_impl(BLContextImpl* base_impl, const
 
   BLImageImpl* mask_impl = ImageInternal::get_impl(mask);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, mask_impl)))
+  if (BL_UNLIKELY(!is_mask_image_supported(ctx_impl, mask_impl)))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLBoxI dst_box;
@@ -3903,7 +3931,7 @@ static BLResult BL_CDECL fill_mask_i_ext_impl(BLContextImpl* base_impl, const BL
 
   BLImageImpl* mask_impl = ImageInternal::get_impl(mask);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, mask_impl)))
+  if (BL_UNLIKELY(!is_mask_image_supported(ctx_impl, mask_impl)))
     return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLBoxI dst_box;
@@ -4361,10 +4389,6 @@ static BLResult attach(BLRasterContextImpl* ctx_impl, BLImageCore* image, const 
   BLSizeI size = ImageInternal::get_impl(image)->size;
 
   bool is_float = format == BL_FORMAT_PRGB128F;
-
-  // TODO: [Float Pipeline] Asynchronous rendering is not supported by floating point targets yet.
-  if (BL_UNLIKELY(is_float && options->thread_count))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   uint32_t target_component_type = is_float ? RenderTargetInfo::kPixelComponentFloat32 : RenderTargetInfo::kPixelComponentUInt8;
 

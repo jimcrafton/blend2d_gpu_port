@@ -150,87 +150,50 @@ public:
   //! \}
 };
 
+// NOTE: Commands that fill boxes are clipped to the current band and then processed the same way as synchronous commands.
+
 static BL_INLINE CommandStatus fill_box_a(ProcData& proc_data, const RenderCommand& command) noexcept {
-  int y0 = bl_max(command.box_i().y0, int(proc_data.bandY0()));
-  int y1 = bl_min(command.box_i().y1, int(proc_data.bandY1()));
-
-  if (y0 < y1) {
-    Pipeline::FillData fill_data;
-    fill_data.init_box_a_8bpc(command.alpha(), command.box_i().x0, y0, command.box_i().x1, y1);
-
-    Pipeline::FillFunc fill_func = command.pipe_dispatch_data()->fill_func;
-    Pipeline::FetchFunc fetch_func = command.pipe_dispatch_data()->fetch_func;
-    const void* fetch_data = command.get_pipe_fetch_data();
-
-    if (fetch_func == nullptr) {
-      fill_func(&proc_data.work_data()->ctx_data, &fill_data, fetch_data);
-    }
-    else {
-      // TODO:
-    }
-  }
-
-  return CommandStatus(command.box_i().y1 <= int(proc_data.bandY1()));
-}
-
-static BL_INLINE CommandStatus fill_box_u(ProcData& proc_data, const RenderCommand& command) noexcept {
-  int y0 = bl_max(command.box_i().y0, int(proc_data.bandFixedY0()));
-  int y1 = bl_min(command.box_i().y1, int(proc_data.bandFixedY1()));
-
-  if (y0 < y1) {
-    Pipeline::FillData fill_data;
-    Pipeline::BoxUToMaskData boxUToMaskData;
-
-    if (fill_data.init_box_u_8bpc_24x8(command.alpha(), command.box_i().x0, y0, command.box_i().x1, y1, boxUToMaskData)) {
-      Pipeline::FillFunc fill_func = command.pipe_dispatch_data()->fill_func;
-      Pipeline::FetchFunc fetch_func = command.pipe_dispatch_data()->fetch_func;
-      const void* fetch_data = command.get_pipe_fetch_data();
-
-      if (fetch_func == nullptr) {
-        fill_func(&proc_data.work_data()->ctx_data, &fill_data, fetch_data);
-      }
-      else {
-        // TODO:
-      }
-    }
-  }
-
-  return CommandStatus(command.box_i().y1 <= int(proc_data.bandFixedY1()));
-}
-
-static CommandStatus fillBoxMaskA(ProcData& proc_data, const RenderCommand& command) noexcept {
-  const RenderCommand::FillBoxMaskA& payload = command._payload.box_mask_a;
-  const BLBoxI& box_i = payload.box_i;
+  const BLBoxI& box_i = command.box_i();
 
   int y0 = bl_max(box_i.y0, int(proc_data.bandY0()));
   int y1 = bl_min(box_i.y1, int(proc_data.bandY1()));
 
   if (y0 < y1) {
-    uint32_t maskX = uint32_t(payload.mask_offset_i.x);
-    uint32_t maskY = uint32_t(payload.mask_offset_i.y) + uint32_t(y0 - box_i.y0);
+    CommandProcSync::fill_box_a(
+      *proc_data.work_data(), *command.pipe_dispatch_data(), command.alpha(), BLBoxI(box_i.x0, y0, box_i.x1, y1), command.get_pipe_fetch_data());
+  }
 
-    const BLImageImpl* mask_impl = payload.mask_image_i.ptr;
-    const uint8_t* mask_data = (static_cast<const uint8_t*>(mask_impl->pixel_data) + intptr_t(maskY) * mask_impl->stride) + maskX * (mask_impl->depth / 8u);
+  return CommandStatus(box_i.y1 <= int(proc_data.bandY1()));
+}
 
-    Pipeline::MaskCommand mask_commands[2];
-    Pipeline::MaskCommandType vMaskCmd = command.alpha() >= 255 ? Pipeline::MaskCommandType::kVMaskA8WithGA : Pipeline::MaskCommandType::kVMaskA8WithoutGA;
+static BL_INLINE CommandStatus fill_box_u(ProcData& proc_data, const RenderCommand& command) noexcept {
+  const BLBoxI& box_u = command.box_i();
 
-    mask_commands[0].init_vmask(vMaskCmd, uint32_t(box_i.x0), uint32_t(box_i.x1), mask_data, mask_impl->stride);
-    mask_commands[1].init_repeat();
+  int y0 = bl_max(box_u.y0, int(proc_data.bandFixedY0()));
+  int y1 = bl_min(box_u.y1, int(proc_data.bandFixedY1()));
 
-    Pipeline::FillData fill_data;
-    fill_data.init_mask_a(command.alpha(), box_i.x0, y0, box_i.x1, y1, mask_commands);
+  if (y0 < y1) {
+    CommandProcSync::fill_box_u(
+      *proc_data.work_data(), *command.pipe_dispatch_data(), command.alpha(), BLBoxI(box_u.x0, y0, box_u.x1, y1), command.get_pipe_fetch_data());
+  }
 
-    Pipeline::FillFunc fill_func = command.pipe_dispatch_data()->fill_func;
-    Pipeline::FetchFunc fetch_func = command.pipe_dispatch_data()->fetch_func;
-    const void* fetch_data = command.get_pipe_fetch_data();
+  return CommandStatus(box_u.y1 <= int(proc_data.bandFixedY1()));
+}
 
-    if (fetch_func == nullptr) {
-      fill_func(&proc_data.work_data()->ctx_data, &fill_data, fetch_data);
-    }
-    else {
-      // TODO:
-    }
+static CommandStatus fillBoxMaskA(ProcData& proc_data, const RenderCommand& command) noexcept {
+  const BLBoxI& box_i = command._payload.box_mask_a.box_i;
+
+  int y0 = bl_max(box_i.y0, int(proc_data.bandY0()));
+  int y1 = bl_min(box_i.y1, int(proc_data.bandY1()));
+
+  if (y0 < y1) {
+    RenderCommand::FillBoxMaskA payload = command._payload.box_mask_a;
+    payload.mask_offset_i.y += y0 - box_i.y0;
+    payload.box_i.y0 = y0;
+    payload.box_i.y1 = y1;
+
+    CommandProcSync::fill_box_masked_a(
+      *proc_data.work_data(), *command.pipe_dispatch_data(), command.alpha(), payload, command.get_pipe_fetch_data());
   }
 
   return CommandStatus(box_i.y1 <= int(proc_data.bandY1()));
@@ -449,21 +412,12 @@ SaveState:
   proc_state.active = active;
 
   if (ras.has_bounds()) {
-    Pipeline::FillFunc fill_func = command.pipe_dispatch_data()->fill_func;
-    Pipeline::FetchFunc fetch_func = command.pipe_dispatch_data()->fetch_func;
-    const void* fetch_data = command.get_pipe_fetch_data();
-
     fill_data.analytic.box.x0 = int(ras._cellMinX);
     fill_data.analytic.box.x1 = int(bl_min(dst_width, IntOps::align_up(ras._cellMaxX + 1, BL_PIPE_PIXELS_PER_ONE_BIT)));
     fill_data.analytic.box.y0 = int(ras._band_offset);
     fill_data.analytic.box.y1 = int(ras._band_end) + 1;
 
-    if (fetch_func == nullptr) {
-      fill_func(&work_data.ctx_data, &fill_data, fetch_data);
-    }
-    else {
-      // TODO:
-    }
+    CommandProcSync::call_pipeline(work_data, *command.pipe_dispatch_data(), fill_data, command.get_pipe_fetch_data());
   }
 
   return CommandStatus(!edges && !active);

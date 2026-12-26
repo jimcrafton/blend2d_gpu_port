@@ -82,6 +82,63 @@ struct FillBoxA_F32 {
   }
 };
 
+template<typename CompOp>
+struct FillMask_F32 {
+  static void BL_CDECL fill_func(ContextData* ctx_data, const void* fill_data_, const void* fetch_data) noexcept {
+    const FillData::Mask* fill_data = static_cast<const FillData::Mask*>(fill_data_);
+    SpanCompositor<CompOp> compositor{ctx_data, fetch_data};
+
+    uint32_t y0 = uint32_t(fill_data->box.y0);
+    uint32_t y1 = uint32_t(fill_data->box.y1);
+
+    intptr_t dst_stride = ctx_data->dst.stride;
+    uint8_t* dst_line = static_cast<uint8_t*>(ctx_data->dst.pixel_data) + intptr_t(y0) * dst_stride;
+
+    MaskCommand* cmd = fill_data->mask_command_data;
+    float alpha = fill_data->alpha.f;
+
+    for (uint32_t y = y0; y < y1; y++, dst_line += dst_stride) {
+      MaskCommand* cmd_begin = cmd;
+
+      for (; cmd->type() != MaskCommandType::kEndOrRepeat; cmd++) {
+        size_t x = cmd->x0();
+        size_t n = cmd->x1() - x;
+
+        if (cmd->is_const_mask()) {
+          compositor.composite_cspan(dst_line, x, y, n, bl_bit_cast<float>(cmd->mask_value()));
+        }
+        else {
+          // The only variable mask that is used by floating point targets.
+          BL_ASSERT(cmd->type() == MaskCommandType::kVMaskA8WithoutGA);
+          composite_a8_span(compositor, dst_line, x, y, n, static_cast<const uint8_t*>(cmd->mask_data()), alpha);
+
+          // Advance the mask in case that the command is repeated.
+          cmd->_value.data += cmd->_mask_advance;
+        }
+      }
+
+      uint32_t repeat_count = cmd->repeat_count() - 1u;
+      cmd->update_repeat_count(repeat_count);
+      cmd = repeat_count ? cmd_begin : cmd + 1;
+    }
+  }
+
+  static BL_INLINE void composite_a8_span(const SpanCompositor<CompOp>& compositor, uint8_t* dst_line, size_t x, uint32_t y, size_t n, const uint8_t* a8, float alpha) noexcept {
+    float masks[kMaxSpanSize];
+
+    while (n) {
+      size_t count = bl_min(n, kMaxSpanSize);
+      for (size_t i = 0; i < count; i++)
+        masks[i] = float(a8[i]) / 255.0f * alpha;
+      compositor.composite_vspan(dst_line, x, y, count, masks);
+
+      a8 += count;
+      x += count;
+      n -= count;
+    }
+  }
+};
+
 //! Iterates runs of consecutive ones of a single scanline of a shadow bit-buffer.
 //!
 //! The iterator zeroes all BitWords it visits as the buffer must be zero after the pipeline is done with it.

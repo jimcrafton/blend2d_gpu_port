@@ -653,8 +653,85 @@ static void test_context_fill_mask_threads() {
   }
 }
 
-// Floating point images can be neither a source of an 8-bit render target nor a target of an asynchronous rendering
-// context at the moment. Rendering to a floating point target is tested by `bl_test_context_float`.
+// The rendering context must not retain the mask after the rendering has finished.
+static void test_context_fill_mask_release() {
+  INFO("Testing whether fill_mask releases the mask image");
+
+  static uint32_t destroy_count;
+  static constexpr uint32_t thread_counts[] = { 0, 1, 2, 4 };
+
+  uint8_t mask_data[32 * 32];
+  memset(mask_data, 0xFF, sizeof(mask_data));
+
+  for (uint32_t thread_count : thread_counts) {
+    destroy_count = 0;
+
+    BLImage dst;
+    BLImage mask;
+    EXPECT_SUCCESS(dst.create(32, 32, BL_FORMAT_PRGB32));
+    EXPECT_SUCCESS(mask.create_from_data(32, 32, BL_FORMAT_A8, mask_data, 32, BL_DATA_ACCESS_READ, [](void*, void*, void*) noexcept { destroy_count++; }, nullptr));
+
+    BLContextCreateInfo create_info {};
+    create_info.thread_count = thread_count;
+
+    BLContext ctx;
+    EXPECT_SUCCESS(ctx.begin(dst, create_info));
+    EXPECT_SUCCESS(ctx.fill_mask(BLPointI(0, 0), mask, BLRgba32(0xFFFFFFFFu)));
+    EXPECT_SUCCESS(ctx.fill_mask(BLPointI(5, 5), mask, BLRgba32(0xFF00FF00u)));
+    EXPECT_SUCCESS(mask.reset());
+    EXPECT_SUCCESS(ctx.end());
+
+    EXPECT_EQ(destroy_count, 1u).message("mask destroyed %u times (thread_count=%u)", destroy_count, thread_count);
+  }
+}
+
+static void render_strokes_with_options(BLImage& dst, uint32_t thread_count) {
+  BLContextCreateInfo create_info {};
+  create_info.thread_count = thread_count;
+
+  EXPECT_SUCCESS(dst.create(400, 400, BL_FORMAT_PRGB32));
+
+  BLPath path;
+  EXPECT_SUCCESS(path.move_to(20, 380));
+  EXPECT_SUCCESS(path.cubic_to(100, -200, 250, 600, 380, 20));
+  EXPECT_SUCCESS(path.quad_to(300, 390, 200, 200));
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.clear_all());
+  EXPECT_SUCCESS(ctx.set_stroke_width(20.0));
+  EXPECT_SUCCESS(ctx.save());
+  EXPECT_SUCCESS(ctx.stroke_path(path, BLRgba32(0x80FF0000u)));
+
+  BLApproximationOptions options = ctx.approximation_options();
+  options.offset_parameter = 0.9;
+  EXPECT_SUCCESS(ctx.set_approximation_options(options));
+  EXPECT_SUCCESS(ctx.stroke_path(path, BLRgba32(0x8000FF00u)));
+
+  EXPECT_SUCCESS(ctx.restore());
+  EXPECT_SUCCESS(ctx.stroke_path(path, BLRgba32(0x800000FFu)));
+  EXPECT_SUCCESS(ctx.end());
+}
+
+// Approximation options that change between strokes must be used by asynchronous rendering as well.
+static void test_context_stroke_options_threads() {
+  INFO("Testing strokes with changing approximation options and various thread counts");
+
+  static constexpr uint32_t thread_counts[] = { 1, 2, 4 };
+
+  BLImage reference;
+  render_strokes_with_options(reference, 0);
+
+  for (uint32_t thread_count : thread_counts) {
+    BLImage output;
+    render_strokes_with_options(output, thread_count);
+    EXPECT_TRUE(output.equals(reference))
+      .message("Strokes differ from synchronous rendering (thread_count=%u)", thread_count);
+  }
+}
+
+// Floating point images cannot be a source of an 8-bit render target at the moment. Rendering to a floating point target
+// is tested by `bl_test_context_float`.
 static void test_context_prgb128f_refused() {
   INFO("Testing that unsupported uses of PRGB128F images are refused");
 
@@ -670,7 +747,7 @@ static void test_context_prgb128f_refused() {
       create_info.thread_count = thread_count;
 
       BLContext float_ctx;
-      EXPECT_EQ(float_ctx.begin(float_img, create_info), thread_count ? BL_ERROR_NOT_IMPLEMENTED : BL_SUCCESS);
+      EXPECT_SUCCESS(float_ctx.begin(float_img, create_info));
       EXPECT_SUCCESS(float_ctx.end());
 
       BLImage dst;
@@ -730,6 +807,8 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_state(ctx);
   test_context_blit_fill_clip(ctx);
   test_context_fill_mask_threads();
+  test_context_fill_mask_release();
+  test_context_stroke_options_threads();
   test_context_prgb128f_refused();
 }
 

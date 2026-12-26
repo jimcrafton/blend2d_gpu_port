@@ -652,10 +652,289 @@ static void test_exact_coverage() {
   }
 }
 
+// Tests rectangles that have fractional coordinates, which are not rendered by the rasterizer.
+static void test_fractional_rects() {
+  printf("Testing coverage of fractional rectangles\n");
+
+  constexpr int kW = 150;
+  constexpr int kH = 20;
+  static const double alphas[] = { 1.0, 0.7, 1.0 / 512.0 };
+
+  BLRandom rnd(0x4321);
+  const BLRgba color(4.0f, 0.5f, -0.25f, 1.0f);
+
+  for (int n = 0; n < 1500; n++) {
+    // Small rectangles are important, because edges can share the same pixel. Coordinates are multiplies of 1/256.
+    int max_w = n % 3 == 0 ? 512 : kW * 256;
+    int max_h = n % 5 <= 1 ? 512 : kH * 256;
+    int x0 = int(rnd.next_uint32() % unsigned(kW * 256 - 1));
+    int y0 = int(rnd.next_uint32() % unsigned(kH * 256 - 1));
+    int x1 = std::min(x0 + 1 + int(rnd.next_uint32() % unsigned(max_w)), kW * 256);
+    int y1 = std::min(y0 + 1 + int(rnd.next_uint32() % unsigned(max_h)), kH * 256);
+
+    // Only some edges are fractional.
+    if (n & 0x10) x0 &= ~0xFF;
+    if (n & 0x20) x1 = (x1 + 0xFF) & ~0xFF;
+    if (n & 0x40) y0 &= ~0xFF;
+    if (n & 0x80) y1 = (y1 + 0xFF) & ~0xFF;
+
+    BLRect rect(x0 / 256.0, y0 / 256.0, (x1 - x0) / 256.0, (y1 - y0) / 256.0);
+    double alpha = alphas[n % 3];
+    bool src_copy = (n & 4) != 0;
+
+    BLImage img = make_image(kW, kH);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.fill_all(BLRgba(1.0f, 1.0f, 1.0f, 1.0f)), BL_SUCCESS);
+    CHECK_RESULT(ctx.set_comp_op(src_copy ? BL_COMP_OP_SRC_COPY : BL_COMP_OP_SRC_OVER), BL_SUCCESS);
+    CHECK_RESULT(ctx.set_global_alpha(alpha), BL_SUCCESS);
+
+    // A fractional clip must provide the same result as a fractional rectangle.
+    if (n & 8) {
+      CHECK_RESULT(ctx.clip_to_rect(rect), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(color), BL_SUCCESS);
+    }
+    else {
+      CHECK_RESULT(ctx.fill_rect(rect, color), BL_SUCCESS);
+    }
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    double max_error = 0.0;
+    for (int y = 0; y < kH; y++) {
+      double cy = std::max(std::min(y + 1.0, y1 / 256.0) - std::max(double(y), y0 / 256.0), 0.0);
+      for (int x = 0; x < kW; x++) {
+        double cx = std::max(std::min(x + 1.0, x1 / 256.0) - std::max(double(x), x0 / 256.0), 0.0);
+        double m = cx * cy * alpha;
+        Pixel p = pixel_at(img, x, y);
+
+        max_error = std::max(max_error, std::abs(double(p.r) - (4.0 * m + 1.0 - m)));
+        max_error = std::max(max_error, std::abs(double(p.g) - (0.5 * m + 1.0 - m)));
+        max_error = std::max(max_error, std::abs(double(p.b) - (-0.25 * m + 1.0 - m)));
+        max_error = std::max(max_error, std::abs(double(p.a) - 1.0));
+      }
+    }
+    CHECK(max_error <= 5e-7, "n=%d rect=[%g %g %g %g] error=%g", n, rect.x, rect.y, rect.w, rect.h, max_error);
+  }
+}
+
+// Float Tests - Masks and Threads
+// ===============================
+
+static const uint32_t thread_counts[] = { 0, 1, 2, 4, 8 };
+
+static BLImage make_a8_mask(int w, int h, uint64_t seed) {
+  BLImage mask = make_image(w, h, BL_FORMAT_A8);
+  BLImageData data;
+  CHECK_RESULT(mask.make_mutable(&data), BL_SUCCESS);
+
+  BLRandom rnd(seed);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      static_cast<uint8_t*>(data.pixel_data)[intptr_t(y) * data.stride + x] = uint8_t(seed ? rnd.next_uint32() >> 24 : uint32_t(x + y));
+  return mask;
+}
+
+static void test_masks() {
+  printf("Testing A8 masks\n");
+
+  constexpr int kSize = 256;
+  static const double alphas[] = { 1.0, 0.5, 1.0 / 512.0 };
+
+  BLImage mask = make_a8_mask(kSize, kSize, 0);
+  const BLRgba white(1.0f, 1.0f, 1.0f, 1.0f);
+
+  for (uint32_t thread_count : thread_counts) {
+    for (double alpha : alphas) {
+      for (int mode = 0; mode < 4; mode++) {
+        BLContextCreateInfo create_info {};
+        create_info.thread_count = thread_count;
+
+        BLImage img = make_image(kSize, kSize);
+        BLContext ctx;
+        CHECK_RESULT(ctx.begin(img, create_info), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_global_alpha(alpha), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_comp_op(mode & 1 ? BL_COMP_OP_SRC_COPY : BL_COMP_OP_SRC_OVER), BL_SUCCESS);
+
+        // The first two modes use the whole mask, others use a part of it, which is partially clipped.
+        if (mode < 2)
+          CHECK_RESULT(ctx.fill_mask(BLPointI(0, 0), mask, white), BL_SUCCESS);
+        else
+          CHECK_RESULT(ctx.fill_mask(BLPoint(-7.0, 11.0), mask, BLRectI(3, 5, 200, 181), white), BL_SUCCESS);
+        CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+        size_t mismatches = 0;
+        for (int y = 0; y < kSize; y++) {
+          for (int x = 0; x < kSize; x++) {
+            bool inside = mode < 2 || (x < 193 && y >= 11 && y < 192);
+            int mx = mode < 2 ? x : x + 7 + 3;
+            int my = mode < 2 ? y : y - 11 + 5;
+            float m = inside ? float((mx + my) & 0xFF) / 255.0f * float(alpha) : 0.0f;
+
+            Pixel p = pixel_at(img, x, y);
+            mismatches += p.r != m || p.g != m || p.b != m || p.a != m;
+          }
+        }
+        CHECK(mismatches == 0, "threads=%u alpha=%g mode=%d - %zu pixels are wrong", thread_count, alpha, mode, mismatches);
+
+        // A fully opaque mask must provide exactly the global alpha.
+        if (mode == 0)
+          CHECK_PIXEL(img, 255, 0, alpha, alpha, alpha, alpha, 0.0);
+      }
+    }
+  }
+}
+
+// Renders many operations, which depend on each other, so everything that is supported by floating point targets is used.
+static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFace& face, const BLImage& mask) {
+  BLRandom rnd(seed);
+  int w = 1 + int(rnd.next_uint32() % 700u);
+  int h = 1 + int(rnd.next_uint32() % 500u);
+
+  BLImage img = make_image(w, h);
+  BLContextCreateInfo create_info {};
+  create_info.thread_count = thread_count;
+
+  BLContext ctx;
+  CHECK_RESULT(ctx.begin(img, create_info), BL_SUCCESS);
+  CHECK(thread_count == 0 || ctx.thread_count() == thread_count, "%u threads requested, %u acquired", thread_count, ctx.thread_count());
+
+  BLFont font;
+  CHECK_RESULT(font.create_from_face(face, 24.0f), BL_SUCCESS);
+
+  auto rand = [&](double lo, double hi) { return lo + rnd.next_double() * (hi - lo); };
+  auto x = [&]() { return rand(-20.0, w + 20.0); };
+  auto y = [&]() { return rand(-20.0, h + 20.0); };
+  auto rand_color = [&]() {
+    float r = float(rand(-0.5, 3.0)), g = float(rand(0.0, 1.0)), b = float(rand(0.0, 1.0)), a = float(rand(0.0, 1.2));
+    return BLRgba(r, g, b, a);
+  };
+  auto rand_path = [&](int segments) {
+    BLPath path;
+    double px = x(), py = y();
+    path.move_to(px, py);
+    for (int i = 0; i < segments; i++) {
+      double x0 = x(), y0 = y(), x1 = x(), y1 = y(), x2 = x(), y2 = y();
+      if (i % 3 == 0) path.line_to(x0, y0);
+      if (i % 3 == 1) path.quad_to(x0, y0, x1, y1);
+      if (i % 3 == 2) path.cubic_to(x0, y0, x1, y1, x2, y2);
+    }
+    return path;
+  };
+
+  int saved = 0;
+  for (int i = 0; i < 60; i++) {
+    BLResult result = BL_SUCCESS;
+    BLRgba color = rand_color();
+    BLRect rect(x(), 0.0, rand(0.1, w), rand(0.1, h));
+    rect.y = y();
+
+    switch (rnd.next_uint32() % 16u) {
+      case 0: result = ctx.fill_rect(BLRectI(int(rect.x), int(rect.y), int(rect.w) + 1, int(rect.h) + 1), color); break;
+      case 1: result = ctx.fill_rect(rect, color); break;
+      case 2: result = ctx.fill_mask(BLPointI(int(rect.x), int(rect.y)), mask, color); break;
+      case 3: result = ctx.fill_path(rand_path(4), color); break;
+      case 4: result = ctx.fill_path(rand_path(60), color); break;
+      case 5: result = ctx.stroke_path(rand_path(7), color); break;
+      case 6: result = ctx.stroke_circle(rect.x, rect.y, rect.w * 0.5, color); break;
+      case 7: result = ctx.fill_utf8_text(BLPoint(rect.x * 0.5, rect.y), font, "Threads gjpq 0123", SIZE_MAX, color); break;
+      case 8: result = ctx.stroke_utf8_text(BLPoint(rect.x * 0.5, rect.y), font, "Threads", SIZE_MAX, color); break;
+      case 9: result = ctx.set_global_alpha(rand(0.3, 1.0)); break;
+      case 10: result = ctx.set_comp_op(rnd.next_uint32() % 4u ? BL_COMP_OP_SRC_OVER : BL_COMP_OP_SRC_COPY); break;
+      case 11: result = ctx.set_stroke_width(rand(0.1, 20.0)); break;
+
+      case 12: {
+        BLApproximationOptions options = ctx.approximation_options();
+        options.flatten_tolerance = rand(0.0005, 0.3);
+        options.simplify_tolerance = rand(0.0001, 0.3);
+        options.offset_parameter = rand(0.2, 0.9);
+        result = ctx.set_approximation_options(options);
+        break;
+      }
+
+      case 13: {
+        result = ctx.save();
+        saved++;
+        break;
+      }
+
+      case 14: {
+        if (saved) {
+          result = ctx.restore();
+          saved--;
+        }
+        break;
+      }
+
+      default: {
+        // Translation is the only transformation that can be used with masks.
+        double tx = rand(-10.0, 10.0);
+        if (rnd.next_uint32() & 1) {
+          result = ctx.translate(std::floor(tx), 3.0);
+        }
+        else {
+          CHECK_RESULT(ctx.save(), BL_SUCCESS);
+          CHECK_RESULT(ctx.clip_to_rect(rect), BL_SUCCESS);
+          CHECK_RESULT(ctx.rotate(tx), BL_SUCCESS);
+          CHECK_RESULT(ctx.fill_rect(BLRect(0.0, 0.0, w, h), color), BL_SUCCESS);
+          CHECK_RESULT(ctx.stroke_rect(BLRect(5.0, 5.0, w, h), color), BL_SUCCESS);
+          CHECK_RESULT(ctx.fill_all(rand_color()), BL_SUCCESS);
+          result = ctx.restore();
+        }
+        break;
+      }
+    }
+    CHECK_RESULT(result, BL_SUCCESS);
+  }
+
+  CHECK_RESULT(ctx.end(), BL_SUCCESS);
+  return img;
+}
+
+static void test_threads() {
+  printf("Testing that rendering doesn't depend on the number of threads\n");
+
+  BLFontData font_data;
+  BLFontFace face;
+  CHECK_RESULT(font_data.create_from_data(resource_abeezee_regular_ttf, sizeof(resource_abeezee_regular_ttf)), BL_SUCCESS);
+  CHECK_RESULT(face.create_from_data(font_data, 0), BL_SUCCESS);
+
+  BLImage mask = make_a8_mask(150, 130, 0x1111);
+
+  for (uint32_t seed = 0; seed < 150; seed++) {
+    BLImage reference = render_mixed_scene(0, seed, face, mask);
+    for (uint32_t thread_count : thread_counts) {
+      BLImage img = render_mixed_scene(thread_count, seed, face, mask);
+      CHECK(img.equals(reference), "seed=%u threads=%u", seed, thread_count);
+    }
+  }
+
+  // Many commands having a different color, which must not be mixed - this requires multiple command queues.
+  for (uint32_t thread_count : thread_counts) {
+    constexpr int kSize = 128;
+    BLContextCreateInfo create_info {};
+    create_info.thread_count = thread_count;
+
+    BLImage img = make_image(kSize, kSize);
+    BLContext ctx;
+    CHECK_RESULT(ctx.begin(img, create_info), BL_SUCCESS);
+    for (int y = 0; y < kSize; y++)
+      for (int x = 0; x < kSize; x++)
+        CHECK_RESULT(ctx.fill_rect(BLRectI(x, y, 1, 1), BLRgba(float(x), float(y), float(x * y) + 0.5f, 1.0f)), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+    for (int y = 0; y < kSize; y++)
+      for (int x = 0; x < kSize; x++)
+        CHECK_PIXEL(img, x, y, double(x), double(y), double(x * y) + 0.5, 1.0, 0.0);
+  }
+}
+
 // Float Tests - Cross-Check
 // =========================
 
-static BLImage render_scene(BLFormat format, int w, int h, uint64_t seed, BLFontFace& face) {
+// Scenes that use the rasterizer and aligned rectangles are followed by scenes that use fractional rectangles and masks.
+static constexpr uint32_t kPathSceneCount = 5000;
+static constexpr uint32_t kMaskSceneCount = 2000;
+
+static BLImage render_scene(BLFormat format, int w, int h, uint64_t seed, BLFontFace& face, const BLImage& mask) {
   BLImage img = make_image(w, h, format);
   BLContextCreateInfo create_info {};
   create_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
@@ -688,7 +967,7 @@ static BLImage render_scene(BLFormat format, int w, int h, uint64_t seed, BLFont
   BLRgba32 color = rand_color((seed & 4) != 0);
   BLResult result = BL_SUCCESS;
 
-  switch (seed % 7) {
+  switch (seed < kPathSceneCount ? seed % 7 : 7 + seed % 2) {
     case 0: {
       int rx = int(x()), ry = int(y());
       int rw = 1 + int(rnd.next_double() * w), rh = 1 + int(rnd.next_double() * h);
@@ -739,6 +1018,19 @@ static BLImage render_scene(BLFormat format, int w, int h, uint64_t seed, BLFont
       break;
     }
 
+    case 7: {
+      double rx = x(), ry = y();
+      double rw = 0.1 + rnd.next_double() * w, rh = 0.1 + rnd.next_double() * h;
+      result = ctx.fill_rect(BLRect(rx, ry, rw, rh), color);
+      break;
+    }
+
+    case 8: {
+      int mx = int(x()), my = int(y());
+      result = ctx.fill_mask(BLPointI(mx, my), mask, color);
+      break;
+    }
+
     default: {
       ctx.clip_to_rect(BLRectI(w / 5, h / 5, w / 2 + 1, h / 2 + 1));
       double cx = x(), cy = y();
@@ -760,22 +1052,23 @@ static void test_cross_check() {
   CHECK_RESULT(font_data.create_from_data(resource_abeezee_regular_ttf, sizeof(resource_abeezee_regular_ttf)), BL_SUCCESS);
   CHECK_RESULT(face.create_from_data(font_data, 0), BL_SUCCESS);
 
+  BLImage mask = make_a8_mask(150, 130, 0x2222);
+
   // NOTE: The 8-bit context truncates coverage twice (when it's calculated and when it's multiplied by alpha) and rounds
   // colors multiple times. In very rare cases these errors add up to more than 2.5 levels - for example the component that
   // differs by 3 (seed=2144) should be 90.56, but it's 88 in the 8-bit context. So a difference of 3 is only tolerated if
   // it's exceptional. If there are more of them, verify which context is wrong first.
-  constexpr uint32_t kSceneCount = 5000;
   constexpr size_t kMaxExceptionalCount = 4;
   int max_diff = 0;
   size_t histogram[4] {};
 
-  for (uint32_t seed = 0; seed < kSceneCount; seed++) {
+  for (uint32_t seed = 0; seed < kPathSceneCount + kMaskSceneCount; seed++) {
     BLRandom size_rnd(seed + 99999u);
     int w = 20 + int(size_rnd.next_uint32() % 300u);
     int h = 20 + int(size_rnd.next_uint32() % 200u);
 
-    BLImage a = render_scene(BL_FORMAT_PRGB32, w, h, seed, face);
-    BLImage b = render_scene(BL_FORMAT_PRGB128F, w, h, seed, face);
+    BLImage a = render_scene(BL_FORMAT_PRGB32, w, h, seed, face, mask);
+    BLImage b = render_scene(BL_FORMAT_PRGB128F, w, h, seed, face, mask);
     CHECK_RESULT(b.convert(BL_FORMAT_PRGB32), BL_SUCCESS);
 
     BLImageData ad, bd;
@@ -849,7 +1142,7 @@ static void test_refusals() {
 
   BLImage img = make_image(32, 32);
 
-  // JIT options must be ignored, threads are refused.
+  // JIT options must be ignored.
   static const uint32_t flags[] = { 0, BL_CONTEXT_CREATE_FLAG_DISABLE_JIT, BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME };
   for (uint32_t f : flags) {
     for (uint32_t thread_count = 0; thread_count < 4; thread_count++) {
@@ -858,70 +1151,73 @@ static void test_refusals() {
       create_info.thread_count = thread_count;
 
       BLContext ctx;
-      CHECK_RESULT(ctx.begin(img, create_info), thread_count ? BL_ERROR_NOT_IMPLEMENTED : BL_SUCCESS);
+      CHECK_RESULT(ctx.begin(img, create_info), BL_SUCCESS);
     }
   }
 
-  BLContext ctx(img);
-  CHECK_RESULT(ctx.fill_all(BLRgba(0.25f, 0.5f, 0.75f, 1.0f)), BL_SUCCESS);
-  BLImage reference;
-  CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
-  CHECK_RESULT(reference.assign_deep(img), BL_SUCCESS);
+  for (uint32_t thread_count = 0; thread_count <= 2; thread_count += 2) {
+    BLContextCreateInfo create_info {};
+    create_info.thread_count = thread_count;
 
-  BLImage images[] = { make_image(8, 8, BL_FORMAT_PRGB32), make_image(8, 8, BL_FORMAT_A8), make_image(8, 8) };
-  BLRgba white(1.0f, 1.0f, 1.0f, 1.0f);
-  BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 32.0, 32.0));
-  gradient.add_stop(0.0, BLRgba32(0xFF000000u));
-  gradient.add_stop(1.0, BLRgba32(0xFFFFFFFFu));
-
-  // The second pass uses a non-integral transformation.
-  for (int pass = 0; pass < 2; pass++) {
-    // Fractional rectangles.
-    CHECK_RESULT(ctx.fill_rect(BLRect(1.5, 1.5, 20.0, 20.0), white), pass ? BL_SUCCESS : BL_ERROR_NOT_IMPLEMENTED);
-    if (pass) {
-      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
-      CHECK_RESULT(ctx.fill_all(BLRgba(0.25f, 0.5f, 0.75f, 1.0f)), BL_SUCCESS);
-      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
-    }
-
-    // Styles.
-    CHECK_RESULT(ctx.set_fill_style(gradient), BL_ERROR_NOT_IMPLEMENTED);
-    CHECK_RESULT(ctx.set_stroke_style(gradient), BL_ERROR_NOT_IMPLEMENTED);
-    CHECK_RESULT(ctx.fill_all(gradient), BL_ERROR_NOT_IMPLEMENTED);
-    CHECK_RESULT(ctx.stroke_line(1.0, 1.0, 30.0, 20.0, gradient), BL_ERROR_NOT_IMPLEMENTED);
-
-    for (const BLImage& src : images) {
-      BLPattern pattern(src);
-      CHECK_RESULT(ctx.set_fill_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.fill_all(pattern), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), src), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.blit_image(BLPoint(1.5, 1.5), src), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.blit_image(BLRectI(1, 1, 20, 20), src), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.fill_mask(BLPointI(1, 1), src), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.fill_mask(BLPoint(1.0, 1.0), src, white), BL_ERROR_NOT_IMPLEMENTED);
-    }
-
-    // Operators - all except those that are simplified or implemented.
-    for (uint32_t op = 0; op <= BL_COMP_OP_MAX_VALUE; op++) {
-      bool ok = op == BL_COMP_OP_SRC_OVER || op == BL_COMP_OP_SRC_COPY || op == BL_COMP_OP_CLEAR || op == BL_COMP_OP_DST_COPY;
-      if (ok)
-        continue;
-
-      CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
-      CHECK_RESULT(ctx.fill_all(white), BL_ERROR_NOT_IMPLEMENTED);
-      CHECK_RESULT(ctx.fill_triangle(1.0, 1.0, 30.0, 1.0, 1.0, 30.0, white), BL_ERROR_NOT_IMPLEMENTED);
-    }
-    CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
-
+    BLContext ctx(img, create_info);
+    CHECK_RESULT(ctx.fill_all(BLRgba(0.25f, 0.5f, 0.75f, 1.0f)), BL_SUCCESS);
+    BLImage reference;
     CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
-    CHECK(img.equals(reference), "pass=%d - the target was modified", pass);
-    CHECK_RESULT(ctx.rotate(0.3), BL_SUCCESS);
-  }
+    CHECK_RESULT(reference.assign_deep(img), BL_SUCCESS);
 
-  // The context must stay usable after an error (refused paths have to be removed from the edge storage).
-  CHECK_RESULT(ctx.reset_transform(), BL_SUCCESS);
-  CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 200.0, -100.0, -100.0, 200.0, white), BL_SUCCESS);
-  CHECK_PIXEL(img, 20, 20, 1.0, 1.0, 1.0, 1.0, 0.0);
+    BLImage images[] = { make_image(8, 8, BL_FORMAT_PRGB32), make_image(8, 8, BL_FORMAT_A8), make_image(8, 8) };
+    BLRgba white(1.0f, 1.0f, 1.0f, 1.0f);
+    BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 32.0, 32.0));
+    gradient.add_stop(0.0, BLRgba32(0xFF000000u));
+    gradient.add_stop(1.0, BLRgba32(0xFFFFFFFFu));
+
+    // The second pass uses a non-integral transformation.
+    for (int pass = 0; pass < 2; pass++) {
+      // Styles.
+      CHECK_RESULT(ctx.set_fill_style(gradient), BL_ERROR_NOT_IMPLEMENTED);
+      CHECK_RESULT(ctx.set_stroke_style(gradient), BL_ERROR_NOT_IMPLEMENTED);
+      CHECK_RESULT(ctx.fill_all(gradient), BL_ERROR_NOT_IMPLEMENTED);
+      CHECK_RESULT(ctx.stroke_line(1.0, 1.0, 30.0, 20.0, gradient), BL_ERROR_NOT_IMPLEMENTED);
+
+      for (const BLImage& src : images) {
+        BLPattern pattern(src);
+        CHECK_RESULT(ctx.set_fill_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.fill_all(pattern), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), src), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.blit_image(BLPoint(1.5, 1.5), src), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.blit_image(BLRectI(1, 1, 20, 20), src), BL_ERROR_NOT_IMPLEMENTED);
+
+        // Only aligned A8 masks are implemented.
+        CHECK_RESULT(ctx.fill_mask(BLPoint(1.5, 1.5), src), BL_ERROR_NOT_IMPLEMENTED);
+        if (src.format() != BL_FORMAT_A8 || pass) {
+          CHECK_RESULT(ctx.fill_mask(BLPointI(1, 1), src), BL_ERROR_NOT_IMPLEMENTED);
+          CHECK_RESULT(ctx.fill_mask(BLPoint(1.0, 1.0), src, white), BL_ERROR_NOT_IMPLEMENTED);
+        }
+      }
+
+      // Operators - all except those that are simplified or implemented.
+      for (uint32_t op = 0; op <= BL_COMP_OP_MAX_VALUE; op++) {
+        bool ok = op == BL_COMP_OP_SRC_OVER || op == BL_COMP_OP_SRC_COPY || op == BL_COMP_OP_CLEAR || op == BL_COMP_OP_DST_COPY;
+        if (ok)
+          continue;
+
+        CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+        CHECK_RESULT(ctx.fill_all(white), BL_ERROR_NOT_IMPLEMENTED);
+        CHECK_RESULT(ctx.fill_triangle(1.0, 1.0, 30.0, 1.0, 1.0, 30.0, white), BL_ERROR_NOT_IMPLEMENTED);
+      }
+      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
+
+      CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
+      CHECK(img.equals(reference), "pass=%d - the target was modified", pass);
+      CHECK_RESULT(ctx.rotate(0.3), BL_SUCCESS);
+    }
+
+    // The context must stay usable after an error (refused paths have to be removed from the edge storage).
+    CHECK_RESULT(ctx.reset_transform(), BL_SUCCESS);
+    CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 200.0, -100.0, -100.0, 200.0, white), BL_SUCCESS);
+    CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
+    CHECK_PIXEL(img, 20, 20, 1.0, 1.0, 1.0, 1.0, 0.0);
+  }
 }
 
 static int run() {
@@ -929,6 +1225,9 @@ static int run() {
   test_color_range();
   test_operators();
   test_exact_coverage();
+  test_fractional_rects();
+  test_masks();
+  test_threads();
   test_triangle_coverage();
   test_curve_coverage();
   test_approximation_options();

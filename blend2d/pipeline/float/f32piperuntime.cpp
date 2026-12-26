@@ -20,11 +20,11 @@ Wrap<PipeFloatRuntime> PipeFloatRuntime::_global;
 // FloatPipelineRuntime - Get
 // ==========================
 
-// TODO: [Float Pipeline] FillType::kMask is not implemented.
 template<typename CompOp>
 static BL_INLINE FillFunc get_fill_func_f32(FillType fill_type) noexcept {
   switch (fill_type) {
     case FillType::kBoxA    : return Float::FillBoxA_F32<CompOp>::fill_func;
+    case FillType::kMask    : return Float::FillMask_F32<CompOp>::fill_func;
     case FillType::kAnalytic: return Float::FillAnalytic_F32<CompOp>::fill_func;
     default                 : return nullptr;
   }

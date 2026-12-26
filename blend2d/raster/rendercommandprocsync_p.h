@@ -48,19 +48,15 @@ static BL_INLINE BLResult fill_box_u(WorkData& work_data, const Pipeline::Dispat
   Pipeline::FillData fill_data;
   Pipeline::BoxUToMaskData boxUToMaskData;
 
-  if (!fill_data.init_box_u_8bpc_24x8(alpha, box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData))
-    return BL_SUCCESS;
-
-  Pipeline::FillFunc fill_func = dispatch_data.fill_func;
-  Pipeline::FetchFunc fetch_func = dispatch_data.fetch_func;
-
-  if (fetch_func == nullptr) {
-    fill_func(&work_data.ctx_data, &fill_data, fetch_data);
+  if (dispatch_data.is_one_stage()) {
+    if (!fill_data.init_box_u_8bpc_24x8(alpha, box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData))
+      return BL_SUCCESS;
   }
   else {
-    // TODO:
+    fill_data.init_box_u_f32_24x8(bl_bit_cast<float>(alpha), box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData);
   }
 
+  call_pipeline(work_data, dispatch_data, fill_data, fetch_data);
   return BL_SUCCESS;
 }
 
@@ -72,7 +68,10 @@ static BL_INLINE BLResult fill_box_masked_a(WorkData& work_data, const Pipeline:
   const BLBoxI& box_i = payload.box_i;
 
   Pipeline::MaskCommand mask_commands[2];
-  Pipeline::MaskCommandType vMaskCmd = alpha >= 255 ? Pipeline::MaskCommandType::kVMaskA8WithGA : Pipeline::MaskCommandType::kVMaskA8WithoutGA;
+
+  // Two-stage pipelines always apply alpha, which holds bits of a float in that case, so it cannot be compared with 255.
+  bool is_opaque = dispatch_data.is_one_stage() && alpha >= 255;
+  Pipeline::MaskCommandType vMaskCmd = is_opaque ? Pipeline::MaskCommandType::kVMaskA8WithGA : Pipeline::MaskCommandType::kVMaskA8WithoutGA;
 
   mask_commands[0].init_vmask(vMaskCmd, uint32_t(box_i.x0), uint32_t(box_i.x1), mask_data, mask_impl->stride);
   mask_commands[1].init_repeat();
@@ -80,9 +79,7 @@ static BL_INLINE BLResult fill_box_masked_a(WorkData& work_data, const Pipeline:
   Pipeline::FillData fill_data;
   fill_data.init_mask_a(alpha, box_i.x0, box_i.y0, box_i.x1, box_i.y1, mask_commands);
 
-  Pipeline::FillFunc fill_func = dispatch_data.fill_func;
-  fill_func(&work_data.ctx_data, &fill_data, fetch_data);
-
+  call_pipeline(work_data, dispatch_data, fill_data, fetch_data);
   return BL_SUCCESS;
 }
 
