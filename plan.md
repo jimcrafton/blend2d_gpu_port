@@ -497,7 +497,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Time (1920x1080, 400 shapes, GCC no-JIT, 0 / 1 / 2 / 4 / 8 threads):** float 17.1 / 10.3 / 5.4 / 3.2 / 2.6 ms; 8-bit 10.0 / 9.2 / 4.8 / 2.9 / 2.0 ms.
   * **Suites:** same configurations and results as F2: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
 
-* **Task F4 - image patterns - WRITTEN 2026-12-25, waiting for the engineer's confirmation.**
+* **Task F4 - image patterns - DONE 2026-12-25 (confirmed by the engineer).**
   * **Works on `BL_FORMAT_PRGB128F` targets:** `blit_image` (1:1, fractional, scaled, transformed) and patterns as fill / stroke style, also with masks; sources PRGB128F, PRGB32, XRGB32 and A8; all 9 extend modes; nearest and bilinear quality. A float image into an 8-bit target is still refused.
   * **Pipeline:** `FetchUtils::init_pattern_f32()` keeps the inverted matrix in double precision and selects one of three fetchers (aligned, nearest, bilinear); 1:1 blits have a fourth, simpler one. Positions within 1e-9 px of a pixel boundary are snapped to it, which hides rounding errors of the matrix. Bilinear interpolates in double precision.
   * **Existing leak fixed (approved by the engineer):** `save()`, then setting a pattern, then `end()` without `restore()` leaked the image of the pattern, on 8-bit targets as well. `discard_states()` now releases the current style and restores the saved one.
@@ -507,6 +507,17 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Noticed, not changed:** a program using the DLL build and worker threads loses `printf` output that was not flushed before exit (exit code is correct; the float test now calls `fflush`). With JIT, 8-bit image output differs slightly between thread counts, before F4 as well.
   * **Time (30 images of about 400x300 on 1920x1080, GCC no-JIT, synchronous, 8-bit / float with 8-bit source / float with float source):** 1:1 6.3 / 4.9 / 4.2 ms; fractional 14.6 / 84.0 / 68.2 ms; scaled 25.1 / 82.7 / 67.3 ms; rotated repeat 25.4 / 98.5 / 83.1 ms.
   * **Suites:** same configurations and results as F3: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
+
+* **Task F5 - gradients - WRITTEN 2026-12-26, waiting for the engineer's confirmation.**
+  * **Works on `BL_FORMAT_PRGB128F` targets:** linear, radial and conic gradients as fill / stroke style, also with masks; pad, repeat and reflect. The gradient quality hint is ignored, there is no dithering.
+  * **Pipeline:** `FetchUtils::init_gradient_f32()` and three fetchers that calculate the position of each pixel in double precision and interpolate the stops directly (unpremultiplied, then premultiplied). No lookup table and no `BLGradientInfo`; stops are not copied, the retained gradient owns them. Offsets within 1e-10 below a stop use that stop, which keeps hard edges free of noise.
+  * **Results:** a 0 to 0.1 ramp over 4096 px has 4096 levels; largest error against the double-precision reference 7.6e-8 (limit 1e-5; 0.2 % of the pixels, nearly all radial, are skipped because they are too close to a hard stop); at most 1 level from the 8-bit context where it is accurate.
+  * **Differs from the 8-bit context on purpose (float uses exact geometry):** 8-bit shifts rotated / skewed radial gradients by up to about 1 px; uses wrong angles for conic gradients with non-uniform scale and rotation; does not start a conic gradient with a fractional repeat at its angle; draws a flat color if the radius is under about 0.5 before scaling; draws radial gradients whose focal circle is the larger one wrongly; moves a focal point that is within 0.5 of the circle. Degenerate linear / radial gradients use the last stop (SVG), 8-bit uses the first.
+  * **8-bit bug found, not fixed:** `init_radial_gradient()` in `pipedefs.cpp` calculates the pixel center with `(xx + xy) * 0.5` and `(yx + yy) * 0.5`, it should be `(xx + yx)` and `(xy + yy)`. Correcting it in a throwaway copy reduced the worst difference from 9 levels to 1. It would change 8-bit output.
+  * **Limits:** stops have 16 bits per channel, so no HDR colors (F8, D6); operators other than the four supported ones are refused (F6).
+  * **Tests:** `bl_test_context_float` (489202 checks) has new gradient tests, and gradients in the thread scenes. In a scratch copy with identical sources: 8-bit output byte-identical to F4 (GCC no-JIT and MSVC JIT); ASAN/UBSAN and ThreadSanitizer reported nothing; all 8 deliberate defects were caught.
+  * **Time (30 rectangles of 400x300 on 1920x1080, GCC no-JIT, synchronous, 8-bit / float):** linear 1.6 / 14.8 ms; radial 4.1 / 30.4 ms; conic 18.5 / 83.3 ms.
+  * **Suites:** same configurations and results as F4: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
