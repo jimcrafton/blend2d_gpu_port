@@ -1621,7 +1621,7 @@ AddBoxD:
           appender.line_to(*src++);
       }
       else {
-        src += n - 1;
+        src += array->size - 1;
         for (size_t i = n - 1; i; i--)
           appender.line_to(*src--);
       }
@@ -1640,7 +1640,7 @@ AddBoxD:
           appender.line_to(*src++);
       }
       else {
-        src += n - 1;
+        src += array->size - 1;
         for (size_t i = n - 1; i; i--)
           appender.line_to(*src--);
       }
@@ -1662,7 +1662,7 @@ AddBoxD:
         }
       }
       else {
-        src += n - 1;
+        src += array->size - 1;
         for (size_t i = n; i != 0; i -= 5, src--) {
           if (!bl::Geometry::is_valid(*src))
             continue;
@@ -1684,7 +1684,7 @@ AddBoxD:
         }
       }
       else {
-        src += n - 1;
+        src += array->size - 1;
         for (size_t i = n; i != 0; i -= 5, src--) {
           if (!bl::Geometry::is_valid(*src))
             continue;
@@ -1711,7 +1711,7 @@ AddBoxD:
         }
       }
       else {
-        src += n - 1;
+        src += array->size - 1;
         for (size_t i = n; i != 0; i -= 5, src--) {
           if (!bl::Geometry::is_valid(*src))
             continue;
@@ -1743,7 +1743,7 @@ AddBoxD:
         }
       }
       else {
-        src += n - 1;
+        src += array->size - 1;
         for (size_t i = n; i != 0; i -= 5, src--) {
           if (!bl::Geometry::is_valid(*src))
             continue;
