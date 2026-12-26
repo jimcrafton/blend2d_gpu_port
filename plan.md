@@ -531,7 +531,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Time (30 circles of radius 195 on 1920x1080, GCC no-JIT, synchronous, float):** `SRC_OVER` 2.8 ms, `PLUS` 4.9 ms, `MULTIPLY` 7.2 ms, `OVERLAY` 9.0 ms, `COLOR_DODGE` 12.4 ms, `SOFT_LIGHT` 17.9 ms.
   * **Suites:** same configurations and results as F5: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
 
-* **Task F7-B - 12 subpixel bits for float targets - WRITTEN 2026-12-26, waiting for the engineer's confirmation.**
+* **Task F7-B - 12 subpixel bits for float targets - DONE 2026-12-26 (confirmed by the engineer).**
   * **What changed:** float targets rasterize with 1/4096 pixel coordinates (`Pipeline::F32Info`) instead of 1/256. `AnalyticRasterizer` and `fill_analytic_t()` are templates on the fixed-point format; `WorkData::fp_shift()` selects the instantiation. Every hard-coded 8 (edge storage, band height, command quantization, worker bands, box alignment) now uses the shift of the target. No new files.
   * **Differs from the proposal (I13):** cells keep their 17-bit format. The area is rounded to it, halves away from zero; cover stays exact, so rounding errors don't spread and opposite edges cancel exactly. The maximum winding number is therefore the same as before, instead of dropping to about 64 (tested with 4096 overlaps).
   * **Results (coverage error, exact double-precision reference):** triangles mean 0.00008, max 0.00047 (goal 0.001, before 0.0079). Self-intersecting polygons max 0.00064 (8-bit context 0.0147). Curves: fill at tolerance 0.0005 max 0.00037, default fill 0.0095, default stroke 0.026; the last two are limited by flattening and stroke approximation.
@@ -540,7 +540,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Tests:** `bl_test_context_float` (508224 checks with JIT, 507288 without) has new tests for self-intersecting polygons, high winding numbers, polygons that cancel out, and 65535-pixel targets. The unit `analytic_rasterizer` runs for both formats. In a scratch copy with the same code: ASAN/UBSAN and ThreadSanitizer reported nothing; 8 of 9 deliberate defects were caught (the ninth, a wrong `band_height_fixed()`, only makes threads repeat work).
   * **Bug found in Blend2D, not fixed:** `BLPath::add_polygon()` with `BL_GEOMETRY_DIRECTION_CCW` reads one point past the end of the array (`core/path.cpp`, `BL_GEOMETRY_TYPE_POLYGONI` and `POLYGOND`: `src += n - 1`, but `n` includes the close command).
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
-  * **Speed:** see `docs/benchmark-float-backend.md` (8-bit CPU, float CPU and the D3D12 context on the same workloads).
+  * **Speed:** see `docs/benchmark-float-backend.md` (8-bit CPU, float CPU and the D3D12 context on the same workloads). `bl_bench_d3d12` has the columns `nojit`, `float` and `fdiff` for it.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

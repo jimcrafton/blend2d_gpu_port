@@ -40,8 +40,11 @@ Ratios are frame times, averaged over the 19 workloads (geometric mean). Above 1
   `flush(BL_CONTEXT_FLUSH_SYNC)`, but no read-back.
 * **Runs:** 12 with default settings, 5 with `--tolerance=0.01` (all contexts), 5 with `--cpu-threads=8` (only affects
   the CPU contexts). The tables show the median of the runs.
-* **Run it at high process priority, on a quiet machine.** At normal priority single-threaded times switched between two
-  levels about 2x apart, even if nothing else was running.
+* **Run it at high process priority, on a quiet machine, and several times.** CPU times on this machine switch between two
+  levels about 2x apart, even if little else is running. High priority makes it rarer but doesn't prevent it: in one later
+  run everything from `text-paragraph` on was about 2x slower. The cause was not found (clock speed is a guess). Usually all
+  CPU columns slow down by a similar factor, so ratios between them mostly survive it, but absolute times and ratios to
+  D3D12 don't.
 * **Variance:** single runs still differ, typically by 5-20% and in the worst case by up to 84%, which is why several runs
   are needed. Differences below about 10% mean nothing.
 * **`diff` and `fdiff`** are the largest channel difference (0-255) of a GPU frame and of a float frame (rounded to 8 bits)
