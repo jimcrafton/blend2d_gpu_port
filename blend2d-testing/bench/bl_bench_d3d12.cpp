@@ -10,6 +10,9 @@
 //
 //   CPU       - `begin()` + draws + `end()` of a raster context on a persistent image (single threaded by default, the
 //               way newui paints).
+//   nojit     - the same as CPU, but with JIT disabled (portable pipelines).
+//   float     - the same as CPU, but the image is PRGB128F (32-bit float per component, never uses JIT). The default
+//               flatten tolerance of float targets is 0.01 instead of 0.2, use `--tolerance` to compare the same work.
 //   GPU rec   - the draw calls of a D3D12 context on a persistent surface (host side: path preparation, stroking,
 //               shaping, uploads into the transient ring, command recording).
 //   GPU wait  - `flush(BL_CONTEXT_FLUSH_SYNC)` after the draws: submit and wait for the GPU.
@@ -21,7 +24,7 @@
 // counters. It is a separate run because the timestamps themselves cost a little.
 //
 // Finally one frame is rendered by a D3D12 context into an image and compared with the CPU frame (max channel
-// difference), so a workload that draws nothing or the wrong thing is noticed.
+// difference), so a workload that draws nothing or the wrong thing is noticed. The float frame is compared as well.
 //
 // `--image-cache` selects how the image cache of the persistent surface matches image draws (Task 6.11): verify
 // (default: a hash hit is compared with a copy of the pixels), hash (the 128-bit hash alone, the measured
@@ -500,6 +503,8 @@ static BLResult setup_image_cache(BLD3D12Surface& surface, const Resources& res,
 struct Result {
   uint32_t draw_calls = 0;
   Series cpu;
+  Series cpu_nojit;
+  Series cpu_float;
   Series gpu_rec;
   Series gpu_wait;
   Series gpu_frame;
@@ -507,6 +512,7 @@ struct Result {
   BLD3D12SurfaceProfile profile {};  // Sum over the profiled frames.
   uint32_t profiled_frames = 0;
   uint32_t max_diff = 0;
+  uint32_t float_max_diff = 0;
   BLResult error = BL_SUCCESS;
 };
 
@@ -528,36 +534,74 @@ static uint32_t image_max_diff(const BLImage& a, const BLImage& b) noexcept {
   return m;
 }
 
+//! Compares an 8-bit image with a floating point image, which is rounded to 8 bits per component first.
+static uint32_t image_max_diff_float(const BLImage& a, const BLImage& f) noexcept {
+  BLImageData da, df;
+  if (a.get_data(&da) != BL_SUCCESS || f.get_data(&df) != BL_SUCCESS || da.size != df.size)
+    return 256;
+  uint32_t m = 0;
+  for (int y = 0; y < da.size.h; y++) {
+    const uint32_t* pa = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(da.pixel_data) + y * da.stride);
+    const float* pf = reinterpret_cast<const float*>(static_cast<const uint8_t*>(df.pixel_data) + y * df.stride);
+    for (int x = 0; x < da.size.w; x++) {
+      for (uint32_t c = 0; c < 4; c++) {
+        // Components are stored as RGBA, but PRGB32 is 0xAARRGGBB.
+        const int ca = int((pa[x] >> (c == 3 ? 24 : 16 - c * 8)) & 0xFFu);
+        const int cf = int(std::min(std::max(pf[x * 4 + c], 0.0f), 1.0f) * 255.0f + 0.5f);
+        m = std::max<uint32_t>(m, uint32_t(ca > cf ? ca - cf : cf - ca));
+      }
+    }
+  }
+  return m;
+}
+
+//! Measures frames of a raster context - a context per frame on a persistent image (what newui does per paint).
+static BLResult run_cpu(const Workload& w, const Resources& res, const Options& opt, BLImage& img, bool jit, Series& series, uint32_t* draw_calls) {
+  BLContextCreateInfo cci {};
+  cci.thread_count = opt.cpu_threads;
+  if (!jit)
+    cci.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+
+  // A workload that paints a dirty rect only leaves the rest untouched.
+  {
+    BLContext c(img);
+    c.clear_all();
+    c.end();
+  }
+
+  for (uint32_t f = 0; f < opt.warmup + opt.frames; f++) {
+    Clock::time_point t0 = Clock::now();
+    BLContext ctx;
+    BL_PROPAGATE(ctx.begin(img, cci));
+    if (opt.tolerance > 0.0)
+      ctx.set_flatten_tolerance(opt.tolerance);
+    *draw_calls = w.draw(ctx, res);
+    BL_PROPAGATE(ctx.end());
+    Clock::time_point t1 = Clock::now();
+    if (f >= opt.warmup)
+      series.add(ms_since(t0, t1));
+  }
+  return BL_SUCCESS;
+}
+
 static void run_workload(const Workload& w, const Resources& res, const Options& opt, Result& r) {
   const uint32_t total = opt.warmup + opt.frames;
 
-  // CPU: a context per frame on a persistent image (what newui does per paint). Both compared images start cleared,
-  // a workload that paints a dirty rect only leaves the rest untouched.
   BLImage cpu_img(w.width, w.height, BL_FORMAT_PRGB32);
+  BLImage nojit_img(w.width, w.height, BL_FORMAT_PRGB32);
+  BLImage float_img(w.width, w.height, BL_FORMAT_PRGB128F);
   BLImage gpu_img(w.width, w.height, BL_FORMAT_PRGB32);
   {
-    BLContext c0(cpu_img);
-    c0.clear_all();
-    c0.end();
-    BLContext c1(gpu_img);
-    c1.clear_all();
-    c1.end();
+    BLContext c(gpu_img);
+    c.clear_all();
+    c.end();
   }
 
-  BLContextCreateInfo cci {};
-  cci.thread_count = opt.cpu_threads;
-  for (uint32_t f = 0; f < total; f++) {
-    Clock::time_point t0 = Clock::now();
-    BLContext ctx;
-    ctx.begin(cpu_img, cci);
-    if (opt.tolerance > 0.0)
-      ctx.set_flatten_tolerance(opt.tolerance);
-    r.draw_calls = w.draw(ctx, res);
-    ctx.end();
-    Clock::time_point t1 = Clock::now();
-    if (f >= opt.warmup)
-      r.cpu.add(ms_since(t0, t1));
-  }
+  if ((r.error = run_cpu(w, res, opt, cpu_img, true, r.cpu, &r.draw_calls)) != BL_SUCCESS ||
+      (r.error = run_cpu(w, res, opt, nojit_img, false, r.cpu_nojit, &r.draw_calls)) != BL_SUCCESS ||
+      (r.error = run_cpu(w, res, opt, float_img, true, r.cpu_float, &r.draw_calls)) != BL_SUCCESS)
+    return;
+  r.float_max_diff = image_max_diff_float(cpu_img, float_img);
 
   // GPU: a context per frame on a persistent surface.
   BLD3D12SurfaceCreateInfo sci {};
@@ -717,12 +761,12 @@ int main(int argc, char** argv) {
                  "gpu_batch_ms,gpu_flatten_ms,gpu_bin_ms,gpu_raster_ms,batches,oom_submits,gpu_draws,uploads,upload_kb,scratch_kb,"
                  "segments_reserved,segments_used,entries_reserved,entries_used,max_diff,"
                  "image_cache,image_hits,image_misses,image_inserts,image_verify_failures,"
-                 "gpu_bin_count_ms,gpu_bin_scan_ms,gpu_bin_fill_ms,draw_tiles,fine_tiles,segment_threads,groups,interval_ms\n");
+                 "gpu_bin_count_ms,gpu_bin_scan_ms,gpu_bin_fill_ms,draw_tiles,fine_tiles,segment_threads,groups,interval_ms,cpu_nojit_ms,cpu_float_ms,float_max_diff\n");
 
   printf("Frames: %u (+%u warm-up), CPU threads: %u, image cache: %s. Times are medians per frame in ms; GPU time from timestamps (profiled run).\n\n",
          opt.frames, opt.warmup, opt.cpu_threads, opt.image_cache);
-  printf("%-17s %6s | %7s | %7s %7s %7s | %7s %7s %7s %7s | %5s %8s %8s | %7s %7s | %4s\n",
-         "workload", "draws", "CPU", "rec", "wait", "frame", "GPU", "flat", "bin", "raster", "batch", "upKB/fr", "us/draw", "CPU/GPU", "rec/dr", "diff");
+  printf("%-17s %6s | %7s %7s %7s | %7s %7s %7s | %7s %7s %7s %7s | %5s %8s %8s | %7s %7s | %4s %5s\n",
+         "workload", "draws", "CPU", "nojit", "float", "rec", "wait", "frame", "GPU", "flat", "bin", "raster", "batch", "upKB/fr", "us/draw", "CPU/GPU", "rec/dr", "diff", "fdiff");
 
   int failures = 0;
   for (Workload w : kWorkloads) {
@@ -747,18 +791,18 @@ int main(int argc, char** argv) {
     const BLD3D12SurfaceProfile& p = r.profile;
     const double gpu_ms = p.gpu_batch_ms / nf;
     const double cpu = r.cpu.median(), frame = r.gpu_frame.median(), rec = r.gpu_rec.median();
-    printf("%-17s %6u | %7.3f | %7.3f %7.3f %7.3f | %7.3f %7.3f %7.3f %7.3f | %5.1f %8.0f %8.2f | %6.2fx %7.2f | %4u\n",
-           w.name, r.draw_calls, cpu, rec, r.gpu_wait.median(), frame,
+    printf("%-17s %6u | %7.3f %7.3f %7.3f | %7.3f %7.3f %7.3f | %7.3f %7.3f %7.3f %7.3f | %5.1f %8.0f %8.2f | %6.2fx %7.2f | %4u %5u\n",
+           w.name, r.draw_calls, cpu, r.cpu_nojit.median(), r.cpu_float.median(), rec, r.gpu_wait.median(), frame,
            gpu_ms, p.gpu_flatten_ms / nf, p.gpu_bin_ms / nf, p.gpu_raster_ms / nf,
            double(p.batches) / nf, double(p.upload_bytes) / 1024.0 / nf,
            r.draw_calls ? 1000.0 * frame / r.draw_calls : 0.0,
            frame > 0.0 ? cpu / frame : 0.0,
            r.draw_calls ? 1000.0 * rec / r.draw_calls : 0.0,
-           r.max_diff);
+           r.max_diff, r.float_max_diff);
 
     if (csv) {
       fprintf(csv, "%s,%d,%d,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%u,"
-                   "%s,%.1f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%u\n",
+                   "%s,%.1f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%u,%.4f,%.4f,%u\n",
               w.name, w.width, w.height, r.draw_calls, cpu, r.cpu.min(), rec, r.gpu_wait.median(), frame, r.gpu_frame.min(), r.gpu_frame_profiled.median(),
               gpu_ms, p.gpu_flatten_ms / nf, p.gpu_bin_ms / nf, p.gpu_raster_ms / nf,
               double(p.batches) / nf, double(p.out_of_memory_submits) / nf, double(p.draws) / nf, double(p.uploads) / nf,
@@ -769,14 +813,16 @@ int main(int argc, char** argv) {
               double(p.image_verify_failures) / nf,
               p.gpu_bin_count_ms / nf, p.gpu_bin_scan_ms / nf, p.gpu_bin_fill_ms / nf,
               double(p.draw_tiles) / nf, double(p.fine_tiles) / nf, double(p.segment_threads) / nf,
-              double(p.merged_groups) / nf, opt.interval_ms);
+              double(p.merged_groups) / nf, opt.interval_ms,
+              r.cpu_nojit.median(), r.cpu_float.median(), r.float_max_diff);
     }
   }
 
-  printf("\nCPU = raster context frame; rec / wait / frame = GPU context draw calls / flush(SYNC) / whole frame (wall time);\n"
+  printf("\nCPU / nojit / float = raster context frame (8-bit JIT / 8-bit without JIT / PRGB128F); rec / wait / frame = GPU context draw calls / flush(SYNC) / whole frame (wall time);\n"
          "GPU / flat / bin / raster = GPU time per frame from timestamps (batch total and the three passes summed over draws);\n"
          "batch = batches per frame; upKB/fr = upload ring KB per frame; us/draw = GPU frame / draw calls; rec/dr = record us per draw;\n"
-         "CPU/GPU > 1 means the GPU frame is faster; diff = max channel difference of one GPU frame vs the CPU frame.\n");
+         "CPU/GPU > 1 means the GPU frame is faster; diff = max channel difference of one GPU frame vs the CPU frame;\n"
+         "fdiff = the same for the float frame rounded to 8 bits.\n");
 
   if (csv)
     fclose(csv);
