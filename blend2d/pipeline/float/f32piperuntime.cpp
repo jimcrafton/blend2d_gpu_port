@@ -30,6 +30,40 @@ static BL_INLINE FillFunc get_fill_func_f32(FillType fill_type) noexcept {
   }
 }
 
+static BL_INLINE FillFunc get_comp_op_fill_func_f32(CompOpExt comp_op, FillType fill_type) noexcept {
+  // The type of each operator must match `comp_op_info_table`. DST_COPY and CLEAR are always simplified.
+  switch (comp_op) {
+    case CompOpExt::kSrcOver     : return get_fill_func_f32<Float::CompOp_SrcOver>(fill_type);
+    case CompOpExt::kSrcCopy     : return get_fill_func_f32<Float::CompOp_SrcCopy>(fill_type);
+    case CompOpExt::kSrcIn       : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_SrcIn>>(fill_type);
+    case CompOpExt::kSrcOut      : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_SrcOut>>(fill_type);
+    case CompOpExt::kSrcAtop     : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_SrcAtop>>(fill_type);
+    case CompOpExt::kDstOver     : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_DstOver>>(fill_type);
+    case CompOpExt::kDstIn       : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_DstIn>>(fill_type);
+    case CompOpExt::kDstOut      : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_DstOut>>(fill_type);
+    case CompOpExt::kDstAtop     : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_DstAtop>>(fill_type);
+    case CompOpExt::kXor         : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Xor>>(fill_type);
+    case CompOpExt::kPlus        : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Plus>>(fill_type);
+    case CompOpExt::kMinus       : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_Minus>>(fill_type);
+    case CompOpExt::kModulate    : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_Modulate>>(fill_type);
+    case CompOpExt::kMultiply    : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Multiply>>(fill_type);
+    case CompOpExt::kScreen      : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Screen>>(fill_type);
+    case CompOpExt::kOverlay     : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Overlay>>(fill_type);
+    case CompOpExt::kDarken      : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Darken>>(fill_type);
+    case CompOpExt::kLighten     : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Lighten>>(fill_type);
+    case CompOpExt::kColorDodge  : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_ColorDodge>>(fill_type);
+    case CompOpExt::kColorBurn   : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_ColorBurn>>(fill_type);
+    case CompOpExt::kLinearBurn  : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_LinearBurn>>(fill_type);
+    case CompOpExt::kLinearLight : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_LinearLight>>(fill_type);
+    case CompOpExt::kPinLight    : return get_fill_func_f32<Float::CompOp_TypeB<Float::Formula_PinLight>>(fill_type);
+    case CompOpExt::kHardLight   : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_HardLight>>(fill_type);
+    case CompOpExt::kSoftLight   : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_SoftLight>>(fill_type);
+    case CompOpExt::kDifference  : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Difference>>(fill_type);
+    case CompOpExt::kExclusion   : return get_fill_func_f32<Float::CompOp_TypeA<Float::Formula_Exclusion>>(fill_type);
+    default                      : return nullptr;
+  }
+}
+
 template<FormatExt kFormat>
 static BL_INLINE FetchFunc get_fetch_pattern_func_f32(FetchType fetch_type) noexcept {
   switch (fetch_type) {
@@ -67,12 +101,7 @@ static BLResult BL_CDECL bl_pipe_float_runtime_get(PipeRuntime* self_, uint32_t 
   FetchFunc fetch_func = nullptr;
 
   if (s.dst_format() == FormatExt::kPRGB128F) {
-    switch (s.comp_op()) {
-      case CompOpExt::kSrcOver: fill_func = get_fill_func_f32<Float::CompOp_SrcOver>(s.fill_type()); break;
-      case CompOpExt::kSrcCopy: fill_func = get_fill_func_f32<Float::CompOp_SrcCopy>(s.fill_type()); break;
-      default: break;
-    }
-
+    fill_func = get_comp_op_fill_func_f32(s.comp_op(), s.fill_type());
     fetch_func = get_fetch_func_f32(s.fetch_type(), s.src_format());
   }
 

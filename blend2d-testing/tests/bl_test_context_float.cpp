@@ -1872,7 +1872,7 @@ static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFa
       case 7: result = ctx.fill_utf8_text(BLPoint(rect.x * 0.5, rect.y), font, "Threads gjpq 0123", SIZE_MAX, color); break;
       case 8: result = ctx.stroke_utf8_text(BLPoint(rect.x * 0.5, rect.y), font, "Threads", SIZE_MAX, color); break;
       case 9: result = ctx.set_global_alpha(rand(0.3, 1.0)); break;
-      case 10: result = ctx.set_comp_op(rnd.next_uint32() % 4u ? BL_COMP_OP_SRC_OVER : BL_COMP_OP_SRC_COPY); break;
+      case 10: result = ctx.set_comp_op(rnd.next_uint32() % 2u ? BL_COMP_OP_SRC_OVER : BLCompOp(rnd.next_uint32() % (BL_COMP_OP_MAX_VALUE + 1u))); break;
       case 11: result = ctx.set_stroke_width(rand(0.1, 20.0)); break;
 
       case 12: {
@@ -1996,6 +1996,370 @@ static void test_threads() {
       for (int x = 0; x < kSize; x++)
         CHECK_PIXEL(img, x, y, double(x), double(y), double(x * y) + 0.5, 1.0, 0.0);
   }
+}
+
+// Float Tests - Operators
+// =======================
+
+static constexpr uint32_t kCompOpCount = BL_COMP_OP_MAX_VALUE + 1;
+
+// Blend function `B(Dc, Sc)`, which accepts components that are not premultiplied. The functions are described by the W3C
+// compositing and blending specification, which doesn't provide the ones that Blend2D has in addition.
+static double blend_function(BLCompOp op, double d, double s) {
+  auto hard_light = [](double b, double t) { return t <= 0.5 ? 2.0 * t * b : 1.0 - 2.0 * (1.0 - t) * (1.0 - b); };
+
+  switch (op) {
+    case BL_COMP_OP_MULTIPLY    : return d * s;
+    case BL_COMP_OP_SCREEN      : return 1.0 - (1.0 - d) * (1.0 - s);
+    case BL_COMP_OP_OVERLAY     : return hard_light(s, d);
+    case BL_COMP_OP_DARKEN      : return std::min(d, s);
+    case BL_COMP_OP_LIGHTEN     : return std::max(d, s);
+    case BL_COMP_OP_COLOR_DODGE : return d == 0.0 ? 0.0 : s >= 1.0 ? 1.0 : std::min(1.0, d / (1.0 - s));
+    case BL_COMP_OP_COLOR_BURN  : return d >= 1.0 ? 1.0 : s <= 0.0 ? 0.0 : 1.0 - std::min(1.0, (1.0 - d) / s);
+    case BL_COMP_OP_LINEAR_LIGHT: return std::min(std::max(d + 2.0 * s - 1.0, 0.0), 1.0);
+    case BL_COMP_OP_PIN_LIGHT   : return s <= 0.5 ? std::min(d, 2.0 * s) : std::max(d, 2.0 * s - 1.0);
+    case BL_COMP_OP_HARD_LIGHT  : return hard_light(d, s);
+    case BL_COMP_OP_SOFT_LIGHT  :
+      if (s <= 0.5)
+        return d - (1.0 - 2.0 * s) * d * (1.0 - d);
+      return d + (2.0 * s - 1.0) * ((d <= 0.25 ? ((16.0 * d - 12.0) * d + 4.0) * d : std::sqrt(d)) - d);
+    case BL_COMP_OP_DIFFERENCE  : return std::abs(d - s);
+    case BL_COMP_OP_EXCLUSION   : return d + s - 2.0 * d * s;
+    default                     : return 0.0;
+  }
+}
+
+// Composites a pixel in double precision, `m` is a mask that includes alpha.
+static void expected_composition(double out[4], BLCompOp op, const Pixel& dst, const Pixel& src, double m) {
+  double d[4] = { dst.r, dst.g, dst.b, dst.a };
+  double s[4] = { src.r, src.g, src.b, src.a };
+
+  // The mask is a part of the source if the operator clamps, which matches 8-bit pipelines. It would make no difference
+  // if the mask was a part of the source in other cases.
+  if (op == BL_COMP_OP_PLUS || op == BL_COMP_OP_LINEAR_BURN) {
+    for (double& v : s)
+      v *= m;
+    m = 1.0;
+  }
+
+  double da = d[3];
+  double sa = s[3];
+
+  for (int i = 0; i < 4; i++) {
+    double v;
+    switch (op) {
+      case BL_COMP_OP_SRC_OVER: v = s[i] + d[i] * (1.0 - sa); break;
+      case BL_COMP_OP_SRC_COPY: v = s[i]; break;
+      case BL_COMP_OP_SRC_IN  : v = s[i] * da; break;
+      case BL_COMP_OP_SRC_OUT : v = s[i] * (1.0 - da); break;
+      case BL_COMP_OP_SRC_ATOP: v = s[i] * da + d[i] * (1.0 - sa); break;
+      case BL_COMP_OP_DST_OVER: v = d[i] + s[i] * (1.0 - da); break;
+      case BL_COMP_OP_DST_COPY: v = d[i]; break;
+      case BL_COMP_OP_DST_IN  : v = d[i] * sa; break;
+      case BL_COMP_OP_DST_OUT : v = d[i] * (1.0 - sa); break;
+      case BL_COMP_OP_DST_ATOP: v = d[i] * sa + s[i] * (1.0 - da); break;
+      case BL_COMP_OP_XOR     : v = d[i] * (1.0 - sa) + s[i] * (1.0 - da); break;
+      case BL_COMP_OP_CLEAR   : v = 0.0; break;
+      case BL_COMP_OP_PLUS    : v = i == 3 ? std::min(da + sa, 1.0) : d[i] + s[i]; break;
+      case BL_COMP_OP_MODULATE: v = d[i] * s[i]; break;
+
+      default:
+        if (i == 3)
+          v = 1.0 - (1.0 - da) * (1.0 - sa);
+        else if (op == BL_COMP_OP_MINUS)
+          v = std::max(d[i] - s[i], 0.0) + s[i] * (1.0 - da);
+        else if (op == BL_COMP_OP_LINEAR_BURN)
+          v = std::max(d[i] + s[i] - sa * da, 0.0);
+        else
+          v = (da > 0.0 && sa > 0.0 ? sa * da * blend_function(op, d[i] / da, s[i] / sa) : 0.0) + s[i] * (1.0 - da) + d[i] * (1.0 - sa);
+        break;
+    }
+    out[i] = d[i] * (1.0 - m) + v * m;
+  }
+}
+
+// Creates an image that has premultiplied colors in [0, 1] range. Values that need a special care are frequent.
+static BLImage make_operator_image(int w, int h, uint64_t seed) {
+  BLImage img = make_image(w, h);
+  BLImageData data;
+  CHECK_RESULT(img.make_mutable(&data), BL_SUCCESS);
+
+  BLRandom rnd(seed);
+  auto component = [&](float limit) {
+    switch (rnd.next_uint32() % 8u) {
+      case 0: return 0.0f;
+      case 1: return limit;
+      case 2: return limit * 0.5f;
+      case 3: return limit * 0.25f;
+      default: return limit * float(rnd.next_double());
+    }
+  };
+
+  for (int y = 0; y < h; y++) {
+    uint8_t* line = static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+    for (int x = 0; x < w; x++) {
+      Pixel p;
+      p.a = component(1.0f);
+      p.r = component(p.a);
+      p.g = component(p.a);
+      p.b = component(p.a);
+      memcpy(line + size_t(x) * 16u, &p, 16);
+    }
+  }
+  return img;
+}
+
+// Returns the greatest error of all components, which is relative if the expected value is greater than one.
+static double composition_error(const Pixel& p, const double e[4]) {
+  const double v[4] = { p.r, p.g, p.b, p.a };
+  double max_error = 0.0;
+  for (int i = 0; i < 4; i++) {
+    double error = std::abs(v[i] - e[i]) / std::max(1.0, std::abs(e[i]));
+    max_error = std::max(max_error, error == error ? error : std::numeric_limits<double>::infinity());
+  }
+  return max_error;
+}
+
+// Tests all operators against double precision.
+static void test_all_operators() {
+  printf("Testing all composition operators against double precision\n");
+
+  constexpr int kSize = 200;
+  double worst = 0.0;
+
+  for (int hdr = 0; hdr < 2; hdr++) {
+    // Colors that are outside of [0, 1] are only well defined by operators that don't blend.
+    BLImage dst = hdr ? make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 11) : make_operator_image(kSize, kSize, 11);
+    BLImage src = hdr ? make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 22) : make_operator_image(kSize, kSize, 22);
+    BLImage mask = make_a8_mask(kSize, kSize, 33);
+    uint32_t op_count = hdr ? uint32_t(BL_COMP_OP_MULTIPLY) : kCompOpCount;
+
+    for (uint32_t op = 0; op < op_count; op++) {
+      for (int mode = 0; mode < 5; mode++) {
+        BLImage img;
+        CHECK_RESULT(img.assign_deep(dst), BL_SUCCESS);
+
+        BLContext ctx(img);
+        double alpha = mode & 1 ? 0.7 : 1.0;
+        CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_global_alpha(alpha), BL_SUCCESS);
+        CHECK_RESULT(ctx.set_fill_style(BLPattern(src)), BL_SUCCESS);
+
+        if (mode < 2)
+          CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), src), BL_SUCCESS);
+        else if (mode < 4)
+          CHECK_RESULT(ctx.fill_mask(BLPointI(0, 0), mask), BL_SUCCESS);
+        else
+          CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 900.0, -100.0, -100.0, 900.0), BL_SUCCESS);
+        CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+        double max_error = 0.0;
+        for (int y = 0; y < kSize; y++) {
+          for (int x = 0; x < kSize; x++) {
+            double m = alpha;
+            if (mode == 2 || mode == 3)
+              m *= double(source_pixel_at(mask, x, y).a);
+
+            double e[4];
+            expected_composition(e, BLCompOp(op), pixel_at(dst, x, y), pixel_at(src, x, y), m);
+            max_error = std::max(max_error, composition_error(pixel_at(img, x, y), e));
+          }
+        }
+        worst = std::max(worst, max_error);
+        CHECK(max_error <= 1e-6, "op=%u mode=%d hdr=%d error=%g", op, mode, hdr, max_error);
+      }
+    }
+  }
+  printf("  max error: %g\n", worst);
+}
+
+// Tests that no operator is simplified in a way that is not valid for floating point targets.
+static void test_operator_styles() {
+  printf("Testing all composition operators with solid, gradient, and 8-bit sources\n");
+
+  constexpr int kSize = 40;
+  BLImage dst = make_operator_image(kSize, kSize, 44);
+  BLImage hdr_dst = make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 55);
+
+  // Transparent, translucent, opaque, and having both alpha and colors that are not in [0, 1] range (not premultiplied).
+  static const BLRgba colors[] = {
+    BLRgba(0.3f, 0.6f, 1.0f, 0.0f), BLRgba(0.3f, 0.6f, 1.0f, 0.4f), BLRgba(0.0f, 0.5f, 1.0f, 1.0f), BLRgba(0.0f, 0.0f, 0.0f, 1.0f),
+    BLRgba(1.0f, 1.0f, 1.0f, 1.0f), BLRgba(5.0f, -1.0f, 0.5f, 0.5f)
+  };
+
+  for (uint32_t op = 0; op < kCompOpCount; op++) {
+    for (size_t i = 0; i < 6; i++) {
+      bool hdr = i == 5;
+      if (hdr && op >= BL_COMP_OP_MULTIPLY)
+        continue;
+
+      const BLImage& background = hdr ? hdr_dst : dst;
+      const BLRgba& c = colors[i];
+      Pixel src { c.r * c.a, c.g * c.a, c.b * c.a, c.a };
+
+      for (int mode = 0; mode < 3; mode++) {
+        BLImage img;
+        CHECK_RESULT(img.assign_deep(background), BL_SUCCESS);
+        BLContext ctx(img);
+        CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+
+        if (mode == 0) {
+          CHECK_RESULT(ctx.fill_all(c), BL_SUCCESS);
+        }
+        else if (mode == 1) {
+          CHECK_RESULT(ctx.set_fill_style(c), BL_SUCCESS);
+          CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 300.0, -100.0, -100.0, 300.0), BL_SUCCESS);
+        }
+        else {
+          // Gradients cannot have such stops.
+          if (hdr)
+            continue;
+          BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 10.0, 0.0));
+          gradient.add_stop(0.0, make_stop(0.0, c.r, c.g, c.b, c.a).rgba);
+          CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+        }
+        CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+        // Stops have 16 bits per component.
+        double epsilon = mode == 2 ? 4e-5 : 1e-6;
+        double max_error = 0.0;
+        for (int y = 0; y < kSize; y++) {
+          for (int x = 0; x < kSize; x++) {
+            double e[4];
+            expected_composition(e, BLCompOp(op), pixel_at(background, x, y), src, 1.0);
+            max_error = std::max(max_error, composition_error(pixel_at(img, x, y), e));
+          }
+        }
+        CHECK(max_error <= epsilon, "op=%u color=%zu mode=%d error=%g", op, i, mode, max_error);
+      }
+    }
+
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+      BLImage src = make_random_image(kSize, kSize, format, 66);
+      BLImage img;
+      CHECK_RESULT(img.assign_deep(dst), BL_SUCCESS);
+      BLContext ctx(img);
+      CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+      CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), src), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      double max_error = 0.0;
+      for (int y = 0; y < kSize; y++) {
+        for (int x = 0; x < kSize; x++) {
+          double e[4];
+          expected_composition(e, BLCompOp(op), pixel_at(dst, x, y), source_pixel_at(src, x, y), 1.0);
+          max_error = std::max(max_error, composition_error(pixel_at(img, x, y), e));
+        }
+      }
+      CHECK(max_error <= 1e-6, "op=%u format=%u error=%g", op, uint32_t(format), max_error);
+    }
+  }
+}
+
+// Tests that no combination of unusual colors and alphas produces NaN, infinity, or alpha that is outside of [0, 1].
+static void test_operator_edge_cases() {
+  printf("Testing composition operators with unusual colors\n");
+
+  static const float values[] = { 0.0f, -1.0f, -1e-30f, 1e-40f, 1e-30f, 1e-7f, 0.25f, 0.5f, 0.99999994f, 1.0f, 1.0000001f, 2.0f, 1e6f };
+  static const float alphas[] = { 0.0f, 1e-40f, 1e-30f, 1e-7f, 0.5f, 0.99999994f, 1.0f };
+  constexpr int kCount = 13 * 7;
+
+  BLImage src = make_image(kCount, kCount);
+  BLImage dst = make_image(kCount, kCount);
+  for (int i = 0; i < 2; i++) {
+    BLImageData data;
+    CHECK_RESULT((i ? dst : src).make_mutable(&data), BL_SUCCESS);
+    for (int y = 0; y < kCount; y++) {
+      for (int x = 0; x < kCount; x++) {
+        int index = i ? y : x;
+        Pixel p { values[index % 13], values[(index + 5) % 13], values[(index + 9) % 13], alphas[index / 13] };
+        memcpy(static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride + x * 16, &p, 16);
+      }
+    }
+  }
+
+  for (uint32_t op = 0; op < kCompOpCount; op++) {
+    for (double alpha : { 1.0, 0.3, 1e-7, 0.0 }) {
+      BLImage img;
+      CHECK_RESULT(img.assign_deep(dst), BL_SUCCESS);
+      BLContext ctx(img);
+      CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_global_alpha(alpha), BL_SUCCESS);
+      CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), src), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      size_t bad = 0;
+      for (int y = 0; y < kCount; y++) {
+        for (int x = 0; x < kCount; x++) {
+          Pixel p = pixel_at(img, x, y);
+          bad += !(std::isfinite(p.r) && std::isfinite(p.g) && std::isfinite(p.b) && p.a >= 0.0f && p.a <= 1.0f);
+        }
+      }
+      CHECK(bad == 0, "op=%u alpha=%g has %zu bad pixels", op, alpha, bad);
+      if (alpha == 0.0)
+        CHECK(img.equals(dst), "op=%u changed the destination", op);
+    }
+  }
+}
+
+// Compares all operators with JIT compiled 8-bit pipelines, other 8-bit pipelines only implement few operators.
+//
+// NOTE: Bytes of XRGB32 pixels that are not used must be 0xFF here as some JIT compiled pipelines use them as alpha.
+static void test_operators_vs_jit() {
+  printf("Testing all composition operators against 8-bit JIT pipelines\n");
+
+  constexpr int kSize = 256;
+  int max_diff = 0;
+
+  for (uint32_t op = 0; op < kCompOpCount; op++) {
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32 }) {
+      BLImage src = make_random_image(kSize, kSize, format, 77);
+      BLImage dst = make_random_image(kSize, kSize, BL_FORMAT_PRGB32, 88);
+      BLImage out[2] = { dst, make_image(kSize, kSize) };
+
+      if (format == BL_FORMAT_XRGB32) {
+        BLImageData data;
+        CHECK_RESULT(src.make_mutable(&data), BL_SUCCESS);
+        for (int y = 0; y < kSize; y++)
+          for (int x = 0; x < kSize; x++)
+            static_cast<uint8_t*>(data.pixel_data)[intptr_t(y) * data.stride + x * 4 + (BL_BYTE_ORDER == 1234 ? 3 : 0)] = 0xFFu;
+      }
+
+      for (int i = 0; i < 2; i++) {
+        BLContext ctx(out[i]);
+        if (i) {
+          CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+          CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), dst), BL_SUCCESS);
+        }
+        CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+        BLResult result = ctx.blit_image(BLPointI(0, 0), src);
+        if (!i && result == BL_ERROR_NOT_IMPLEMENTED) {
+          printf("  skipped (JIT is not available)\n");
+          return;
+        }
+        CHECK_RESULT(result, BL_SUCCESS);
+        CHECK_RESULT(ctx.end(), BL_SUCCESS);
+      }
+
+      double diff = 0.0;
+      for (int y = 0; y < kSize; y++) {
+        for (int x = 0; x < kSize; x++) {
+          Pixel a = source_pixel_at(out[0], x, y);
+          Pixel b = pixel_at(out[1], x, y);
+
+          // Only 8-bit pipelines clamp the result of PLUS.
+          if (op == BL_COMP_OP_PLUS)
+            b = Pixel{std::min(b.r, 1.0f), std::min(b.g, 1.0f), std::min(b.b, 1.0f), b.a};
+
+          double e[4] = { a.r, a.g, a.b, a.a };
+          diff = std::max(diff, composition_error(b, e) * 255.0);
+        }
+      }
+      max_diff = std::max(max_diff, int(std::ceil(diff - 1e-3)));
+      CHECK(diff <= 2.0, "op=%u format=%u differs by %g", op, uint32_t(format), diff);
+    }
+  }
+  printf("  max difference: %d\n", max_diff);
 }
 
 // Float Tests - Cross-Check
@@ -2245,9 +2609,6 @@ static void test_refusals() {
 
     BLImage images[] = { make_image(8, 8, BL_FORMAT_PRGB32), make_image(8, 8, BL_FORMAT_A8), make_image(8, 8) };
     BLRgba white(1.0f, 1.0f, 1.0f, 1.0f);
-    BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 32.0, 32.0));
-    gradient.add_stop(0.0, BLRgba32(0xFF000000u));
-    gradient.add_stop(1.0, BLRgba32(0xFFFFFFFFu));
 
     // The second pass uses a non-integral transformation.
     for (int pass = 0; pass < 2; pass++) {
@@ -2260,27 +2621,12 @@ static void test_refusals() {
         }
       }
 
-      // Operators - all except those that are simplified or implemented.
-      for (uint32_t op = 0; op <= BL_COMP_OP_MAX_VALUE; op++) {
-        bool ok = op == BL_COMP_OP_SRC_OVER || op == BL_COMP_OP_SRC_COPY || op == BL_COMP_OP_CLEAR || op == BL_COMP_OP_DST_COPY;
-        if (ok)
-          continue;
-
-        CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
-        CHECK_RESULT(ctx.fill_all(white), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.fill_all(BLPattern(images[2])), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), images[2]), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.fill_all(gradient), BL_ERROR_NOT_IMPLEMENTED);
-        CHECK_RESULT(ctx.fill_triangle(1.0, 1.0, 30.0, 1.0, 1.0, 30.0, white), BL_ERROR_NOT_IMPLEMENTED);
-      }
-      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
-
       CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
       CHECK(img.equals(reference), "pass=%d - the target was modified", pass);
       CHECK_RESULT(ctx.rotate(0.3), BL_SUCCESS);
     }
 
-    // The context must stay usable after an error (refused paths have to be removed from the edge storage).
+    // The context must stay usable after an error.
     CHECK_RESULT(ctx.reset_transform(), BL_SUCCESS);
     CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 200.0, -100.0, -100.0, 200.0, white), BL_SUCCESS);
     CHECK_RESULT(ctx.flush(BL_CONTEXT_FLUSH_SYNC), BL_SUCCESS);
@@ -2304,6 +2650,10 @@ static int run() {
   test_gradient_geometry();
   test_gradient_special_cases();
   test_gradient_coverage();
+  test_all_operators();
+  test_operator_styles();
+  test_operator_edge_cases();
+  test_operators_vs_jit();
   test_masks();
   test_threads();
   test_triangle_coverage();
