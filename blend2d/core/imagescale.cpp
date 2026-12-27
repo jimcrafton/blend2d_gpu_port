@@ -721,7 +721,7 @@ static void BL_CDECL bl_image_scale_vert_bytes(const ImageScaleContext::Data* d,
 
       if (((intptr_t)dp & 0x7) == 0)
         goto BoundLarge;
-      i = 8u - uint32_t((uintptr_t)dp & 0x7u);
+      i = bl_min(8u - uint32_t((uintptr_t)dp & 0x7u), x);
 
 BoundSmall:
       x -= i;
@@ -799,7 +799,7 @@ BoundLarge:
 
       if (((size_t)dp & 0x3) == 0)
         goto UnboundLarge;
-      i = 4u - uint32_t((uintptr_t)dp & 0x3u);
+      i = bl_min(4u - uint32_t((uintptr_t)dp & 0x3u), x);
 
 UnboundSmall:
       x -= i;

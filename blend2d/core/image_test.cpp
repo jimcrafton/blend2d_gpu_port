@@ -819,7 +819,56 @@ static void test_image_scale_special_cases() noexcept {
   }
 }
 
+static void test_image_scale_a8() noexcept {
+  INFO("Testing BLImage::scale() with BL_FORMAT_A8 images");
+
+  // Alpha of a PRGB32 image is calculated from the same weights, so it must be the same. Narrow images are important,
+  // because the vertical pass aligns the beginning of each row.
+  BLRandom rnd(0x5678);
+
+  for (BLImageScaleFilter filter : scale_filters) {
+    for (int sw = 1; sw <= 20; sw++) {
+      for (int dw = 1; dw <= 20; dw++) {
+        int sh = 1 + int(rnd.next_uint32() % 40u);
+        int dh = 1 + int(rnd.next_uint32() % 40u);
+
+        BLImage src[2];
+        BLImageData sd[2];
+        EXPECT_SUCCESS(src[0].create(sw, sh, BL_FORMAT_A8));
+        EXPECT_SUCCESS(src[1].create(sw, sh, BL_FORMAT_PRGB32));
+        EXPECT_SUCCESS(src[0].make_mutable(&sd[0]));
+        EXPECT_SUCCESS(src[1].make_mutable(&sd[1]));
+
+        for (int y = 0; y < sh; y++) {
+          for (int x = 0; x < sw; x++) {
+            uint32_t a = rnd.next_uint32() & 0xFFu;
+            *static_cast<uint8_t*>(image_pixel_ptr(sd[0], x, y)) = uint8_t(a);
+            *static_cast<uint32_t*>(image_pixel_ptr(sd[1], x, y)) = a << 24;
+          }
+        }
+
+        BLImage dst[2];
+        BLImageData dd[2];
+        for (uint32_t i = 0; i < 2; i++) {
+          EXPECT_SUCCESS(BLImage::scale(dst[i], src[i], BLSizeI(dw, dh), filter));
+          EXPECT_SUCCESS(dst[i].get_data(&dd[i]));
+        }
+
+        for (int y = 0; y < dh; y++) {
+          for (int x = 0; x < dw; x++) {
+            uint32_t a = *static_cast<const uint8_t*>(image_pixel_ptr(dd[0], x, y));
+            uint32_t b = *static_cast<const uint32_t*>(image_pixel_ptr(dd[1], x, y)) >> 24;
+            EXPECT_EQ(a, b)
+              .message("Pixel [%d, %d] differs (filter=%u %dx%d -> %dx%d)", x, y, unsigned(filter), sw, sh, dw, dh);
+          }
+        }
+      }
+    }
+  }
+}
+
 UNIT(image_scale, BL_TEST_GROUP_IMAGE_CONTAINERS) {
+  test_image_scale_a8();
   test_image_scale_reference();
   test_image_scale_special_cases();
 }
