@@ -192,8 +192,8 @@ operator as it is and only handles the exact cases:
 * **Images.** Sources can be PRGB128F, PRGB32, XRGB32 or A8; 8-bit ones are divided by 255. Recompute bilinear weights
   in float: today's are 8-bit fractions. `init_pattern_fx_fy()` and the near-identity test in `init_pattern_affine()`
   round translation to 1/256 px, so for float keep the inverse matrix in doubles and use it for every non-integer case.
-* **Drawing a float image into an 8-bit target** is a separate direction. Refuse it with `BL_ERROR_NOT_IMPLEMENTED` in
-  `blit_image`, patterns and `fill_mask`. Without that check, the 8-bit code would receive 16-byte pixels.
+* **Drawing a float image into an 8-bit target** is a separate direction. It was refused with
+  `BL_ERROR_NOT_IMPLEMENTED` at first and is implemented by F8-F, except for float images used as masks (`fill_mask`).
 * **Gradients.** Do not use the lookup table: it has at most 1024 entries. Evaluate the position in double per pixel,
   apply pad, repeat or reflect, find the stop pair and interpolate. Interpolate unpremultiplied and then premultiply,
   as `interpolate_prgb32()` does. Use `atan2` for conic gradients instead of the polynomial.
@@ -305,6 +305,20 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
     AVX2 itself).
   * All pipelines are in anonymous namespaces. Keep it that way: otherwise the linker could use a function compiled for
     AVX2 on a CPU that doesn't have it.
+* Float images on 8-bit targets (F8-F): `blit_image` and patterns accept PRGB128F images if the target is PRGB32, XRGB32
+  or A8. All operators, extend modes and thread counts work, with and without JIT.
+  * Each pixel of the target is converted to float, composited by the same operators as float targets use, and rounded
+    once. Clamping matches `BLImage::convert()`, so an unscaled `SRC_COPY` gives the same pixels. There is no tone
+    mapping, sRGB conversion or dithering. Pixels that are not covered don't change.
+  * Converting the image to 8 bits first was rejected: about 28% of components miss the nearest value with `SRC_OVER`,
+    color with zero alpha disappears, and colors above 1 are clamped before opacity is applied.
+  * `f32fill8bpc_p.h` has the fill functions. Geometry is shared with float targets and pixel conversion by all operators,
+    so only one small function is compiled for each operator (34 kB in total, GCC). Alpha and masks are integers, as in
+    other 8-bit pipelines.
+  * A rendering context that has an 8-bit target asks `PipeFloatRuntime` for a pipeline only if the source is PRGB128F.
+    Two-stage pipelines are therefore not limited to float targets, use `WorkData::is_8bpc()` to test the target.
+  * Still refused: float images as masks, and float images in the D3D12 context. HDR gradients are still clamped to
+    0..1 on 8-bit targets.
 * Possible next step: a NEON version of `f32simd_p.h`. **JIT is not ruled out later**, since the runtime is chosen per
   context and signatures stay the same.
 

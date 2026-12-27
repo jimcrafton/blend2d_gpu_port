@@ -3,7 +3,7 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-// Tests rendering into floating point (BL_FORMAT_PRGB128F) targets.
+// Tests rendering into floating point (BL_FORMAT_PRGB128F) targets and drawing floating point images into 8-bit targets.
 //
 // Expected results are either calculated independently in double precision or compared with an 8-bit rendering context,
 // which can only catch differences greater than the precision of 8-bit pixels.
@@ -2875,6 +2875,433 @@ static void test_external_target() {
   }
 }
 
+// Float Tests - 8-Bit Targets
+// ===========================
+
+static const BLFormat target_formats[] = { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 };
+
+// Floating point images don't use JIT, but they must work in contexts that use it.
+static const uint32_t jit_flags[] = { BL_CONTEXT_CREATE_NO_FLAGS, BL_CONTEXT_CREATE_FLAG_DISABLE_JIT };
+
+static BLImage converted(const BLImage& src, BLFormat format) {
+  BLImage img(src);
+  CHECK_RESULT(img.convert(format), BL_SUCCESS);
+  return img;
+}
+
+// Compares all pixels bit by bit, including bits that are not used by the format.
+static size_t count_mismatches(const BLImage& a, const BLImage& b) {
+  BLImageData da, db;
+  a.get_data(&da);
+  b.get_data(&db);
+
+  size_t bpp = a.depth() / 8u;
+  size_t mismatches = 0;
+  for (int y = 0; y < a.height(); y++) {
+    for (int x = 0; x < a.width(); x++) {
+      const uint8_t* pa = static_cast<const uint8_t*>(da.pixel_data) + intptr_t(y) * da.stride + size_t(x) * bpp;
+      const uint8_t* pb = static_cast<const uint8_t*>(db.pixel_data) + intptr_t(y) * db.stride + size_t(x) * bpp;
+      mismatches += memcmp(pa, pb, bpp) != 0;
+    }
+  }
+  return mismatches;
+}
+
+static uint32_t pixel32_at(const BLImage& img, int x, int y) {
+  BLImageData data;
+  img.get_data(&data);
+
+  uint32_t v;
+  memcpy(&v, static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride + size_t(x) * 4u, 4);
+  return v;
+}
+
+static void set_pixel(BLImage& img, int x, int y, const Pixel& p) {
+  BLImageData data;
+  CHECK_RESULT(img.make_mutable(&data), BL_SUCCESS);
+  memcpy(static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride + size_t(x) * sizeof(Pixel), &p, sizeof(Pixel));
+}
+
+// Returns an image that has special values in all components, including alpha.
+static BLImage make_special_image(int w, int h, uint64_t seed) {
+  static const float special[] = {
+    0.0f, -0.0f, -1.0f, 1e-40f, 0.5f / 255.0f, 254.5f / 255.0f, 1.0f, 1.5f, 1e30f,
+    std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()
+  };
+
+  BLImage img = make_random_image(w, h, BL_FORMAT_PRGB128F, seed);
+  BLRandom rnd(seed);
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      Pixel p = pixel_at(img, x, y);
+      float* components[] = { &p.r, &p.g, &p.b, &p.a };
+      *components[rnd.next_uint32() % 4u] = special[rnd.next_uint32() % (sizeof(special) / sizeof(special[0]))];
+      set_pixel(img, x, y, p);
+    }
+  }
+  return img;
+}
+
+static void test_8bit_target_src_copy() {
+  printf("Testing floating point images copied into 8-bit targets\n");
+
+  constexpr int kW = 150;
+  constexpr int kH = 40;
+  BLImage src = make_special_image(kW, kH, 123);
+
+  for (BLFormat format : target_formats) {
+    BLImage expected = converted(src, format);
+    for (uint32_t flags : jit_flags) {
+      for (uint32_t thread_count = 0; thread_count <= 2; thread_count += 2) {
+        for (int mode = 0; mode < 5; mode++) {
+          BLContextCreateInfo create_info {};
+          create_info.flags = flags;
+          create_info.thread_count = thread_count;
+
+          BLImage img = make_image(kW, kH, format);
+          BLContext ctx(img, create_info);
+          CHECK_RESULT(ctx.fill_all(BLRgba32(0xFF80C0FFu)), BL_SUCCESS);
+          CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+
+          switch (mode) {
+            case 0: CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), src), BL_SUCCESS); break;
+            case 1: CHECK_RESULT(ctx.blit_image(BLPoint(0.0, 0.0), src), BL_SUCCESS); break;
+            case 2: CHECK_RESULT(ctx.blit_image(BLRect(0.0, 0.0, kW, kH), src), BL_SUCCESS); break;
+            case 3: CHECK_RESULT(ctx.fill_all(BLPattern(src)), BL_SUCCESS); break;
+            default:
+              CHECK_RESULT(ctx.set_fill_style(BLPattern(src)), BL_SUCCESS);
+              CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 900.0, -100.0, -100.0, 900.0), BL_SUCCESS);
+              break;
+          }
+          CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+          size_t mismatches = count_mismatches(img, expected);
+          CHECK(mismatches == 0, "format=%d flags=%u threads=%u mode=%d - %zu pixels are wrong", int(format), flags, thread_count, mode, mismatches);
+        }
+      }
+    }
+  }
+}
+
+static void test_8bit_target_operators() {
+  printf("Testing floating point images drawn into 8-bit targets by all operators against double precision\n");
+
+  constexpr int kSize = 200;
+  double worst = 0.0;
+
+  for (BLFormat format : target_formats) {
+    for (int hdr = 0; hdr < 2; hdr++) {
+      // Colors that are outside of [0, 1] are only well defined by operators that don't blend.
+      BLImage dst = converted(make_operator_image(kSize, kSize, 11), format);
+      BLImage src = hdr ? make_random_image(kSize, kSize, BL_FORMAT_PRGB128F, 22) : make_operator_image(kSize, kSize, 22);
+      BLImage mask = make_a8_mask(kSize, kSize, 33);
+      uint32_t op_count = hdr ? uint32_t(BL_COMP_OP_MULTIPLY) : kCompOpCount;
+
+      for (uint32_t op = 0; op < op_count; op++) {
+        for (int mode = 0; mode < 6; mode++) {
+          BLImage img;
+          CHECK_RESULT(img.assign_deep(dst), BL_SUCCESS);
+
+          // 8-bit targets round alpha to 8 bits, so use one that is representable.
+          double alpha = mode & 1 ? 0.6 : 1.0;
+          BLContext ctx(img);
+          CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+          CHECK_RESULT(ctx.set_global_alpha(alpha), BL_SUCCESS);
+          CHECK_RESULT(ctx.set_fill_style(BLPattern(src)), BL_SUCCESS);
+
+          if (mode < 2)
+            CHECK_RESULT(ctx.blit_image(BLPointI(0, 0), src), BL_SUCCESS);
+          else if (mode < 4)
+            CHECK_RESULT(ctx.fill_mask(BLPointI(0, 0), mask), BL_SUCCESS);
+          else
+            CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 900.0, -100.0, -100.0, 900.0), BL_SUCCESS);
+          CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+          double max_error = 0.0;
+          for (int y = 0; y < kSize; y++) {
+            for (int x = 0; x < kSize; x++) {
+              double m = alpha;
+              if (mode == 2 || mode == 3)
+                m *= double(source_pixel_at(mask, x, y).a);
+
+              double e[4];
+              expected_composition(e, BLCompOp(op), source_pixel_at(dst, x, y), pixel_at(src, x, y), m);
+              for (double& v : e)
+                v = std::min(std::max(v, 0.0), 1.0) * 255.0;
+
+              Pixel p = source_pixel_at(img, x, y);
+              double v[4] = { p.r * 255.0, p.g * 255.0, p.b * 255.0, p.a * 255.0 };
+
+              // XRGB32 has no alpha and A8 has no color.
+              if (format != BL_FORMAT_XRGB32)
+                max_error = std::max(max_error, std::abs(v[3] - e[3]));
+              if (format != BL_FORMAT_A8)
+                for (int i = 0; i < 3; i++)
+                  max_error = std::max(max_error, std::abs(v[i] - (format == BL_FORMAT_PRGB32 ? std::min(e[i], e[3]) : e[i])));
+            }
+          }
+          worst = std::max(worst, max_error);
+
+          // It must be the nearest value, CLEAR doesn't use floating point pipelines.
+          double limit = op == BL_COMP_OP_CLEAR ? 1.001 : 0.501;
+          CHECK(max_error <= limit, "format=%d op=%u mode=%d hdr=%d error=%g", int(format), op, mode, hdr, max_error);
+        }
+      }
+    }
+  }
+  printf("  max error: %g of 255\n", worst);
+}
+
+static void test_8bit_target_transform() {
+  printf("Testing transformed floating point images drawn into 8-bit targets\n");
+
+  constexpr int kW = 130;
+  constexpr int kH = 60;
+  BLRandom rnd(0x5432);
+
+  // The same pixels must be fetched as if the target was floating point.
+  for (int n = 0; n < 432; n++) {
+    BLFormat format = target_formats[n % 3];
+    int w = 1 + int(rnd.next_uint32() % 60u);
+    int h = 1 + int(rnd.next_uint32() % 60u);
+    BLImage src = make_random_image(w, h, BL_FORMAT_PRGB128F, uint64_t(n));
+    BLMatrix2D m = random_pattern_transform(rnd, n / 18);
+    BLPattern pattern(src, BLRectI(0, 0, w, h), extend_modes[n % 9].mode, m);
+    double tx = rnd.next_double() * -5.0;
+    double ty = rnd.next_double() * -5.0;
+
+    BLImage out[2] = { make_image(kW, kH), make_image(kW, kH, format) };
+    for (BLImage& img : out) {
+      BLContext ctx(img);
+      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_pattern_quality(n & 1 ? BL_PATTERN_QUALITY_NEAREST : BL_PATTERN_QUALITY_BILINEAR), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_all(pattern), BL_SUCCESS);
+
+      // Edges of these images are outside of the clip box, so the result doesn't depend on antialiasing.
+      CHECK_RESULT(ctx.clip_to_rect(BLRectI(0, 0, kW / 2, kH / 2)), BL_SUCCESS);
+      if (n % 4 == 0)
+        CHECK_RESULT(ctx.blit_image(BLRect(tx, ty, kW + 10.0, kH + 10.0), src), BL_SUCCESS);
+      else if (n % 4 == 1)
+        CHECK_RESULT(ctx.blit_image(BLRectI(-3, -4, kW, kH), src), BL_SUCCESS);
+
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    }
+
+    size_t mismatches = count_mismatches(out[1], converted(out[0], format));
+    CHECK(mismatches == 0, "n=%d format=%d - %zu pixels are wrong", n, int(format), mismatches);
+  }
+
+  // Images that are only translated must not be positioned in 1/256 of a pixel.
+  BLImage src = make_random_image(100, 50, BL_FORMAT_PRGB128F, 9);
+  for (double offset : { 0.001, 0.25, 0.4983, 0.9999 }) {
+    BLImage out[2] = { make_image(80, 30), make_image(80, 30, BL_FORMAT_XRGB32) };
+    for (BLImage& img : out) {
+      BLContext ctx(img);
+      CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+      CHECK_RESULT(ctx.blit_image(BLPoint(-3.0 + offset, -4.0 + offset), src), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    }
+    size_t mismatches = count_mismatches(out[1], converted(out[0], BL_FORMAT_XRGB32));
+    CHECK(mismatches == 0, "offset=%g - %zu pixels are wrong", offset, mismatches);
+  }
+}
+
+static void test_8bit_target_coverage() {
+  printf("Testing coverage of floating point images drawn into 8-bit targets\n");
+
+  constexpr int kSize = 100;
+  BLImage white = make_image(kSize, kSize);
+  for (int y = 0; y < kSize; y++)
+    for (int x = 0; x < kSize; x++)
+      set_pixel(white, x, y, Pixel{1.0f, 1.0f, 1.0f, 1.0f});
+
+  BLPath star;
+  star.move_to(50.0, 2.0);
+  star.line_to(80.0, 95.0);
+  star.line_to(3.0, 38.0);
+  star.line_to(97.0, 38.0);
+  star.line_to(20.0, 95.0);
+
+  for (BLFormat format : target_formats) {
+    for (uint32_t flags : jit_flags) {
+      for (int mode = 0; mode < 7; mode++) {
+        for (double alpha : { 1.0, 0.6 }) {
+          // A white image must cover the same pixels as a white color, which is drawn by 8-bit pipelines.
+          BLImage out[2] = { make_image(kSize, kSize, format), make_image(kSize, kSize, format) };
+          for (int i = 0; i < 2; i++) {
+            BLContextCreateInfo create_info {};
+            create_info.flags = flags;
+
+            BLContext ctx(out[i], create_info);
+            if (i) {
+              CHECK_RESULT(ctx.set_fill_style(BLPattern(white)), BL_SUCCESS);
+              CHECK_RESULT(ctx.set_stroke_style(BLPattern(white)), BL_SUCCESS);
+            }
+            else {
+              CHECK_RESULT(ctx.set_fill_style(BLRgba32(0xFFFFFFFFu)), BL_SUCCESS);
+              CHECK_RESULT(ctx.set_stroke_style(BLRgba32(0xFFFFFFFFu)), BL_SUCCESS);
+            }
+            CHECK_RESULT(ctx.set_global_alpha(alpha), BL_SUCCESS);
+
+            switch (mode) {
+              case 0: CHECK_RESULT(ctx.fill_rect(BLRect(5.3, 5.6, 80.7, 80.1)), BL_SUCCESS); break;
+              case 1: CHECK_RESULT(ctx.fill_rect(BLRect(5.3, 5.6, 0.5, 80.1)), BL_SUCCESS); break;
+              case 2: CHECK_RESULT(ctx.fill_rect(BLRect(5.3, 5.6, 7.2, 0.3)), BL_SUCCESS); break;
+              case 3: CHECK_RESULT(ctx.fill_circle(50.0, 50.0, 47.3), BL_SUCCESS); break;
+              case 4: CHECK_RESULT(ctx.stroke_circle(50.0, 50.0, 47.3), BL_SUCCESS); break;
+              default:
+                CHECK_RESULT(ctx.set_fill_rule(mode == 5 ? BL_FILL_RULE_NON_ZERO : BL_FILL_RULE_EVEN_ODD), BL_SUCCESS);
+                CHECK_RESULT(ctx.fill_path(star), BL_SUCCESS);
+                break;
+            }
+            CHECK_RESULT(ctx.end(), BL_SUCCESS);
+          }
+
+          double max_diff = 0.0;
+          for (int y = 0; y < kSize; y++)
+            for (int x = 0; x < kSize; x++)
+              max_diff = std::max(max_diff, std::abs(source_pixel_at(out[0], x, y).g - source_pixel_at(out[1], x, y).g) * 255.0);
+          CHECK(max_diff <= 2.001, "format=%d flags=%u mode=%d alpha=%g differs by %g", int(format), flags, mode, alpha, max_diff);
+        }
+      }
+    }
+  }
+}
+
+static void test_8bit_target_special_pixels() {
+  printf("Testing special pixels of floating point images drawn into 8-bit targets\n");
+
+  // Glow has a color, but no alpha. Overexposed pixels must not be clamped before opacity is applied.
+  struct Case { Pixel src; double alpha; uint32_t expected; };
+  float inf = std::numeric_limits<float>::infinity();
+  float nan = std::numeric_limits<float>::quiet_NaN();
+  static const Case cases[] = {
+    { Pixel{0.5f, 0.25f, 0.0f, 0.0f}, 1.0      , 0xFFC08040u },
+    { Pixel{4.0f, 1.0f, 0.0f, 1.0f} , 64.0/255., 0xFFFF7030u },
+    { Pixel{inf, -inf, nan, 1.0f}   , 1.0      , 0xFFFF0000u }
+  };
+
+  for (const Case& c : cases) {
+    BLImage src = make_image(1, 1);
+    set_pixel(src, 0, 0, c.src);
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32 }) {
+      BLImage img = make_image(4, 4, format);
+      BLContext ctx(img);
+      CHECK_RESULT(ctx.fill_all(BLRgba32(0xFF404040u)), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_global_alpha(c.alpha), BL_SUCCESS);
+      CHECK_RESULT(ctx.blit_image(BLPointI(1, 1), src), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+      CHECK(pixel32_at(img, 1, 1) == c.expected, "format=%d pixel=%08X expected=%08X", int(format), pixel32_at(img, 1, 1), c.expected);
+      CHECK(pixel32_at(img, 2, 1) == 0xFF404040u, "format=%d pixel outside of the image was changed", int(format));
+    }
+  }
+
+  // Pixels that are not covered must not change, not even if the source is not finite or if the target is not valid
+  // (premultiplied color greater than alpha, random unused byte of XRGB32).
+  constexpr int kSize = 60;
+  BLImage src = make_image(kSize, kSize);
+  for (int y = 0; y < kSize; y++)
+    for (int x = 0; x < kSize; x++)
+      set_pixel(src, x, y, Pixel{inf, nan, -inf, 0.5f});
+
+  for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32 }) {
+    for (uint32_t op = 0; op < kCompOpCount; op++) {
+      if (op == BL_COMP_OP_CLEAR)
+        continue;
+
+      BLImage img = make_random_image(kSize, kSize, BL_FORMAT_XRGB32, 5);
+      BLImageData data;
+      CHECK_RESULT(img.make_mutable(&data), BL_SUCCESS);
+
+      BLImage target;
+      CHECK_RESULT(target.create_from_data(kSize, kSize, format, data.pixel_data, data.stride), BL_SUCCESS);
+      BLImage original;
+      CHECK_RESULT(original.assign_deep(target), BL_SUCCESS);
+
+      BLContext ctx(target);
+      CHECK_RESULT(ctx.set_comp_op(BLCompOp(op)), BL_SUCCESS);
+      CHECK_RESULT(ctx.set_fill_style(BLPattern(src)), BL_SUCCESS);
+      CHECK_RESULT(ctx.fill_triangle(30.0, 5.0, 55.0, 50.0, 5.0, 50.0), BL_SUCCESS);
+      CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+      size_t changed = 0;
+      for (int y = 0; y < kSize; y++) {
+        // The triangle is wider at the bottom, one more pixel is allowed at each side.
+        double half = y >= 4 && y < 51 ? (y + 1 - 5.0) * 25.0 / 45.0 + 1.0 : -1.0;
+        for (int x = 0; x < kSize; x++)
+          if (x + 1 < 30.0 - half || x > 30.0 + half)
+            changed += pixel32_at(target, x, y) != pixel32_at(original, x, y);
+      }
+      CHECK(changed == 0, "format=%d op=%u - %zu pixels that are not covered were changed", int(format), op, changed);
+    }
+  }
+}
+
+static void test_8bit_target_threads() {
+  printf("Testing floating point images drawn into 8-bit targets by multiple threads\n");
+
+  constexpr int kW = 300;
+  constexpr int kH = 260;
+  BLImage mask = make_a8_mask(64, 64, 3);
+
+  for (BLFormat format : target_formats) {
+    for (uint32_t flags : jit_flags) {
+      BLImage reference;
+      for (uint32_t thread_count : thread_counts) {
+        BLContextCreateInfo create_info {};
+        create_info.flags = flags;
+        create_info.thread_count = thread_count;
+
+        BLImage img = make_image(kW, kH, format);
+        BLContext ctx(img, create_info);
+        BLRandom rnd(77);
+        auto rand = [&](double lo, double hi) { return lo + rnd.next_double() * (hi - lo); };
+
+        for (int n = 0; n < 400; n++) {
+          // The image is released before it's used by worker threads. 8-bit images and colors are mixed with it.
+          BLFormat src_format = n % 5 == 0 ? BL_FORMAT_PRGB32 : BL_FORMAT_PRGB128F;
+          BLImage src = make_random_image(1 + int(rnd.next_uint32() % 50u), 1 + int(rnd.next_uint32() % 50u), src_format, uint64_t(n));
+          double x = rand(-20.0, kW);
+          double y = rand(-20.0, kH);
+
+          // Only SRC_OVER and SRC_COPY are implemented by 8-bit pipelines if JIT is disabled.
+          BLCompOp op = src_format == BL_FORMAT_PRGB32 ? BL_COMP_OP_SRC_OVER : BLCompOp(rnd.next_uint32() % kCompOpCount);
+          CHECK_RESULT(ctx.set_comp_op(op), BL_SUCCESS);
+          CHECK_RESULT(ctx.set_global_alpha(n & 1 ? rnd.next_double() : 1.0), BL_SUCCESS);
+
+          switch (n % 7) {
+            case 0: CHECK_RESULT(ctx.blit_image(BLPointI(int(x), int(y)), src), BL_SUCCESS); break;
+            case 1: CHECK_RESULT(ctx.blit_image(BLPoint(x, y), src), BL_SUCCESS); break;
+            case 2: CHECK_RESULT(ctx.blit_image(BLRect(x, y, rand(1.0, 200.0), rand(1.0, 200.0)), src), BL_SUCCESS); break;
+            case 3: CHECK_RESULT(ctx.fill_circle(x, y, rand(1.0, 80.0), BLPattern(src)), BL_SUCCESS); break;
+            case 4: CHECK_RESULT(ctx.fill_mask(BLPointI(int(x), int(y)), mask, BLPattern(src)), BL_SUCCESS); break;
+            case 5: {
+              CHECK_RESULT(ctx.set_stroke_style(BLPattern(src)), BL_SUCCESS);
+              CHECK_RESULT(ctx.set_stroke_width(rand(0.5, 20.0)), BL_SUCCESS);
+              CHECK_RESULT(ctx.stroke_line(x, y, rand(0.0, kW), rand(0.0, kH)), BL_SUCCESS);
+              break;
+            }
+            default: {
+              CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_OVER), BL_SUCCESS);
+              CHECK_RESULT(ctx.fill_rect(BLRect(x, y, rand(1.0, 90.0), rand(1.0, 90.0)), BLRgba32(rnd.next_uint32())), BL_SUCCESS);
+              break;
+            }
+          }
+        }
+        CHECK_RESULT(ctx.end(), BL_SUCCESS);
+
+        if (thread_count == 0) {
+          reference = img;
+        }
+        else {
+          size_t mismatches = count_mismatches(img, reference);
+          CHECK(mismatches == 0, "format=%d flags=%u threads=%u - %zu pixels are different", int(format), flags, thread_count, mismatches);
+        }
+      }
+    }
+  }
+}
+
 // Float Tests - Refusals
 // ======================
 
@@ -2966,6 +3393,12 @@ static int run() {
   test_approximation_options();
   test_cross_check();
   test_external_target();
+  test_8bit_target_src_copy();
+  test_8bit_target_operators();
+  test_8bit_target_transform();
+  test_8bit_target_coverage();
+  test_8bit_target_special_pixels();
+  test_8bit_target_threads();
   test_refusals();
 
   printf("%d checks, %d failures\n", check_count, failure_count);

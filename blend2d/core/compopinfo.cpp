@@ -104,4 +104,14 @@ static_assert(simplify_f32(CompOpExt::kPlus, FormatExt::kFRGB128F).src_format() 
 static_assert(simplify_f32(CompOpExt::kSrcOver, FormatExt::kXRGB32).src_format() == FormatExt::kXRGB32, "Images keep their format");
 static_assert(simplify_f32(CompOpExt::kClear, FormatExt::kPRGB128F).solid_id() == CompOpSolidId::kTransparent, "CLEAR uses transparent source");
 
+// Floating point images drawn into 8-bit destinations use floating point pipelines, which are selected by the source format.
+static constexpr CompOpSimplifyInfo simplify_f32_source(CompOpExt comp_op, FormatExt dst) noexcept {
+  return CompOpSimplifyInfoImpl::simplify(comp_op, dst, FormatExt::kPRGB128F);
+}
+
+static_assert(simplify_f32_source(CompOpExt::kSrcCopy, FormatExt::kXRGB32).src_format() == FormatExt::kPRGB128F, "Images keep their format");
+static_assert(simplify_f32_source(CompOpExt::kSrcCopy, FormatExt::kXRGB32).dst_format() == FormatExt::kXRGB32, "Destination format must be kept");
+static_assert(simplify_f32_source(CompOpExt::kDstOver, FormatExt::kXRGB32).comp_op() == CompOpExt::kDstOver, "Operators must be kept");
+static_assert(simplify_f32_source(CompOpExt::kClear, FormatExt::kA8).src_format() == FormatExt::kPRGB32, "CLEAR uses 8-bit pipelines");
+
 } // {bl}

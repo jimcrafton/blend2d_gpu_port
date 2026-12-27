@@ -792,8 +792,8 @@ static void test_context_stroke_options_threads() {
   }
 }
 
-// Floating point images cannot be a source of an 8-bit render target at the moment. Rendering to a floating point target
-// is tested by `bl_test_context_float`.
+// Floating point images cannot be used as masks of an 8-bit render target at the moment. Everything that is supported is
+// tested by `bl_test_context_float`.
 static void test_context_prgb128f_refused() {
   INFO("Testing that unsupported uses of PRGB128F images are refused");
 
@@ -822,19 +822,8 @@ static void test_context_prgb128f_refused() {
       EXPECT_SUCCESS(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
       EXPECT_SUCCESS(reference.assign_deep(dst));
 
-      BLPattern pattern(float_img);
-      EXPECT_EQ(ctx.set_fill_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
-      EXPECT_EQ(ctx.set_stroke_style(pattern), BL_ERROR_NOT_IMPLEMENTED);
-      EXPECT_EQ(ctx.fill_rect(BLRect(1.5, 1.5, 20.0, 20.0), pattern), BL_ERROR_NOT_IMPLEMENTED);
-      EXPECT_EQ(ctx.stroke_rect(BLRect(1.5, 1.5, 20.0, 20.0), pattern), BL_ERROR_NOT_IMPLEMENTED);
-
       // Integral translation and a generic transformation use different code paths.
       for (uint32_t i = 0; i < 2; i++) {
-        EXPECT_EQ(ctx.blit_image(BLPointI(1, 1), float_img), BL_ERROR_NOT_IMPLEMENTED);
-        EXPECT_EQ(ctx.blit_image(BLPoint(1.5, 1.5), float_img), BL_ERROR_NOT_IMPLEMENTED);
-        EXPECT_EQ(ctx.blit_image(BLRectI(1, 1, 40, 40), float_img), BL_ERROR_NOT_IMPLEMENTED);
-        EXPECT_EQ(ctx.blit_image(BLRect(1.5, 1.5, 40.0, 40.0), float_img), BL_ERROR_NOT_IMPLEMENTED);
-
         EXPECT_EQ(ctx.fill_mask(BLPointI(1, 1), float_img), BL_ERROR_NOT_IMPLEMENTED);
         EXPECT_EQ(ctx.fill_mask(BLPoint(1.0, 1.0), float_img), BL_ERROR_NOT_IMPLEMENTED);
         EXPECT_EQ(ctx.fill_mask(BLPointI(1, 1), float_img, BLRgba32(0xFFFFFFFFu)), BL_ERROR_NOT_IMPLEMENTED);

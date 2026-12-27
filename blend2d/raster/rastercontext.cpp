@@ -434,6 +434,12 @@ static BL_INLINE bool is_gradient_opaque(const BLGradientStop* stops, const BLRg
   return true;
 }
 
+// Tests whether pixels of `image_impl` are fetched by floating point pipelines, which position images in double precision.
+// They are always used by floating point targets, 8-bit targets only use them to draw floating point images.
+static BL_INLINE bool uses_float_pipeline(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
+  return ctx_impl->render_target_info.is_float() || image_impl->format == BL_FORMAT_PRGB128F;
+}
+
 template<typename Applier>
 static BL_INLINE bool init_non_solid_fetch_data(
     BLRasterContextImpl* ctx_impl,
@@ -489,7 +495,7 @@ static BL_INLINE bool init_non_solid_fetch_data(
       fetch_data->extra.format = uint8_t(image_impl->format);
       fetch_data->init_image_source(image_impl, area);
 
-      if (ctx_impl->render_target_info.is_float())
+      if (uses_float_pipeline(ctx_impl, image_impl))
         fetch_data->setup_pattern_f32(extend_mode, quality, *transform);
       else
         fetch_data->setup_pattern_affine(extend_mode, quality, uint32_t(image_impl->depth) / 8u, *transform);
@@ -638,23 +644,11 @@ static BLResult BL_CDECL get_style_impl(const BLContextImpl* base_impl, BLContex
   }
 }
 
-// Tests whether pixels of `image` can be used as a source by the rendering context. Floating point pixels cannot be
-// fetched by pipelines that target 8-bit formats, floating point targets can use all formats.
-static BL_INLINE bool is_image_source_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
-  return image_impl->format != BL_FORMAT_PRGB128F || ctx_impl->render_target_info.is_float();
-}
-
 // Tests whether pixels of `image` can be used as a mask by the rendering context.
 static BL_INLINE bool is_mask_image_supported(const BLRasterContextImpl* ctx_impl, const BLImageImpl* image_impl) noexcept {
   if (ctx_impl->render_target_info.is_float())
     return image_impl->format == BL_FORMAT_A8;
   return image_impl->format != BL_FORMAT_PRGB128F;
-}
-
-static BL_INLINE bool is_style_supported(const BLRasterContextImpl* ctx_impl, const BLObjectCore* style, BLObjectType style_type) noexcept {
-  if (style_type != BL_OBJECT_TYPE_PATTERN)
-    return true;
-  return is_image_source_supported(ctx_impl, ImageInternal::get_impl(&PatternInternal::get_impl(static_cast<const BLPatternCore*>(style))->image));
 }
 
 static BLResult BL_CDECL disable_style_impl(BLContextImpl* base_impl, BLContextStyleSlot slot) noexcept {
@@ -794,9 +788,6 @@ static BLResult BL_CDECL set_style_impl(BLContextImpl* base_impl, BLContextStyle
 
   if (BL_UNLIKELY(slot > BL_CONTEXT_STYLE_SLOT_MAX_VALUE || style_type > BL_OBJECT_TYPE_MAX_STYLE))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
-
-  if (BL_UNLIKELY(!is_style_supported(ctx_impl, style, style_type)))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   ContextFlags context_flags = ctx_impl->context_flags;
   ContextFlags style_flags = (ContextFlags::kFetchDataBase | ContextFlags::kWeakStateBaseStyle) << slot;
@@ -1267,6 +1258,13 @@ static BL_NOINLINE BLResult ensure_fetch_and_dispatch_data_slow(
     }
   }
 
+  // Floating point sources of 8-bit targets (images) are only implemented by floating point pipelines. Floating point
+  // targets use the same runtime for everything, so it makes no difference to them.
+  if (signature.src_format() == FormatExt::kPRGB128F) {
+    Pipeline::PipeRuntime* runtime = &Pipeline::PipeFloatRuntime::_global;
+    return runtime->_funcs.get(runtime, signature.value, out, &ctx_impl->pipe_lookup_cache);
+  }
+
   return ctx_impl->pipe_provider.get(signature.value, out, &ctx_impl->pipe_lookup_cache);
 }
 
@@ -1448,9 +1446,6 @@ static BL_NOINLINE BLResultT<RenderCallResolvedOp> resolve_explicit_style_op(BLR
   else {
     if (BL_UNLIKELY(style_type > BL_OBJECT_TYPE_MAX_STYLE))
       return BLResultT<RenderCallResolvedOp>{BL_ERROR_INVALID_VALUE, kNop};
-
-    if (BL_UNLIKELY(!is_style_supported(ctx_impl, style, style_type)))
-      return BLResultT<RenderCallResolvedOp>{BL_ERROR_NOT_IMPLEMENTED, kNop};
 
     NonSolidFetchExplicitApplier applier;
     if (!init_non_solid_fetch_data(ctx_impl, fetch_data, style, style_type, kTransformMode, applier))
@@ -4130,7 +4125,7 @@ static BL_INLINE bool setup_blit_affine(BLRasterContextImpl* ctx_impl, RenderFet
   constexpr BLExtendMode kExtendMode = BL_RASTER_CONTEXT_PREFERRED_BLIT_EXTEND;
   BLPatternQuality quality = BLPatternQuality(ctx_impl->hints().pattern_quality);
 
-  if (ctx_impl->render_target_info.is_float())
+  if (uses_float_pipeline(ctx_impl, image_impl))
     return fetch_data->setup_pattern_f32(kExtendMode, quality, transform);
   else
     return fetch_data->setup_pattern_affine(kExtendMode, quality, image_impl->depth / 8u, transform);
@@ -4142,9 +4137,6 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
-
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLPoint dst(*origin);
   BLRectI src_rect;
@@ -4184,10 +4176,10 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
       int64_t start_fx = Math::floor_to_int64(startX);
       int64_t start_fy = Math::floor_to_int64(startY);
 
-      bool is_float = ctx_impl->render_target_info.is_float();
+      bool is_float = uses_float_pipeline(ctx_impl, image_impl);
       bool is_aligned = !((start_fx | start_fy) & ctx_impl->render_target_info.fpMaskI);
 
-      // Fixed point is only used to position the image if the target is not floating point.
+      // Fixed point is only used to position the image if neither the target nor the image is floating point.
       if (is_float)
         is_aligned = is_aligned && bool_and(startX == double(start_fx), startY == double(start_fy));
 
@@ -4252,9 +4244,6 @@ static BLResult BL_CDECL blit_image_i_impl(BLContextImpl* base_impl, const BLPoi
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-
   if (!bl_test_flag(ctx_impl->context_flags, ContextFlags::kInfoIntegralTranslation)) {
     BLPoint origin_d(*origin);
     return blit_image_d_impl<kRM>(ctx_impl, &origin_d, img, img_area);
@@ -4294,9 +4283,6 @@ static BLResult BL_CDECL blit_scaled_image_d_impl(BLContextImpl* base_impl, cons
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
 
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-
   BLRectI src_rect;
   BL_PROPAGATE(check_image_area(src_rect, image_impl, img_area));
 
@@ -4335,9 +4321,6 @@ static BLResult BL_CDECL blit_scaled_image_i_impl(BLContextImpl* base_impl, cons
 
   BLRasterContextImpl* ctx_impl = static_cast<BLRasterContextImpl*>(base_impl);
   BLImageImpl* image_impl = ImageInternal::get_impl(img);
-
-  if (BL_UNLIKELY(!is_image_source_supported(ctx_impl, image_impl)))
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
 
   BLRectI src_rect;
   BL_PROPAGATE(check_image_area(src_rect, image_impl, img_area));

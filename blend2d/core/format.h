@@ -41,6 +41,9 @@ BL_DEFINE_ENUM(BLFormat) {
   //! 128-bit premultiplied RGBA pixel format (32-bit floating point components, native byte-order).
   //!
   //! Components are stored in memory as R, G, B, A. Color components are not limited to the [0, 1] range, alpha is.
+  //!
+  //! Images that use this format can be drawn into 8-bit targets by the CPU rendering context. Pixels are composited in
+  //! floating point and the result is converted the same way as by `BLImage::convert()`, so there is no color management.
   BL_FORMAT_PRGB128F = 4,
 
   // Maximum value of `BLFormat`.

@@ -295,7 +295,27 @@ Time per pixel in ns (MSVC, one thread, best of several runs):
 
 Raw data of the first table: `docs/bench/float-backend-f8e-csv.zip`.
 
-## 9. When to repeat it
+## 9. Float images on 8-bit targets (F8-F)
+
+Time in ms to draw a 1920x1080 PRGB128F image onto a 1920x1080 PRGB32 target (MSVC, JIT build with AVX2, best of several
+runs, 2026-12-27). "Convert first" converts a copy to PRGB32 with `BLImage::convert()` and draws that with the 8-bit JIT,
+which was the only way before F8-F. The last columns draw the same image onto a PRGB128F target.
+
+| | Convert first | Direct | Float target | Convert first, 8 threads | Direct, 8 threads | Float target, 8 threads |
+| :-- | --: | --: | --: | --: | --: | --: |
+| `SRC_COPY` | 4.58 | 2.21 | 1.24 | 4.38 | 0.56 | 0.66 |
+| `SRC_OVER` | 4.62 | 2.26 | 1.31 | 4.45 | 0.55 | 0.68 |
+| `MULTIPLY` | 4.60 | 2.66 | 1.44 | 4.42 | 0.66 | 0.68 |
+| `SRC_OVER`, moved by 0.4 px | 6.83 | 10.52 | 9.04 | 4.91 | 2.27 | 2.05 |
+| `SRC_OVER`, scaled 1.5x | 10.80 | 10.48 | 9.33 | 6.18 | 2.40 | 2.03 |
+| 2000 icons 32x32 | 3.85 | 3.29 | 1.12 | 3.98 | 0.72 | 0.34 |
+
+* **Unscaled images are about 2x faster than converting first, and 6 to 8x with 8 threads**, as the conversion isn't
+  threaded.
+* **Images at fractional positions are 1.5x slower on one thread**, because float pixels are interpolated in double
+  precision. An image that is drawn many times is also faster if it's converted once, at the cost of lower precision.
+
+## 10. When to repeat it
 
 Repeat the three commands of section 2 on the same machine after each change that is meant to make the float backend
 faster, or that touches its pipelines, and add a section with the results.

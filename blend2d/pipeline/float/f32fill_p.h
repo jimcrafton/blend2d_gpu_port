@@ -21,11 +21,19 @@
 namespace bl::Pipeline::Float {
 namespace {
 
+// NOTE: Fillers only depend on geometry, pixels are processed by a compositor. There are two - `SpanCompositor`, which
+// is used by floating point targets, and `SpanCompositor8bpc` (see `f32fill8bpc_p.h`).
+
 //! Fetches and composites horizontal spans, at most \ref kMaxSpanSize pixels at a time.
 template<typename CompOp>
 struct SpanCompositor {
   const ContextData* ctx_data;
   const void* fetch_data;
+
+  //! Converts alpha passed to a pipeline to [0, 1] range.
+  static BL_INLINE float alpha_of(const PipeValue32& alpha) noexcept { return alpha.f; }
+  //! Converts a constant mask to [0, 1] range.
+  static BL_INLINE float mask_of(uint32_t value) noexcept { return bl_bit_cast<float>(value); }
 
   BL_INLINE void fetch(F32Pixel* out, size_t x, uint32_t y, size_t n) const noexcept {
     ctx_data->fetch_func(ctx_data, fetch_data, out, int(x), int(y), n);
@@ -80,11 +88,11 @@ struct SpanCompositor {
   }
 };
 
-template<typename CompOp>
-struct FillBoxA_F32 {
-  static void BL_CDECL fill_func(ContextData* ctx_data, const void* fill_data_, const void* fetch_data) noexcept {
+struct FillBoxA {
+  template<typename Compositor>
+  static BL_INLINE void fill(ContextData* ctx_data, const void* fill_data_, const Compositor& compositor) noexcept {
     const FillData::BoxA* fill_data = static_cast<const FillData::BoxA*>(fill_data_);
-    SpanCompositor<CompOp> compositor{ctx_data, fetch_data};
+    float alpha = Compositor::alpha_of(fill_data->alpha);
 
     uint32_t y0 = uint32_t(fill_data->box.y0);
     uint32_t y1 = uint32_t(fill_data->box.y1);
@@ -95,15 +103,14 @@ struct FillBoxA_F32 {
     uint8_t* dst_line = static_cast<uint8_t*>(ctx_data->dst.pixel_data) + intptr_t(y0) * dst_stride;
 
     for (uint32_t y = y0; y < y1; y++, dst_line += dst_stride)
-      compositor.composite_cspan(dst_line, x0, y, w, fill_data->alpha.f);
+      compositor.composite_cspan(dst_line, x0, y, w, alpha);
   }
 };
 
-template<typename CompOp>
-struct FillMask_F32 {
-  static void BL_CDECL fill_func(ContextData* ctx_data, const void* fill_data_, const void* fetch_data) noexcept {
+struct FillMask {
+  template<typename Compositor>
+  static BL_INLINE void fill(ContextData* ctx_data, const void* fill_data_, const Compositor& compositor) noexcept {
     const FillData::Mask* fill_data = static_cast<const FillData::Mask*>(fill_data_);
-    SpanCompositor<CompOp> compositor{ctx_data, fetch_data};
 
     uint32_t y0 = uint32_t(fill_data->box.y0);
     uint32_t y1 = uint32_t(fill_data->box.y1);
@@ -112,7 +119,7 @@ struct FillMask_F32 {
     uint8_t* dst_line = static_cast<uint8_t*>(ctx_data->dst.pixel_data) + intptr_t(y0) * dst_stride;
 
     MaskCommand* cmd = fill_data->mask_command_data;
-    float alpha = fill_data->alpha.f;
+    float alpha = Compositor::alpha_of(fill_data->alpha);
 
     for (uint32_t y = y0; y < y1; y++, dst_line += dst_stride) {
       MaskCommand* cmd_begin = cmd;
@@ -122,12 +129,12 @@ struct FillMask_F32 {
         size_t n = cmd->x1() - x;
 
         if (cmd->is_const_mask()) {
-          compositor.composite_cspan(dst_line, x, y, n, bl_bit_cast<float>(cmd->mask_value()));
+          compositor.composite_cspan(dst_line, x, y, n, Compositor::mask_of(cmd->mask_value()));
         }
         else {
-          // The only variable mask that is used by floating point targets.
-          BL_ASSERT(cmd->type() == MaskCommandType::kVMaskA8WithoutGA);
-          composite_a8_span(compositor, dst_line, x, y, n, static_cast<const uint8_t*>(cmd->mask_data()), alpha);
+          // Masks that already include alpha are only used by 8-bit targets.
+          float mask_alpha = cmd->type() == MaskCommandType::kVMaskA8WithGA ? 1.0f : alpha;
+          composite_a8_span(compositor, dst_line, x, y, n, static_cast<const uint8_t*>(cmd->mask_data()), mask_alpha);
 
           // Advance the mask in case that the command is repeated.
           cmd->_value.data += cmd->_mask_advance;
@@ -140,7 +147,8 @@ struct FillMask_F32 {
     }
   }
 
-  static BL_INLINE void composite_a8_span(const SpanCompositor<CompOp>& compositor, uint8_t* dst_line, size_t x, uint32_t y, size_t n, const uint8_t* a8, float alpha) noexcept {
+  template<typename Compositor>
+  static BL_INLINE void composite_a8_span(const Compositor& compositor, uint8_t* dst_line, size_t x, uint32_t y, size_t n, const uint8_t* a8, float alpha) noexcept {
     float masks[kMaxSpanSize];
 
     while (n) {
@@ -210,8 +218,7 @@ public:
   }
 };
 
-template<typename CompOp>
-struct FillAnalytic_F32 {
+struct FillAnalytic {
   //! Full coverage of a pixel - cells have the same format as cells used by 8-bit pipelines, which means that they hold
   //! twice the area in subpixels, which are `1 << A8Info::kShift` in each direction. The rasterizer uses more precise
   //! coordinates if the target is floating point, but it rounds the area to this format.
@@ -226,9 +233,9 @@ struct FillAnalytic_F32 {
     return float(bl_min(bl_abs(v), int32_t(kFullCoverage))) * mask_scale;
   }
 
-  static void BL_CDECL fill_func(ContextData* ctx_data, const void* fill_data_, const void* fetch_data) noexcept {
+  template<typename Compositor>
+  static BL_INLINE void fill(ContextData* ctx_data, const void* fill_data_, const Compositor& compositor) noexcept {
     const FillData::Analytic* fill_data = static_cast<const FillData::Analytic*>(fill_data_);
-    SpanCompositor<CompOp> compositor{ctx_data, fetch_data};
 
     uint32_t y0 = uint32_t(fill_data->box.y0);
     uint32_t y1 = uint32_t(fill_data->box.y1);
@@ -245,7 +252,7 @@ struct FillAnalytic_F32 {
     constexpr uint32_t kDiscardedBits = A8Info::kShift + 1u;
     uint32_t fill_rule_mask = (fill_data->fill_rule_mask << kDiscardedBits) | ((1u << kDiscardedBits) - 1u);
 
-    float mask_scale = fill_data->alpha.f * (1.0f / float(kFullCoverage));
+    float mask_scale = Compositor::alpha_of(fill_data->alpha) * (1.0f / float(kFullCoverage));
     float masks[kMaxSpanSize];
 
     for (uint32_t y = y0; y < y1; y++) {
@@ -296,6 +303,12 @@ struct FillAnalytic_F32 {
     }
   }
 };
+
+//! Fill function of floating point targets.
+template<typename Filler, typename CompOp>
+static void BL_CDECL fill_func_f32(ContextData* ctx_data, const void* fill_data, const void* fetch_data) noexcept {
+  Filler::fill(ctx_data, fill_data, SpanCompositor<CompOp>{ctx_data, fetch_data});
+}
 
 } // {anonymous}
 } // {bl::Pipeline::Float}

@@ -100,6 +100,8 @@ public:
   BL_INLINE_NODEBUG uint32_t band_count() const noexcept { return edge_storage.band_count(); }
 
   BL_INLINE_NODEBUG uint32_t fp_shift() const noexcept { return _fp_shift; }
+  //! Tests whether coordinates, alpha, and masks use the representation of 8-bit targets.
+  BL_INLINE_NODEBUG bool is_8bpc() const noexcept { return _fp_shift == Pipeline::A8Info::kShift; }
 
   BL_INLINE_NODEBUG uint32_t command_quantization_shift_aa() const noexcept { return _commandQuantizationShiftAA; }
   BL_INLINE_NODEBUG uint32_t command_quantization_shift_fp() const noexcept { return _command_quantization_shift_fp; }

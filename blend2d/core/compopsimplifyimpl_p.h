@@ -1144,9 +1144,17 @@ struct CompOpSimplifyInfoImpl {
                                                                     make_op(comp_op, d, s);
   }
 
+  // Floating point image drawn into an 8-bit destination. The operator is calculated in floating point, so it's kept for
+  // the same reasons as in `simplify_float()`. CLEAR doesn't need the source, so it's the same as in other 8-bit cases.
+  static BL_INLINE_CONSTEXPR CompOpSimplifyInfo simplify_float_source(CompOpExt comp_op, Fmt d) noexcept {
+    return comp_op == CompOpExt::kDstCopy ? CompOpSimplifyInfo::dst_copy() :
+           comp_op == CompOpExt::kClear   ? clear(d, Fmt::kPRGB32)         : make_op(comp_op, d, Fmt::kPRGB128F);
+  }
+
   // Just dispatches to the respective composition operator.
   static BL_INLINE_CONSTEXPR CompOpSimplifyInfo simplify(CompOpExt comp_op, Fmt d, Fmt s) noexcept {
-    return d == Fmt::kPRGB128F ? simplify_float(comp_op, s) : simplify_3(comp_op, d, s);
+    return d == Fmt::kPRGB128F ? simplify_float(comp_op, s)        :
+           s == Fmt::kPRGB128F ? simplify_float_source(comp_op, d) : simplify_3(comp_op, d, s);
   }
 };
 

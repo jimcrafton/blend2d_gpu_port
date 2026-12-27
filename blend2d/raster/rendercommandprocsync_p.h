@@ -34,8 +34,8 @@ static BL_INLINE void call_pipeline(WorkData& work_data, const Pipeline::Dispatc
 static BL_INLINE BLResult fill_box_a(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const BLBoxI& box_a, const void* fetch_data) noexcept {
   Pipeline::FillData fill_data;
 
-  // Two-stage pipelines are only used by floating point targets.
-  if (dispatch_data.is_one_stage())
+  // The representation depends on the target and not on the pipeline as 8-bit targets can use both kinds of pipelines.
+  if (work_data.is_8bpc())
     fill_data.init_box_a_8bpc(alpha, box_a.x0, box_a.y0, box_a.x1, box_a.y1);
   else
     fill_data.init_box_a_f32(bl_bit_cast<float>(alpha), box_a.x0, box_a.y0, box_a.x1, box_a.y1);
@@ -48,7 +48,7 @@ static BL_INLINE BLResult fill_box_u(WorkData& work_data, const Pipeline::Dispat
   Pipeline::FillData fill_data;
   Pipeline::BoxUToMaskData boxUToMaskData;
 
-  if (dispatch_data.is_one_stage()) {
+  if (work_data.is_8bpc()) {
     if (!fill_data.init_box_u_8bpc_24x8(alpha, box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData))
       return BL_SUCCESS;
   }
@@ -69,8 +69,8 @@ static BL_INLINE BLResult fill_box_masked_a(WorkData& work_data, const Pipeline:
 
   Pipeline::MaskCommand mask_commands[2];
 
-  // Two-stage pipelines always apply alpha, which holds bits of a float in that case, so it cannot be compared with 255.
-  bool is_opaque = dispatch_data.is_one_stage() && alpha >= 255;
+  // Floating point targets always apply alpha, which holds bits of a float in that case, so it cannot be compared with 255.
+  bool is_opaque = work_data.is_8bpc() && alpha >= 255;
   Pipeline::MaskCommandType vMaskCmd = is_opaque ? Pipeline::MaskCommandType::kVMaskA8WithGA : Pipeline::MaskCommandType::kVMaskA8WithoutGA;
 
   mask_commands[0].init_vmask(vMaskCmd, uint32_t(box_i.x0), uint32_t(box_i.x1), mask_data, mask_impl->stride);
@@ -254,7 +254,7 @@ SaveState:
 }
 
 static BL_INLINE BLResult fill_analytic(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const EdgeStorage<int>* edge_storage, BLFillRule fill_rule, const void* fetch_data) noexcept {
-  if (work_data.fp_shift() == Pipeline::A8Info::kShift)
+  if (work_data.is_8bpc())
     return fill_analytic_t<Pipeline::A8Info>(work_data, dispatch_data, alpha, edge_storage, fill_rule, fetch_data);
   else
     return fill_analytic_t<Pipeline::F32Info>(work_data, dispatch_data, alpha, edge_storage, fill_rule, fetch_data);

@@ -41,6 +41,9 @@ BL_HIDDEN PipeFuncs BL_CDECL get_pipe_funcs_avx2(Signature signature) noexcept;
 //!
 //! Provides two-stage pipelines that render into \ref BL_FORMAT_PRGB128F targets. It's always used by rendering contexts
 //! that have a floating point target regardless of whether JIT is enabled or not.
+//!
+//! It also provides pipelines that draw \ref BL_FORMAT_PRGB128F images into 8-bit targets. Rendering contexts that have
+//! an 8-bit target only use this runtime for such images.
 class PipeFloatRuntime : public PipeRuntime {
 public:
   //! Selects functions for a signature, depends on features of the CPU.

@@ -56,6 +56,13 @@ static BL_INLINE F32x4 unpack_argb32(uint32_t argb32) noexcept {
   return F32x4{_mm_cvtepi32_ps(_mm_shuffle_epi32(x, _MM_SHUFFLE(3, 0, 1, 2)))};
 }
 
+//! Converts [R, G, B, A] components, which must be in [0, 256) range, to a packed 32-bit pixel (0xAARRGGBB) by truncation.
+static BL_INLINE uint32_t pack_argb32(const F32x4& a) noexcept {
+  __m128i x = _mm_shuffle_epi32(_mm_cvttps_epi32(a.v), _MM_SHUFFLE(3, 0, 1, 2));
+  x = _mm_packs_epi32(x, x);
+  return uint32_t(_mm_cvtsi128_si32(_mm_packus_epi16(x, x)));
+}
+
 static BL_INLINE F32x4 operator+(const F32x4& a, const F32x4& b) noexcept { return F32x4{_mm_add_ps(a.v, b.v)}; }
 static BL_INLINE F32x4 operator-(const F32x4& a, const F32x4& b) noexcept { return F32x4{_mm_sub_ps(a.v, b.v)}; }
 static BL_INLINE F32x4 operator*(const F32x4& a, const F32x4& b) noexcept { return F32x4{_mm_mul_ps(a.v, b.v)}; }
@@ -138,6 +145,11 @@ static BL_INLINE void store_f32x4(void* p, const F32x4& a) noexcept { memcpy(p, 
 //! Converts a packed 32-bit pixel (0xAARRGGBB) to integral components in [0, 255] range stored as [R, G, B, A].
 static BL_INLINE F32x4 unpack_argb32(uint32_t argb32) noexcept {
   return F32x4{{float((argb32 >> 16) & 0xFFu), float((argb32 >> 8) & 0xFFu), float(argb32 & 0xFFu), float(argb32 >> 24)}};
+}
+
+//! Converts [R, G, B, A] components, which must be in [0, 256) range, to a packed 32-bit pixel (0xAARRGGBB) by truncation.
+static BL_INLINE uint32_t pack_argb32(const F32x4& a) noexcept {
+  return (uint32_t(a.v[3]) << 24) | (uint32_t(a.v[0]) << 16) | (uint32_t(a.v[1]) << 8) | uint32_t(a.v[2]);
 }
 
 static BL_INLINE F32x4 operator+(const F32x4& a, const F32x4& b) noexcept { return map_f32([&](int i) noexcept { return a.v[i] + b.v[i]; }); }
@@ -237,6 +249,13 @@ static BL_INLINE F32x8 load_2x_argb32(const void* p0, const void* p1) noexcept {
   __m128i x0 = _mm_cvtsi32_si128(int(MemOps::readU32u(p0)));
   __m128i x1 = _mm_cvtsi32_si128(int(MemOps::readU32u(p1)));
   return unpack_2x_argb32(_mm_unpacklo_epi32(x0, x1));
+}
+
+//! Stores two adjacent packed 32-bit pixels, see \ref pack_argb32().
+static BL_INLINE void store_2x_argb32(void* p, const F32x8& a) noexcept {
+  __m256i x = _mm256_shuffle_epi32(_mm256_cvttps_epi32(a.v), _MM_SHUFFLE(3, 0, 1, 2));
+  __m128i y = _mm_packs_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
+  _mm_storel_epi64(static_cast<__m128i*>(p), _mm_packus_epi16(y, y));
 }
 
 static BL_INLINE F32x8 operator+(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_add_ps(a.v, b.v)}; }

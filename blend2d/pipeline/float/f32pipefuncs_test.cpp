@@ -219,9 +219,9 @@ public:
     return signature | FetchUtils::init_pattern_f32(d, BLExtendMode(random(BL_EXTEND_MODE_MAX_VALUE + 1)), quality, random_matrix());
   }
 
-  void init_mask_commands(uint32_t x0, uint32_t x1, uint32_t y1) noexcept {
+  void init_mask_commands(uint32_t x0, uint32_t x1, uint32_t y1, bool is_8bpc) noexcept {
     for (uint8_t& m : masks)
-      m = uint8_t(random(4) == 0 ? 255u : random(256));
+      m = uint8_t(random(4) == 0 ? 255u : random(4) == 0 ? 0u : random(256));
 
     // Use either a single line that is repeated or lines that are all different.
     uint32_t repeat_count = random(2) ? y1 : 1u;
@@ -231,10 +231,18 @@ public:
       uint32_t x = x0;
       for (uint32_t i = 0; i < kMaxCommandsPerLine && x < x1; i++) {
         uint32_t end = bl_min(x + 1u + random(100), x1);
-        switch (random(3)) {
+        const uint8_t* mask_data = masks + y * kMaxWidth + x;
+        switch (random(is_8bpc ? 4 : 3)) {
           case 0: break;
-          case 1: (cmd++)->init_cmask_f32(x, end, random_unit()); break;
-          case 2: (cmd++)->init_vmask_a8_without_ga(x, end, masks + y * kMaxWidth + x, intptr_t(kMaxWidth)); break;
+          case 1: {
+            if (is_8bpc)
+              (cmd++)->init_cmask_a8(x, end, random(4) == 0 ? 255u : random(256));
+            else
+              (cmd++)->init_cmask_f32(x, end, random_unit());
+            break;
+          }
+          case 2: (cmd++)->init_vmask_a8_without_ga(x, end, mask_data, intptr_t(kMaxWidth)); break;
+          case 3: (cmd++)->init_vmask_a8_with_ga(x, end, mask_data, intptr_t(kMaxWidth)); break;
         }
         x = end;
       }
@@ -266,11 +274,16 @@ public:
     }
   }
 
-  static void run(FillBuffers& buffers, const Float::PipeFuncs& funcs, FillType fill_type, const BLBoxI& box, float alpha, uint32_t fill_rule, const FetchData& fetch_data) noexcept {
+  static uint32_t bpp_of(FormatExt format) noexcept {
+    return format == FormatExt::kPRGB128F ? 16u : format == FormatExt::kA8 ? 1u : 4u;
+  }
+
+  static void run(FillBuffers& buffers, const Float::PipeFuncs& funcs, FormatExt dst_format, FillType fill_type, const BLBoxI& box, PipeValue32 alpha, uint32_t fill_rule, const FetchData& fetch_data) noexcept {
     ContextData ctx_data{};
     ctx_data.dst.pixel_data = buffers.dst + kDstMisalignment;
-    ctx_data.dst.stride = intptr_t(kDstWidth * 16u);
+    ctx_data.dst.stride = intptr_t(kDstWidth * bpp_of(dst_format));
     ctx_data.dst.size.reset(int(kDstWidth), int(kMaxHeight));
+    ctx_data.dst.format = uint32_t(dst_format);
     ctx_data.fetch_func = funcs.fetch_func;
 
     FillData fill_data;
@@ -283,15 +296,16 @@ public:
       fill_data.init_analytic(0, fill_rule, buffers.bits, kBitWordsPerLine * sizeof(BLBitWord), buffers.cells, kCellsPerLine * sizeof(uint32_t));
 
     fill_data.common.box = box;
-    fill_data.common.alpha.f = alpha;
+    fill_data.common.alpha = alpha;
     funcs.fill_func(&ctx_data, &fill_data, &fetch_data);
   }
 
-  void compare(CompOpExt comp_op, FillType fill_type, Source source, FormatExt format, Values values) noexcept {
+  void compare(FormatExt dst_format, CompOpExt comp_op, FillType fill_type, Source source, FormatExt format, Values values) noexcept {
+    bool is_8bpc = dst_format != FormatExt::kPRGB128F;
     Signature signature = init_source(source, format, values);
     EXPECT_FALSE(signature.has_pending_flag());
 
-    signature |= Signature::from_dst_format(FormatExt::kPRGB128F) | Signature::from_comp_op(comp_op) | Signature::from_fill_type(fill_type);
+    signature |= Signature::from_dst_format(dst_format) | Signature::from_comp_op(comp_op) | Signature::from_fill_type(fill_type);
     Float::PipeFuncs funcs_a = get_funcs_a(signature);
     Float::PipeFuncs funcs_b = get_funcs_b(signature);
 
@@ -306,11 +320,19 @@ public:
     uint32_t h = 1u + random(kMaxHeight);
 
     initial.dst[0] = 0.0f;
-    for (uint32_t i = 0; i < kDstWidth * kMaxHeight; i++)
-      random_pixel(initial.dst + kDstMisalignment + i * 4u, values);
+    if (is_8bpc) {
+      memset(initial.dst, 0, sizeof(initial.dst));
+      uint8_t* bytes = reinterpret_cast<uint8_t*>(initial.dst + kDstMisalignment);
+      for (uint32_t i = 0; i < kDstWidth * kMaxHeight * bpp_of(dst_format); i++)
+        bytes[i] = uint8_t(random(256));
+    }
+    else {
+      for (uint32_t i = 0; i < kDstWidth * kMaxHeight; i++)
+        random_pixel(initial.dst + kDstMisalignment + i * 4u, values);
+    }
 
     if (fill_type == FillType::kMask)
-      init_mask_commands(x0, x0 + w, h);
+      init_mask_commands(x0, x0 + w, h, is_8bpc);
 
     if (fill_type == FillType::kAnalytic)
       init_cells(w, h);
@@ -319,13 +341,23 @@ public:
     memcpy(static_cast<void*>(&b), static_cast<const void*>(&initial), sizeof(initial));
 
     BLBoxI box(int(x0), 0, int(x0 + w), int(h));
-    float alpha = random_unit();
+    PipeValue32 alpha;
+    if (is_8bpc)
+      alpha.u = random(4) == 0 ? 255u : random(256);
+    else
+      alpha.f = random_unit();
     uint32_t fill_rule = random(2) ? BL_FILL_RULE_NON_ZERO : BL_FILL_RULE_EVEN_ODD;
 
-    run(a, funcs_a, fill_type, box, alpha, fill_rule, fetch_data);
-    run(b, funcs_b, fill_type, box, alpha, fill_rule, fetch_data);
+    run(a, funcs_a, dst_format, fill_type, box, alpha, fill_rule, fetch_data);
+    run(b, funcs_b, dst_format, fill_type, box, alpha, fill_rule, fetch_data);
 
-    for (uint32_t i = 0; i < kDstFloatCount; i++) {
+    if (is_8bpc) {
+      EXPECT_EQ(memcmp(a.dst, b.dst, sizeof(a.dst)), 0)
+        .message("Output is different [dst_format=%u comp_op=%u fill_type=%u source=%u values=%u box=%u..%u alpha=%u]",
+          unsigned(dst_format), unsigned(comp_op), unsigned(fill_type), unsigned(source), unsigned(values), x0, x0 + w, alpha.u);
+    }
+
+    for (uint32_t i = 0; i < kDstFloatCount && !is_8bpc; i++) {
       // NaNs are considered equal as their sign and payload are not defined.
       bool is_same = memcmp(&a.dst[i], &b.dst[i], 4) == 0 || (a.dst[i] != a.dst[i] && b.dst[i] != b.dst[i]);
       if (!is_same) {
@@ -334,7 +366,7 @@ public:
         EXPECT_TRUE(is_same)
           .message("Pixel [%u, %u] component %u is %.9g, expected %.9g [comp_op=%u fill_type=%u source=%u format=%u values=%u box=%u..%u alpha=%.9g]",
             pixel % kDstWidth, pixel / kDstWidth, component % 4u, double(b.dst[i]), double(a.dst[i]),
-            unsigned(comp_op), unsigned(fill_type), unsigned(source), unsigned(format), unsigned(values), x0, x0 + w, double(alpha));
+            unsigned(comp_op), unsigned(fill_type), unsigned(source), unsigned(format), unsigned(values), x0, x0 + w, double(alpha.f));
       }
     }
 
@@ -343,8 +375,9 @@ public:
       uint32_t x = i % kDstWidth;
       uint32_t y = i / kDstWidth;
       if (x < x0 || x >= x0 + w || y >= h) {
-        const float* pixel = b.dst + kDstMisalignment + i * 4u;
-        EXPECT_EQ(memcmp(pixel, initial.dst + kDstMisalignment + i * 4u, 16), 0)
+        uint32_t bpp = bpp_of(dst_format);
+        const uint8_t* pixel = reinterpret_cast<const uint8_t*>(b.dst + kDstMisalignment) + i * bpp;
+        EXPECT_EQ(memcmp(pixel, reinterpret_cast<const uint8_t*>(initial.dst + kDstMisalignment) + i * bpp, bpp), 0)
           .message("Pixel [%u, %u] is outside of the box %u..%u, but it was changed", x, y, x0, x0 + w);
       }
     }
@@ -360,13 +393,16 @@ public:
 
   // Verifies that both implementations provide the same pipelines.
   void test_signatures() noexcept {
-    for (uint32_t format = 0; format < 16; format++) {
+    for (uint32_t formats = 0; formats < 256; formats++) {
+      FormatExt dst_format = FormatExt(formats >> 4);
+      FormatExt src_format = FormatExt(formats & 15u);
+
       for (uint32_t comp_op = 0; comp_op < kCompOpExtCount; comp_op++) {
         for (uint32_t fill_type = 0; fill_type <= uint32_t(FillType::_kMaxValue); fill_type++) {
           for (uint32_t fetch_type = 0; fetch_type <= uint32_t(FetchType::_kMaxValue); fetch_type++) {
             Signature signature =
-              Signature::from_dst_format(FormatExt::kPRGB128F) |
-              Signature::from_src_format(FormatExt(format)) |
+              Signature::from_dst_format(dst_format) |
+              Signature::from_src_format(src_format) |
               Signature::from_comp_op(CompOpExt(comp_op)) |
               Signature::from_fill_type(FillType(fill_type)) |
               Signature::from_fetch_type(FetchType(fetch_type));
@@ -375,19 +411,19 @@ public:
             Float::PipeFuncs funcs_b = get_funcs_b(signature);
             EXPECT_EQ(funcs_a.fill_func == nullptr, funcs_b.fill_func == nullptr);
             EXPECT_EQ(funcs_a.fetch_func == nullptr, funcs_b.fetch_func == nullptr);
+
+            // Either the target or the source must be floating point.
+            if (dst_format != FormatExt::kPRGB128F && src_format != FormatExt::kPRGB128F)
+              EXPECT_EQ(funcs_b.fill_func, nullptr);
           }
         }
       }
     }
-
-    // Only floating point targets are supported.
-    Float::PipeFuncs funcs = get_funcs_b(Signature::from_dst_format(FormatExt::kPRGB32) | Signature::from_fill_type(FillType::kBoxA));
-    EXPECT_EQ(funcs.fill_func, nullptr);
-    EXPECT_EQ(funcs.fetch_func, nullptr);
   }
 
-  void test_pipelines(uint32_t count) noexcept {
+  void test_pipelines(FormatExt dst_format, uint32_t count) noexcept {
     static const FormatExt formats[] = { FormatExt::kPRGB128F, FormatExt::kPRGB32, FormatExt::kXRGB32, FormatExt::kA8 };
+    bool is_8bpc = dst_format != FormatExt::kPRGB128F;
 
     for (uint32_t op = 0; op <= BL_COMP_OP_MAX_VALUE; op++) {
       // These are always simplified to a different operator.
@@ -396,10 +432,11 @@ public:
 
       for (uint32_t fill_type = uint32_t(FillType::kBoxA); fill_type <= uint32_t(FillType::kAnalytic); fill_type++) {
         for (uint32_t source = 0; source < uint32_t(Source::kCount); source++) {
-          uint32_t format_count = source >= uint32_t(Source::kBlit) ? uint32_t(BL_ARRAY_SIZE(formats)) : 1u;
+          // 8-bit targets only use these pipelines if the source is floating point.
+          uint32_t format_count = source >= uint32_t(Source::kBlit) && !is_8bpc ? uint32_t(BL_ARRAY_SIZE(formats)) : 1u;
           for (uint32_t format = 0; format < format_count; format++) {
             for (uint32_t i = 0; i < count; i++) {
-              compare(CompOpExt(op), FillType(fill_type), Source(source), formats[format], Values(i % uint32_t(Values::kCount)));
+              compare(dst_format, CompOpExt(op), FillType(fill_type), Source(source), formats[format], Values(i % uint32_t(Values::kCount)));
             }
           }
         }
@@ -423,7 +460,12 @@ UNIT(pipeline_float_pipe_funcs, BL_TEST_GROUP_RENDERING_UTILITIES) {
   comparator.test_signatures();
 
   INFO("Testing whether AVX2 floating point pipelines have the same output");
-  comparator.test_pipelines(60);
+  comparator.test_pipelines(FormatExt::kPRGB128F, 60);
+
+  INFO("Testing whether AVX2 floating point pipelines that draw into 8-bit targets have the same output");
+  comparator.test_pipelines(FormatExt::kPRGB32, 60);
+  comparator.test_pipelines(FormatExt::kXRGB32, 60);
+  comparator.test_pipelines(FormatExt::kA8, 60);
 }
 
 #endif // BL_BUILD_OPT_AVX2
