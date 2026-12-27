@@ -24,10 +24,6 @@ BL_STATIC_ASSERT(sizeof(F32Pixel) == 16);
 //! Maximum number of pixels fetched at once - fetched pixels are stored on stack (1kB).
 static constexpr size_t kMaxSpanSize = 64;
 
-// NOTE: Uses memcpy as pixel data of external images doesn't have to be aligned.
-static BL_INLINE F32Pixel load_pixel(const uint8_t* p) noexcept { F32Pixel v; memcpy(&v, p, sizeof(v)); return v; }
-static BL_INLINE void store_pixel(uint8_t* p, const F32Pixel& v) noexcept { memcpy(p, &v, sizeof(v)); }
-
 } // {bl::Pipeline::Float}
 
 //! \}

@@ -2466,6 +2466,45 @@ static void test_operator_edge_cases() {
   }
 }
 
+// Tests that fully covered pixels replace the destination even if it's not finite. Pixels next to an edge are composited
+// with a mask per pixel, so this is not the same as filling a rectangle.
+static void test_src_copy_over_infinity() {
+  printf("Testing SRC_COPY over a destination that is not finite\n");
+
+  BLRgba color(0.25f, 0.5f, 0.75f, 1.0f);
+  BLImage coverage = make_image(64, 64);
+  BLImage img = make_image(64, 64);
+
+  BLImageData data;
+  CHECK_RESULT(img.make_mutable(&data), BL_SUCCESS);
+  for (int y = 0; y < 64; y++) {
+    for (int x = 0; x < 64; x++) {
+      Pixel p { INFINITY, -INFINITY, NAN, 1.0f };
+      memcpy(static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride + x * 16, &p, 16);
+    }
+  }
+
+  for (BLImage* target : { &coverage, &img }) {
+    BLContext ctx(*target);
+    CHECK_RESULT(ctx.set_comp_op(BL_COMP_OP_SRC_COPY), BL_SUCCESS);
+    CHECK_RESULT(ctx.fill_circle(BLCircle(32.3, 31.6, 27.4), color), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+  }
+
+  int covered = 0;
+  int bad = 0;
+  for (int y = 0; y < 64; y++) {
+    for (int x = 0; x < 64; x++) {
+      if (pixel_at(coverage, x, y).a != 1.0f)
+        continue;
+      Pixel p = pixel_at(img, x, y);
+      covered++;
+      bad += !(p.r == color.r && p.g == color.g && p.b == color.b && p.a == color.a);
+    }
+  }
+  CHECK(covered > 2000 && bad == 0, "%d of %d covered pixels are wrong", bad, covered);
+}
+
 // Compares all operators with JIT compiled 8-bit pipelines, other 8-bit pipelines only implement few operators.
 //
 // NOTE: Bytes of XRGB32 pixels that are not used must be 0xFF here as some JIT compiled pipelines use them as alpha.
@@ -2819,6 +2858,7 @@ static int run() {
   test_all_operators();
   test_operator_styles();
   test_operator_edge_cases();
+  test_src_copy_over_infinity();
   test_operators_vs_jit();
   test_masks();
   test_threads();

@@ -8,6 +8,8 @@
 
 #include <blend2d/pipeline/pipedefs_p.h>
 #include <blend2d/pipeline/float/f32compop_p.h>
+#include <blend2d/pipeline/float/f32pixel_p.h>
+#include <blend2d/pipeline/float/f32simd_p.h>
 #include <blend2d/support/bitops_p.h>
 #include <blend2d/support/intops_p.h>
 #include <blend2d/support/ptrops_p.h>
@@ -40,11 +42,11 @@ struct SpanCompositor {
 
       if (m == 1.0f) {
         for (size_t i = 0; i < count; i++, dst += sizeof(F32Pixel))
-          store_pixel(dst, CompOp::op(load_pixel(dst), src[i]));
+          store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i])));
       }
       else {
         for (size_t i = 0; i < count; i++, dst += sizeof(F32Pixel))
-          store_pixel(dst, CompOp::op(load_pixel(dst), src[i], m));
+          store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i]), m));
       }
 
       x += count;
@@ -59,7 +61,7 @@ struct SpanCompositor {
 
     fetch(src, x, y, n);
     for (size_t i = 0; i < n; i++, dst += sizeof(F32Pixel))
-      store_pixel(dst, CompOp::op(load_pixel(dst), src[i], m[i]));
+      store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i]), m[i]));
   }
 };
 
