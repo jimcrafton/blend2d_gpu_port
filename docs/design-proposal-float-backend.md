@@ -270,9 +270,16 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
   thread-count tests still pass.
 
 ### F8. Output and optional work
-* Half-float export (convert function), HDR gradient stops (D6), a float image scaler, and float to 8-bit drawing.
+* Half-float export, HDR gradient stops (D6), a float image scaler, and float to 8-bit drawing.
 * OpenEXR: keep it outside the library. The memory layout is already interleaved RGBA float, so a caller can hand the
   buffer to OpenEXR or OpenImageIO directly. EXR expects premultiplied alpha, which matches.
+* Half-float export (F8-C): `BLImage::export_half(dst_data, dst_stride)` writes a PRGB128F image to a buffer of the
+  caller as 16-bit R, G, B, A, premultiplied and native-endian. There is no public half format and no half target (D2).
+  * Rounds to nearest, ties to even. Subnormals, signed zeros, infinity and NaN are kept. Finite values from 65520 up
+    become infinity (65504 is the greatest finite half).
+  * Uses F16C if the CPU has it (only builds with JIT detect CPU features), with the same result as the portable version.
+  * For OpenEXR, use a `HALF` slice for each channel with an x stride of 8 and the y stride passed to `export_half()`;
+    R, G, B, A are at byte offsets 0, 2, 4, 6.
 * Speed: profile first. The baseline against 8-bit Blend2D and the D3D12 context is in `docs/benchmark-float-backend.md`;
   repeat it after each speed change. Blend modes and scaled images were the slowest compared with 8-bit.
   * Done first (F8-A): operators, gradients and image fetchers process whole pixels in SSE2 registers (`f32simd_p.h`,

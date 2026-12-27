@@ -17,6 +17,7 @@ namespace bl::PixelOps {
 struct Funcs {
   void (BL_CDECL* interpolate_prgb32)(uint32_t* dst, uint32_t dst_size, const BLGradientStop* stops, size_t stop_count) noexcept;
   void (BL_CDECL* interpolate_prgb64)(uint64_t* dst, uint32_t dst_size, const BLGradientStop* stops, size_t stop_count) noexcept;
+  void (BL_CDECL* convert_rgba16f_from_rgba32f)(void* dst, const void* src, size_t pixel_count) noexcept;
 };
 
 extern Funcs funcs;

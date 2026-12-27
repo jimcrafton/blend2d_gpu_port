@@ -353,6 +353,10 @@ set(BLEND2D_SRC_LIST
   blend2d/pipeline/reference/pixelbufferptr_p.h
   blend2d/pipeline/reference/pixelgeneric_p.h
 
+  blend2d/pixelops/halffloat.cpp
+  blend2d/pixelops/halffloat_avx2.cpp
+  blend2d/pixelops/halffloat_p.h
+  blend2d/pixelops/halffloat_test.cpp
   blend2d/pixelops/interpolation.cpp
   blend2d/pixelops/interpolation_avx2.cpp
   blend2d/pixelops/interpolation_sse2.cpp
@@ -1083,6 +1087,11 @@ foreach(src_file ${BLEND2D_SRC_LIST})
     endif()
   endif()
 endforeach()
+
+# F16C is not implied by AVX2 when using GCC or clang (MSVC doesn't need any option to use F16C intrinsics).
+if (BLEND2D_TARGET_ARCH MATCHES "^(X86|X86_64)$" AND NOT "x${CMAKE_CXX_COMPILER_ID}" STREQUAL "xMSVC")
+  set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/blend2d/pixelops/halffloat_avx2.cpp" APPEND PROPERTY COMPILE_OPTIONS -mf16c)
+endif()
 
 source_group(TREE "${CMAKE_CURRENT_LIST_DIR}" FILES ${BLEND2D_SRC})
 

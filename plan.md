@@ -582,11 +582,20 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
     * `replace_stop()` with a 32-bit or 64-bit color and an invalid offset returns an error, but the stop is already removed.
     * A default constructed gradient is not equal to a gradient whose stops were all removed.
 
-* **Bug fix B3 - gradient reserve() corrupts memory - written and tested 2026-12-26, waiting for the engineer's confirmation.**
+* **Bug fix B3 - gradient reserve() corrupts memory - DONE 2026-12-26 (confirmed by the engineer).**
   * **Bug:** if a gradient shares its data with a copy, `bl_gradient_reserve()` allocates a new block for `n` stops, but it copied all stops even if there are more than `n` of them.
   * **Fix:** `n = bl_max(n, self_impl->size)`, as arrays, strings and paths already do. Upstream code (Blend2D 0.21.2), so consider reporting it there.
   * **Tests:** new unit `gradient_reserve` (0 to 40 stops, all `n` up to 5 more, shared and not shared, 16-bit and float colors); `gradient_float_stops` now also reserves less than the number of stops. Both fail without the fix; ASAN/UBSAN reported nothing on the gradient units with it.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (71 of 72 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
+
+* **Task F8-C - half-float export - written and tested 2026-12-26, waiting for the engineer's confirmation.**
+  * **API:** `BLImage::export_half(dst_data, dst_stride)` and `bl_image_export_half()`. Writes a PRGB128F image to a buffer of the caller as 16-bit R, G, B, A, premultiplied, native-endian. The stride can be padded or negative, the buffer can be unaligned. No public half format and no half target.
+  * **Rounding:** to nearest, ties to even; subnormals, signed zeros, infinity and NaN are kept. Finite values from 65520 up become infinity (approved by the engineer).
+  * **Code:** new `pixelops/halffloat_p.h`, `halffloat.cpp` (portable), `halffloat_avx2.cpp` (F16C), `halffloat_test.cpp`. F16C is used only if the CPU reports AVX2 and F16C (`BL_RUNTIME_CPU_HINT_F16C`, internal). Builds without JIT don't detect CPU features, so they use the portable version.
+  * **Result:** both versions agree on all 2^32 inputs (run outside of the repository; the unit `pixelops_half_float` checks every 251st). 1920x1080, one thread, GCC: 1.4 ms with F16C, 12.2 ms portable.
+  * **Tests:** all suites pass except `d3d12_raster` (72 of 73 units with the flag ON); 9 of 9 planted defects caught. Hashes of 8-bit and float rendering did not change (GCC).
+  * **Existing bug found, not fixed:** calling `BLImage::create_from_data()` again on an external image with different access (read-write, then read-only) leaks 96 bytes and never calls the destroy function of the new data. `init_ref_count_to_base()` in `core/object_p.h` changes the immutable flag, but not the reference count. The `image` unit does this, so LeakSanitizer reports it, also without F8-C.
+  * **Not run:** ThreadSanitizer, newui suites, rendering benchmarks, clang-cl and ARM builds.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

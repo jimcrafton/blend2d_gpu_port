@@ -54,7 +54,9 @@ enum BLRuntimeCpuVendor : uint32_t {
 enum BLRuntimeCpuHints : uint32_t {
   BL_RUNTIME_CPU_HINT_FAST_AVX256 = 0x00000001u,
   BL_RUNTIME_CPU_HINT_FAST_PSHUFB = 0x00000010u,
-  BL_RUNTIME_CPU_HINT_FAST_PMULLD = 0x00000020u
+  BL_RUNTIME_CPU_HINT_FAST_PMULLD = 0x00000020u,
+  //! CPU supports F16C (it's not a public CPU feature as only a single function uses it).
+  BL_RUNTIME_CPU_HINT_F16C = 0x00000100u
 };
 
 struct BLRuntimeOptimizationInfo {
@@ -65,6 +67,7 @@ struct BLRuntimeOptimizationInfo {
   BL_INLINE bool hasFastAvx256() const noexcept { return has_cpu_hint(BL_RUNTIME_CPU_HINT_FAST_AVX256); }
   BL_INLINE bool has_fast_pshufb() const noexcept { return has_cpu_hint(BL_RUNTIME_CPU_HINT_FAST_PSHUFB); }
   BL_INLINE bool has_fast_pmulld() const noexcept { return has_cpu_hint(BL_RUNTIME_CPU_HINT_FAST_PMULLD); }
+  BL_INLINE bool has_f16c() const noexcept { return has_cpu_hint(BL_RUNTIME_CPU_HINT_F16C); }
 };
 
 struct BLRuntimeFeaturesInfo {

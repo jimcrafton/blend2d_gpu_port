@@ -158,6 +158,7 @@ BL_API BLResult BL_CDECL bl_image_create(BLImageCore* self, int w, int h, BLForm
 BL_API BLResult BL_CDECL bl_image_create_from_data(BLImageCore* self, int w, int h, BLFormat format, void* pixel_data, intptr_t stride, BLDataAccessFlags access_flags, BLDestroyExternalDataFunc destroy_func, void* user_data) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_image_get_data(const BLImageCore* self, BLImageData* data_out) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_image_make_mutable(BLImageCore* self, BLImageData* data_out) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_image_export_half(const BLImageCore* self, void* dst_data, intptr_t dst_stride) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_image_convert(BLImageCore* self, BLFormat format) BL_NOEXCEPT_C;
 BL_API bool BL_CDECL bl_image_equals(const BLImageCore* a, const BLImageCore* b) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_image_scale(BLImageCore* dst, const BLImageCore* src, const BLSizeI* size, BLImageScaleFilter filter) BL_NOEXCEPT_C;
@@ -408,6 +409,26 @@ public:
   //! and \ref BL_ERROR_NOT_INITIALIZED will be returned.
   BL_INLINE_NODEBUG BLResult convert(BLFormat format) noexcept {
     return bl_image_convert(this, format);
+  }
+
+  //! Exports pixels of a \ref BL_FORMAT_PRGB128F image as 16-bit floats (half-floats) to the given buffer.
+  //!
+  //! Each pixel has 8 bytes - four native-endian 16-bit floats in R, G, B, A order. Colors stay premultiplied and no
+  //! component is clamped, which is what file formats such as OpenEXR expect. Values are rounded to nearest, ties to
+  //! even. The greatest finite 16-bit float is 65504, values that would round to a greater number (65520 and above)
+  //! become infinity.
+  //!
+  //! The `dst_data` argument points to the first (top) row of the output and `dst_stride` is a distance between rows
+  //! in bytes, which can be negative, but it must have at least `width() * 8` bytes. The buffer doesn't have to be
+  //! aligned and bytes between rows are not written.
+  //!
+  //! Returns \ref BL_ERROR_NOT_INITIALIZED if the image is empty, \ref BL_ERROR_NOT_IMPLEMENTED if it has a different
+  //! format, and \ref BL_ERROR_INVALID_VALUE if either `dst_data` or `dst_stride` is invalid. Nothing is written if
+  //! the operation fails.
+  //!
+  //! \note If the image was rendered by a multithreaded rendering context it must be ended or flushed first.
+  BL_INLINE_NODEBUG BLResult export_half(void* dst_data, intptr_t dst_stride) const noexcept {
+    return bl_image_export_half(this, dst_data, dst_stride);
   }
 
   //! \}

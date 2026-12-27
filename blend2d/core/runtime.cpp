@@ -250,6 +250,10 @@ static BL_INLINE void bl_runtime_init_optimization_info(BLRuntimeContext* rt) no
     info.cpu_hints |= BL_RUNTIME_CPU_HINT_FAST_PSHUFB;
     info.cpu_hints |= BL_RUNTIME_CPU_HINT_FAST_PMULLD;
   }
+
+  if (asm_cpu_info.has_feature(asmjit::CpuFeatures::X86::kF16C)) {
+    info.cpu_hints |= BL_RUNTIME_CPU_HINT_F16C;
+  }
 #endif
 
 #endif

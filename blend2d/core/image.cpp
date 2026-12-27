@@ -15,6 +15,7 @@
 #include <blend2d/core/object_p.h>
 #include <blend2d/core/pixelconverter_p.h>
 #include <blend2d/core/runtime_p.h>
+#include <blend2d/pixelops/funcs_p.h>
 #include <blend2d/support/intops_p.h>
 #include <blend2d/support/memops_p.h>
 
@@ -505,6 +506,43 @@ BL_API_IMPL BLResult bl_image_make_mutable(BLImageCore* self, BLImageData* data_
     data_out->flags = 0;
     return BL_SUCCESS;
   }
+}
+
+// bl::Image - API - Export
+// ========================
+
+BL_API_IMPL BLResult bl_image_export_half(const BLImageCore* self, void* dst_data, intptr_t dst_stride) noexcept {
+  using namespace bl::ImageInternal;
+
+  BL_ASSERT(self->_d.is_image());
+  const BLImagePrivateImpl* self_impl = get_impl(self);
+
+  if (self_impl->format == BL_FORMAT_NONE)
+    return bl_make_error(BL_ERROR_NOT_INITIALIZED);
+
+  if (self_impl->format != BL_FORMAT_PRGB128F)
+    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
+
+  size_t w = size_t(unsigned(self_impl->size.w));
+  size_t h = size_t(unsigned(self_impl->size.h));
+
+  // NOTE: Not using `bl_abs()` as it would overflow if the stride is the minimum value of `intptr_t`.
+  constexpr size_t kBytesPerPixel = 8;
+  size_t abs_stride = dst_stride < 0 ? size_t(0) - size_t(dst_stride) : size_t(dst_stride);
+
+  if (BL_UNLIKELY(!dst_data || abs_stride < w * kBytesPerPixel))
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  uint8_t* dst_line = static_cast<uint8_t*>(dst_data);
+  const uint8_t* src_line = static_cast<const uint8_t*>(self_impl->pixel_data);
+
+  for (size_t y = 0; y < h; y++) {
+    bl::PixelOps::funcs.convert_rgba16f_from_rgba32f(dst_line, src_line, w);
+    dst_line += dst_stride;
+    src_line += self_impl->stride;
+  }
+
+  return BL_SUCCESS;
 }
 
 // bl::Image - API - Convert

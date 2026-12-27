@@ -6,6 +6,7 @@
 #include <blend2d/core/api-build_test_p.h>
 #if defined(BL_TEST)
 
+#include <blend2d/core/context.h>
 #include <blend2d/core/format_p.h>
 #include <blend2d/core/image_p.h>
 #include <blend2d/core/imagecodec.h>
@@ -51,6 +52,104 @@ static uint32_t convert_f32_pixel(float r, float g, float b, float a, BLFormat f
     for (int x = 0; x < kW; x++)
       EXPECT_EQ(memcmp(image_pixel_ptr(data, x, y), &first, bpp), 0);
   return first;
+}
+
+static void test_image_export_half() {
+  constexpr int kMaxW = 9;
+  constexpr int kH = 3;
+  constexpr size_t kBufferSize = 512;
+
+  // Colors that have zero alpha must be kept, the last component of each pixel is alpha.
+  static const float f32_values[8] = { 4.0f, -0.25f, 65504.0f, 0.0f,  0.5f, 70000.0f, 1e-7f, 1.0f };
+  static const uint16_t f16_values[8] = { 0x4400u, 0xB400u, 0x7BFFu, 0x0000u, 0x3800u, 0x7C00u, 0x0002u, 0x3C00u };
+
+  INFO("Testing BLImage::export_half()");
+  for (int w = 1; w <= kMaxW; w++) {
+    for (uint32_t src_variant = 0; src_variant < 2; src_variant++) {
+      BLImage img;
+      BLImageData data;
+
+      EXPECT_SUCCESS(img.create(w, kH, BL_FORMAT_PRGB128F));
+      EXPECT_SUCCESS(img.make_mutable(&data));
+
+      auto value_index = [&](int x, int y, int c) { return size_t(((x + y) & 1) * 4 + c); };
+      for (int y = 0; y < kH; y++)
+        for (int x = 0; x < w; x++)
+          for (int c = 0; c < 4; c++)
+            memcpy(static_cast<uint8_t*>(image_pixel_ptr(data, x, y)) + c * 4, &f32_values[value_index(x, y, c)], 4);
+
+      // The source image can have a negative stride too, in that case it's upside down.
+      bool flipped = src_variant != 0;
+      BLImage src(img);
+      if (flipped)
+        EXPECT_SUCCESS(src.create_from_data(w, kH, BL_FORMAT_PRGB128F, image_pixel_ptr(data, 0, kH - 1), -data.stride, BL_DATA_ACCESS_READ));
+
+      for (int padding : { 0, 1, 8, 23 }) {
+        for (int direction : { 1, -1 }) {
+          for (int offset = 0; offset < 2; offset++) {
+            uint8_t buffer[kBufferSize];
+            uint8_t expected[kBufferSize];
+            memset(buffer, 0xCD, kBufferSize);
+            memset(expected, 0xCD, kBufferSize);
+
+            intptr_t stride = intptr_t(w * 8 + padding) * direction;
+            size_t first = size_t(offset) + (direction < 0 ? size_t(kH - 1) * size_t(w * 8 + padding) : size_t(0));
+
+            for (int y = 0; y < kH; y++)
+              for (int x = 0; x < w; x++)
+                for (int c = 0; c < 4; c++)
+                  memcpy(expected + intptr_t(first) + y * stride + x * 8 + c * 2, &f16_values[value_index(x, flipped ? kH - 1 - y : y, c)], 2);
+
+            EXPECT_SUCCESS(src.export_half(buffer + first, stride));
+            EXPECT_EQ(memcmp(buffer, expected, kBufferSize), 0)
+              .message("Invalid output [w=%d flipped=%d stride=%lld offset=%d]", w, int(flipped), (long long)(stride), offset);
+          }
+        }
+      }
+    }
+  }
+
+  INFO("Testing invalid arguments of BLImage::export_half()");
+  {
+    uint8_t buffer[kBufferSize];
+    memset(buffer, 0xCD, kBufferSize);
+
+    BLImage img;
+    EXPECT_EQ(img.export_half(buffer, 64), BL_ERROR_NOT_INITIALIZED);
+
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+      EXPECT_SUCCESS(img.create(4, 2, format));
+      EXPECT_EQ(img.export_half(buffer, 64), BL_ERROR_NOT_IMPLEMENTED);
+    }
+
+    EXPECT_SUCCESS(img.create(4, 2, BL_FORMAT_PRGB128F));
+    EXPECT_EQ(img.export_half(nullptr, 64), BL_ERROR_INVALID_VALUE);
+    for (intptr_t stride : { intptr_t(0), intptr_t(31), intptr_t(-31) })
+      EXPECT_EQ(img.export_half(buffer + 256, stride), BL_ERROR_INVALID_VALUE);
+
+    for (uint8_t b : buffer)
+      EXPECT_EQ(b, 0xCDu);
+  }
+
+  INFO("Testing BLImage::export_half() of a rendered image");
+  {
+    BLImage img;
+    EXPECT_SUCCESS(img.create(5, 1, BL_FORMAT_PRGB128F));
+
+    BLContext ctx(img);
+    EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
+    EXPECT_SUCCESS(ctx.fill_all(BLRgba(8.0f, -2.0f, 0.5f, 0.5f)));
+    EXPECT_SUCCESS(ctx.end());
+
+    uint16_t half[5 * 4];
+    EXPECT_SUCCESS(img.export_half(half, 5 * 8));
+    for (size_t i = 0; i < 5; i++) {
+      EXPECT_EQ(half[i * 4 + 0], 0x4400u); // 4.0
+      EXPECT_EQ(half[i * 4 + 1], 0xBC00u); // -1.0
+      EXPECT_EQ(half[i * 4 + 2], 0x3400u); // 0.25
+      EXPECT_EQ(half[i * 4 + 3], 0x3800u); // 0.5
+    }
+  }
 }
 
 static void test_image_prgb128f() {
@@ -422,6 +521,7 @@ UNIT(image, BL_TEST_GROUP_IMAGE_CONTAINERS) {
   }
 
   test_image_prgb128f();
+  test_image_export_half();
 }
 
 } // {Tests}
