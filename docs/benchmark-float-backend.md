@@ -315,7 +315,21 @@ which was the only way before F8-F. The last columns draw the same image onto a 
 * **Images at fractional positions are 1.5x slower on one thread**, because float pixels are interpolated in double
   precision. An image that is drawn many times is also faster if it's converted once, at the cost of lower precision.
 
-## 10. When to repeat it
+## 10. Float image scaler (F8-G)
+
+Time in ms of `BLImage::scale()` on one thread (it isn't threaded), PRGB128F / PRGB32 (MSVC, SSE2, best of 7 runs,
+2026-12-27).
+
+| | Nearest | Bilinear | Bicubic | Lanczos |
+| :-- | --: | --: | --: | --: |
+| 1920x1080 to 960x540 | 5.8 / 3.3 | 7.5 / 4.8 | 10.0 / 6.1 | 10.1 / 16.4 |
+| 1920x1080 to 256x144 | 3.3 / 1.6 | 4.0 / 2.4 | 6.0 / 3.5 | 6.1 / 9.7 |
+| 960x540 to 1920x1080 | 7.1 / 4.5 | 9.1 / 5.8 | 12.4 / 7.3 | 12.4 / 20.5 |
+
+* Float images take 1.5 to 2.1x the time of 8-bit images, except with Lanczos, where they are 1.6x faster (the 8-bit
+  scaler has a slower path for negative weights).
+
+## 11. When to repeat it
 
 Repeat the three commands of section 2 on the same machine after each change that is meant to make the float backend
 faster, or that touches its pipelines, and add a section with the results.

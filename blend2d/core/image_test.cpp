@@ -11,6 +11,8 @@
 #include <blend2d/core/image_p.h>
 #include <blend2d/core/imagecodec.h>
 #include <blend2d/core/pixelconverter.h>
+#include <blend2d/core/random.h>
+#include <blend2d/support/math_p.h>
 
 #include <limits>
 
@@ -330,11 +332,7 @@ static void test_image_prgb128f() {
   INFO("Testing operations not implemented by BL_FORMAT_PRGB128F images");
   {
     BLImage img;
-    BLImage scaled;
     EXPECT_SUCCESS(img.create(16, 16, BL_FORMAT_PRGB128F));
-
-    EXPECT_EQ(BLImage::scale(scaled, img, BLSizeI(8, 8), BL_IMAGE_SCALE_FILTER_BILINEAR), BL_ERROR_NOT_IMPLEMENTED);
-    EXPECT_TRUE(scaled.is_empty());
 
     static constexpr const char* codec_names[] = { "BMP", "PNG", "QOI" };
     for (const char* name : codec_names) {
@@ -560,6 +558,270 @@ UNIT(image, BL_TEST_GROUP_IMAGE_CONTAINERS) {
 
   test_image_prgb128f();
   test_image_export_half();
+}
+
+// bl::Image - Scale - Tests
+// =========================
+
+struct ScalePixel { float c[4]; };
+
+static ScalePixel& scale_pixel_at(const BLImageData& data, int x, int y) noexcept {
+  return *static_cast<ScalePixel*>(image_pixel_ptr(data, x, y));
+}
+
+static double scale_filter_weight(BLImageScaleFilter filter, double t) noexcept {
+  constexpr double kPi = 3.14159265358979323846;
+  t = bl_abs(t);
+
+  switch (filter) {
+    case BL_IMAGE_SCALE_FILTER_NEAREST : return t <= 0.5 ? 1.0 : 0.0;
+    case BL_IMAGE_SCALE_FILTER_BILINEAR: return t < 1.0 ? 1.0 - t : 0.0;
+    case BL_IMAGE_SCALE_FILTER_BICUBIC : return t < 1.0 ? 2.0 / 3.0 - t * t + t * t * t / 2.0 : t < 2.0 ? (2.0 - t) * (2.0 - t) * (2.0 - t) / 6.0 : 0.0;
+    default                            : return t == 0.0 ? 1.0 : t < 2.0 ? Math::sin(t * kPi) * Math::sin(t * kPi / 2.0) / (t * kPi * t * kPi / 2.0) : 0.0;
+  }
+}
+
+// Scales one direction of an array of pixels - the definition of the filter without any optimization.
+static void scale_reference(double* dst, int dst_size, intptr_t dst_step, const double* src, int src_size, intptr_t src_step, BLImageScaleFilter filter) noexcept {
+  double scale = double(dst_size) / double(src_size);
+  double factor = bl_min(scale, 1.0);
+  int radius = int(2.0 / factor) + 2;
+
+  for (int i = 0; i < dst_size; i++) {
+    double center = (double(i) + 0.5) / scale - 0.5;
+    double sum[4] {};
+    double weight_sum = 0.0;
+
+    for (int j = int(center) - radius; j <= int(center) + radius; j++) {
+      double w = scale_filter_weight(filter, (center - double(j)) * factor);
+      const double* p = src + intptr_t(bl_clamp(j, 0, src_size - 1)) * src_step;
+      weight_sum += w;
+      for (uint32_t k = 0; k < 4; k++)
+        sum[k] += p[k] * w;
+    }
+
+    for (uint32_t k = 0; k < 4; k++)
+      dst[intptr_t(i) * dst_step + intptr_t(k)] = sum[k] / weight_sum;
+  }
+}
+
+static constexpr BLImageScaleFilter scale_filters[] = {
+  BL_IMAGE_SCALE_FILTER_NEAREST, BL_IMAGE_SCALE_FILTER_BILINEAR, BL_IMAGE_SCALE_FILTER_BICUBIC, BL_IMAGE_SCALE_FILTER_LANCZOS
+};
+
+static void test_image_scale_reference() noexcept {
+  INFO("Testing BLImage::scale() with BL_FORMAT_PRGB128F against a reference implementation");
+
+  constexpr int kMaxSize = 150;
+  constexpr intptr_t kLine = kMaxSize * 4;
+  static double a[kMaxSize * kLine];
+  static double b[kMaxSize * kLine];
+  static uint8_t external[(kMaxSize + 1) * kMaxSize * 16];
+
+  BLRandom rnd(0x1234);
+  uint32_t limited_count = 0;
+
+  for (uint32_t n = 0; n < 1200; n++) {
+    BLImageScaleFilter filter = scale_filters[n % 4u];
+    auto random_size = [&]() noexcept { return 1 + int(rnd.next_uint32() % (rnd.next_uint32() % 3u ? 40u : uint32_t(kMaxSize))); };
+
+    int sw = random_size();
+    int sh = random_size();
+    int dw = n % 5u == 0 ? sw : random_size();
+    int dh = n % 7u == 0 ? sh : random_size();
+
+    // Use external data as well - the stride is padded and it's negative if the image is stored bottom-up.
+    BLImage src;
+    intptr_t stride = (kMaxSize + 1) * 16;
+    if (n % 3u == 0)
+      EXPECT_SUCCESS(src.create(sw, sh, BL_FORMAT_PRGB128F));
+    else if (n % 3u == 1)
+      EXPECT_SUCCESS(src.create_from_data(sw, sh, BL_FORMAT_PRGB128F, external, stride));
+    else
+      EXPECT_SUCCESS(src.create_from_data(sw, sh, BL_FORMAT_PRGB128F, external + (sh - 1) * stride, -stride));
+
+    BLImageData sd;
+    EXPECT_SUCCESS(src.make_mutable(&sd));
+    for (int y = 0; y < sh; y++) {
+      for (int x = 0; x < sw; x++) {
+        ScalePixel& p = scale_pixel_at(sd, x, y);
+        uint32_t r = rnd.next_uint32() % 4u;
+        p.c[3] = r == 0 ? 0.0f : r == 1 ? 1.0f : float(rnd.next_double());
+        for (uint32_t k = 0; k < 3; k++)
+          p.c[k] = float(rnd.next_double() * 6.0 - 1.0);
+        for (uint32_t k = 0; k < 4; k++)
+          a[y * kLine + x * 4 + intptr_t(k)] = double(p.c[k]);
+      }
+    }
+
+    // A direction that doesn't change the size is only processed if there is no other one.
+    const double* expected = a;
+    if (dw != sw || dh == sh) {
+      for (int y = 0; y < sh; y++)
+        scale_reference(b + y * kLine, dw, 4, a + y * kLine, sw, 4, filter);
+      expected = b;
+    }
+
+    if (dh != sh) {
+      double* out = expected == a ? b : a;
+      for (int x = 0; x < dw; x++)
+        scale_reference(out + x * 4, dh, kLine, expected + x * 4, sh, kLine, filter);
+      expected = out;
+    }
+
+    // Both images can be the same.
+    BLImage dst;
+    if (n % 11u == 0) {
+      EXPECT_SUCCESS(BLImage::scale(src, src, BLSizeI(dw, dh), filter));
+      dst = src;
+    }
+    else {
+      EXPECT_SUCCESS(BLImage::scale(dst, src, BLSizeI(dw, dh), filter));
+    }
+
+    EXPECT_EQ(dst.size(), BLSizeI(dw, dh));
+    EXPECT_EQ(dst.format(), BL_FORMAT_PRGB128F);
+
+    BLImageData dd;
+    EXPECT_SUCCESS(dst.get_data(&dd));
+    for (int y = 0; y < dh; y++) {
+      for (int x = 0; x < dw; x++) {
+        double e[4];
+        memcpy(e, expected + y * kLine + x * 4, sizeof(e));
+
+        // Color follows alpha if it has to be limited.
+        if (e[3] > 1.0 + 1e-6 || e[3] < -1e-6) {
+          limited_count++;
+          for (uint32_t k = 0; k < 3; k++)
+            e[k] = e[3] > 1.0 ? e[k] / e[3] : bl_max(e[k], 0.0);
+        }
+        else if (e[3] < 1e-6 && filter == BL_IMAGE_SCALE_FILTER_LANCZOS) {
+          // It's not certain whether alpha is negative, both is correct.
+          continue;
+        }
+        e[3] = bl_clamp(e[3], 0.0, 1.0);
+
+        const ScalePixel& p = scale_pixel_at(dd, x, y);
+        EXPECT_GE(p.c[3], 0.0f);
+        EXPECT_LE(p.c[3], 1.0f);
+        for (uint32_t k = 0; k < 4; k++)
+          EXPECT_LT(bl_abs(double(p.c[k]) - e[k]), 1e-5)
+            .message("[%d, %d] component %u is %g, expected %g (filter=%u %dx%d -> %dx%d)", x, y, k, double(p.c[k]), e[k], unsigned(filter), sw, sh, dw, dh);
+      }
+    }
+  }
+
+  // Make sure that limiting of alpha was tested.
+  EXPECT_GT(limited_count, 1000u);
+}
+
+static void test_image_scale_special_cases() noexcept {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  static constexpr int sizes[] = { 1, 2, 7, 33, 96, 98, 150, 500 };
+
+  auto fill = [](BLImage& img, const ScalePixel& p) noexcept {
+    BLImageData data;
+    EXPECT_SUCCESS(img.make_mutable(&data));
+    for (int y = 0; y < data.size.h; y++)
+      for (int x = 0; x < data.size.w; x++)
+        scale_pixel_at(data, x, y) = p;
+  };
+
+  INFO("Testing BLImage::scale() with BL_FORMAT_PRGB128F images that have a constant color");
+  static constexpr ScalePixel colors[] = {
+    {{ 0.1f, 1.0f / 3.0f, 12345.678f, 1.0f }}, {{ -0.7f, 0.3f, 1e-20f, 0.9f }}, {{ 0.5f, 0.25f, 3.0f, 0.0f }}
+  };
+
+  for (const ScalePixel& color : colors) {
+    BLImage src;
+    EXPECT_SUCCESS(src.create(97, 61, BL_FORMAT_PRGB128F));
+    fill(src, color);
+
+    for (BLImageScaleFilter filter : scale_filters) {
+      for (int size : sizes) {
+        BLImage dst;
+        EXPECT_SUCCESS(BLImage::scale(dst, src, BLSizeI(size, 151 - size % 151), filter));
+
+        BLImageData data;
+        EXPECT_SUCCESS(dst.get_data(&data));
+        for (int y = 0; y < data.size.h; y++)
+          for (int x = 0; x < data.size.w; x++)
+            EXPECT_EQ(memcmp(&scale_pixel_at(data, x, y), &color, sizeof(color)), 0)
+              .message("Pixel [%d, %d] differs (filter=%u size=%d)", x, y, unsigned(filter), size);
+      }
+    }
+  }
+
+  INFO("Testing BLImage::scale() with BL_FORMAT_PRGB128F images that are reduced to a single pixel");
+  {
+    // Each pixel has the same weight if the nearest filter is used, so the output is the average.
+    BLImage src;
+    BLImageData data;
+    EXPECT_SUCCESS(src.create(3000, 2, BL_FORMAT_PRGB128F));
+    EXPECT_SUCCESS(src.make_mutable(&data));
+    for (int y = 0; y < 2; y++)
+      for (int x = 0; x < 3000; x++)
+        scale_pixel_at(data, x, y) = ScalePixel{{ float(x), float(y), 0.0f, 1.0f }};
+
+    BLImage dst;
+    EXPECT_SUCCESS(BLImage::scale(dst, src, BLSizeI(1, 1), BL_IMAGE_SCALE_FILTER_NEAREST));
+    EXPECT_SUCCESS(dst.get_data(&data));
+    EXPECT_EQ(scale_pixel_at(data, 0, 0).c[0], 1499.5f);
+    EXPECT_EQ(scale_pixel_at(data, 0, 0).c[1], 0.5f);
+    EXPECT_EQ(scale_pixel_at(data, 0, 0).c[3], 1.0f);
+  }
+
+  INFO("Testing BLImage::scale() with BL_FORMAT_PRGB128F images that have pixels that are not finite");
+  for (float value : { kInf, kNaN }) {
+    for (BLImageScaleFilter filter : scale_filters) {
+      for (int size : { 3, 9, 27, 45 }) {
+        BLImage src;
+        EXPECT_SUCCESS(src.create(9, 9, BL_FORMAT_PRGB128F));
+        fill(src, ScalePixel{{ 0.5f, 0.5f, 0.5f, 1.0f }});
+
+        BLImageData data;
+        EXPECT_SUCCESS(src.make_mutable(&data));
+        scale_pixel_at(data, 4, 4).c[0] = value;
+
+        BLImage dst;
+        EXPECT_SUCCESS(BLImage::scale(dst, src, BLSizeI(size, size), filter));
+        EXPECT_SUCCESS(dst.get_data(&data));
+
+        // Only pixels that have a non-zero weight can be affected, other components never are.
+        double scale = double(size) / 9.0;
+        double factor = bl_min(scale, 1.0);
+        for (int y = 0; y < size; y++) {
+          for (int x = 0; x < size; x++) {
+            const ScalePixel& p = scale_pixel_at(data, x, y);
+            double wx = scale_filter_weight(filter, ((double(x) + 0.5) / scale - 4.5) * factor);
+            double wy = size == 9 ? double(y == 4) : scale_filter_weight(filter, ((double(y) + 0.5) / scale - 4.5) * factor);
+
+            bool is_affected = bl_abs(wx) > 1e-9 && bl_abs(wy) > 1e-9;
+            EXPECT_EQ(Math::is_finite(p.c[0]), !is_affected)
+              .message("Pixel [%d, %d] is %g (filter=%u size=%d)", x, y, double(p.c[0]), unsigned(filter), size);
+            EXPECT_EQ(p.c[1], 0.5f);
+            EXPECT_EQ(p.c[3], 1.0f);
+          }
+        }
+      }
+    }
+  }
+
+  INFO("Testing BLImage::scale() with invalid arguments");
+  {
+    BLImage src;
+    BLImage dst;
+    EXPECT_SUCCESS(src.create(4, 4, BL_FORMAT_PRGB128F));
+    EXPECT_EQ(BLImage::scale(dst, src, BLSizeI(0, 4), BL_IMAGE_SCALE_FILTER_BILINEAR), BL_ERROR_INVALID_VALUE);
+    EXPECT_EQ(BLImage::scale(dst, src, BLSizeI(4, 4), BL_IMAGE_SCALE_FILTER_NONE), BL_ERROR_INVALID_VALUE);
+    EXPECT_TRUE(dst.is_empty());
+  }
+}
+
+UNIT(image_scale, BL_TEST_GROUP_IMAGE_CONTAINERS) {
+  test_image_scale_reference();
+  test_image_scale_special_cases();
 }
 
 } // {Tests}

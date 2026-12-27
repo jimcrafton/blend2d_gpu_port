@@ -9,6 +9,7 @@
 #include <blend2d/core/rgba_p.h>
 #include <blend2d/core/runtime_p.h>
 #include <blend2d/geometry/commons_p.h>
+#include <blend2d/pipeline/float/f32simd_p.h>
 #include <blend2d/support/math_p.h>
 #include <blend2d/support/memops_p.h>
 #include <blend2d/support/ptrops_p.h>
@@ -187,6 +188,86 @@ static BLResult BL_CDECL image_scale_weights(ImageScaleContext::Data* d, uint32_
   }
 
   d->is_unbound[dir] = is_unbound < 0;
+  return BL_SUCCESS;
+}
+
+// Calculates weights used by floating point formats. Positions and edges are handled the same way as by the function
+// above, but the weights are not quantized, so their sum is one regardless of the size of the kernel.
+static BLResult image_scale_weights_f64(ImageScaleContext::Data* d, uint32_t dir, ImageScaleFilterFunc filter) noexcept {
+  // Weights that should be zero are not exactly zero if they are calculated by `sin()`. They have to be changed to zero
+  // as pixels that have a zero weight are skipped and must not contribute at all (they can be infinite).
+  constexpr double kZeroThreshold = 1e-12;
+
+  double* weight_list = d->weight_list_f64[dir];
+  ImageScaleContext::Record* record_list = d->record_list[dir];
+
+  int dst_size = d->dst_size[dir];
+  int src_size = d->src_size[dir];
+  int kernel_size = d->kernel_size[dir];
+
+  double radius = d->radius[dir];
+  double factor = d->factor[dir];
+  double scale = d->scale[dir];
+
+  bl::ScopedBufferTmp<512> w_mem;
+  double* w_data = static_cast<double*>(w_mem.alloc(unsigned(kernel_size) * sizeof(double)));
+
+  if (BL_UNLIKELY(!w_data))
+    return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
+
+  for (int i = 0; i < dst_size; i++) {
+    double w_pos = (double(i) + 0.5) / scale - 0.5;
+
+    int left = int(w_pos - radius);
+    int right = left + kernel_size;
+
+    // Calculate all weights for the destination pixel.
+    for (int j = 0; j < kernel_size; j++)
+      w_data[j] = bl_abs((w_pos - double(left + j)) * factor);
+    filter(w_data, w_data, unsigned(kernel_size));
+
+    // Pixels that are outside of the image are replaced by the closest pixel that is inside.
+    int start = 0;
+    int end = kernel_size;
+
+    while (left < 0) {
+      w_data[start + 1] += w_data[start];
+      start++;
+      left++;
+    }
+
+    while (right > src_size) {
+      BL_ASSERT(end > start + 1);
+      end--;
+      w_data[end - 1] += w_data[end];
+      right--;
+    }
+
+    double w_sum = 0.0;
+    for (int j = start; j < end; j++)
+      w_sum += w_data[j];
+
+    for (int j = start; j < end; j++) {
+      double w = w_data[j] / w_sum;
+      w_data[j] = bl_abs(w) < kZeroThreshold ? 0.0 : w;
+    }
+
+    // Remove zero weights from both ends, there is always at least one that is not zero.
+    while (end - start > 1 && w_data[end - 1] == 0.0)
+      end--;
+
+    while (end - start > 1 && w_data[start] == 0.0) {
+      start++;
+      left++;
+    }
+
+    record_list[i].pos = uint32_t(left);
+    record_list[i].count = uint32_t(end - start);
+    memcpy(weight_list, w_data + start, size_t(unsigned(end - start)) * sizeof(double));
+
+    weight_list += kernel_size;
+  }
+
   return BL_SUCCESS;
 }
 
@@ -791,6 +872,149 @@ static void BL_CDECL image_scale_vert_a8(const ImageScaleContext::Data* d, uint8
   bl_image_scale_vert_bytes(d, dst_line, dst_stride, src_line, src_stride, 1);
 }
 
+// bl::ImageScale - PRGB128F
+// =========================
+
+// Weighted sums are accumulated in double precision. This guarantees that an area that has a constant color doesn't
+// change, which is important especially for alpha as an opaque image must stay opaque.
+
+//! Size of a \ref BL_FORMAT_PRGB128F pixel.
+static constexpr size_t kPixelSizeF32 = 16;
+
+//! Makes sure that alpha is in [0, 1] range, only necessary if the filter has negative weights.
+//!
+//! Color has to be adjusted as well, otherwise there would be visible rings around edges of opaque areas. Color of
+//! pixels that have a zero alpha is preserved if it's positive as it's valid (it represents emitted light).
+static BL_NOINLINE void limit_alpha_f64(double pixel[4]) noexcept {
+  double a = pixel[3];
+
+  if (a > 1.0) {
+    for (uint32_t i = 0; i < 3; i++)
+      pixel[i] /= a;
+    pixel[3] = 1.0;
+  }
+  else if (a < 0.0) {
+    for (uint32_t i = 0; i < 3; i++)
+      pixel[i] = bl_max(pixel[i], 0.0);
+    pixel[3] = 0.0;
+  }
+}
+
+//! Stores a pixel, which was accumulated as `rg` and `ba`.
+//!
+//! Alpha is only limited by the last pass, because the output of the first one is not the final pixel.
+static BL_INLINE void store_pixel_f64(uint8_t* dp, const Pipeline::Float::F64x2& rg, const Pipeline::Float::F64x2& ba, bool is_last_pass) noexcept {
+  using namespace Pipeline::Float;
+
+  double pixel[4];
+  store_f64x2(pixel + 2, ba);
+
+  if (BL_UNLIKELY(is_last_pass && (pixel[3] < 0.0 || pixel[3] > 1.0))) {
+    store_f64x2(pixel, rg);
+    limit_alpha_f64(pixel);
+    store_f64x2_as_f32x4(dp, load_f64x2(pixel), load_f64x2(pixel + 2));
+  }
+  else {
+    store_f64x2_as_f32x4(dp, rg, ba);
+  }
+}
+
+static void BL_CDECL image_scale_horz_prgb128f(const ImageScaleContext::Data* d, uint8_t* dst_line, intptr_t dst_stride, const uint8_t* src_line, intptr_t src_stride) noexcept {
+  using namespace Pipeline::Float;
+
+  uint32_t dw = uint32_t(d->dst_size[0]);
+  uint32_t sh = uint32_t(d->src_size[1]);
+  uint32_t kernel_size = uint32_t(d->kernel_size[ImageScaleContext::kDirHorz]);
+
+  // There is no vertical pass if the height doesn't change.
+  bool is_last_pass = d->dst_size[1] == d->src_size[1];
+
+  for (uint32_t y = 0; y < sh; y++) {
+    const ImageScaleContext::Record* record_list = d->record_list[ImageScaleContext::kDirHorz];
+    const double* weight_list = d->weight_list_f64[ImageScaleContext::kDirHorz];
+
+    uint8_t* dp = dst_line;
+
+    for (uint32_t x = 0; x < dw; x++) {
+      const uint8_t* sp = src_line + size_t(record_list->pos) * kPixelSizeF32;
+
+      F64x2 rg = splat_f64(0.0);
+      F64x2 ba = splat_f64(0.0);
+
+      for (uint32_t i = 0; i < record_list->count; i++, sp += kPixelSizeF32) {
+        // Zero weights can also be in the middle of the kernel.
+        if (BL_UNLIKELY(weight_list[i] == 0.0))
+          continue;
+
+        F32x4 p = load_f32x4(sp);
+        F64x2 w = splat_f64(weight_list[i]);
+
+        rg = rg + cvt_lo_f64x2(p) * w;
+        ba = ba + cvt_hi_f64x2(p) * w;
+      }
+
+      store_pixel_f64(dp, rg, ba, is_last_pass);
+      dp += kPixelSizeF32;
+
+      record_list += 1;
+      weight_list += kernel_size;
+    }
+
+    dst_line += dst_stride;
+    src_line += src_stride;
+  }
+}
+
+static void BL_CDECL image_scale_vert_prgb128f(const ImageScaleContext::Data* d, uint8_t* dst_line, intptr_t dst_stride, const uint8_t* src_line, intptr_t src_stride) noexcept {
+  using namespace Pipeline::Float;
+
+  // Source pixels are processed in blocks, which is faster than processing each column separately.
+  constexpr uint32_t kBlockSize = 64;
+  F64x2 block[kBlockSize * 2u];
+
+  uint32_t dw = uint32_t(d->dst_size[0]);
+  uint32_t dh = uint32_t(d->dst_size[1]);
+  uint32_t kernel_size = uint32_t(d->kernel_size[ImageScaleContext::kDirVert]);
+
+  const ImageScaleContext::Record* record_list = d->record_list[ImageScaleContext::kDirVert];
+  const double* weight_list = d->weight_list_f64[ImageScaleContext::kDirVert];
+
+  for (uint32_t y = 0; y < dh; y++) {
+    const uint8_t* src_data = src_line + intptr_t(record_list->pos) * src_stride;
+
+    for (uint32_t x = 0; x < dw; x += kBlockSize) {
+      uint32_t n = bl_min(dw - x, kBlockSize);
+      const uint8_t* block_data = src_data + size_t(x) * kPixelSizeF32;
+
+      for (uint32_t j = 0; j < n * 2u; j++)
+        block[j] = splat_f64(0.0);
+
+      for (uint32_t i = 0; i < record_list->count; i++) {
+        if (BL_UNLIKELY(weight_list[i] == 0.0))
+          continue;
+
+        const uint8_t* sp = block_data + intptr_t(i) * src_stride;
+        F64x2 w = splat_f64(weight_list[i]);
+
+        for (uint32_t j = 0; j < n; j++) {
+          F32x4 p = load_f32x4(sp + j * kPixelSizeF32);
+          block[j * 2u + 0u] = block[j * 2u + 0u] + cvt_lo_f64x2(p) * w;
+          block[j * 2u + 1u] = block[j * 2u + 1u] + cvt_hi_f64x2(p) * w;
+        }
+      }
+
+      uint8_t* dp = dst_line + size_t(x) * kPixelSizeF32;
+      for (uint32_t j = 0; j < n; j++)
+        store_pixel_f64(dp + j * kPixelSizeF32, block[j * 2u], block[j * 2u + 1u], true);
+    }
+
+    record_list += 1;
+    weight_list += kernel_size;
+
+    dst_line += dst_stride;
+  }
+}
+
 // bl::ImageScaleContext - Reset
 // =============================
 
@@ -803,8 +1027,9 @@ BLResult ImageScaleContext::reset() noexcept {
 // bl::ImageScaleContext - Create
 // ==============================
 
-BLResult ImageScaleContext::create(const BLSizeI& to, const BLSizeI& from, uint32_t filter) noexcept {
+BLResult ImageScaleContext::create(const BLSizeI& to, const BLSizeI& from, uint32_t filter, uint32_t format) noexcept {
   ImageScaleFilterFunc filter_func;
+  bool is_float = format == BL_FORMAT_PRGB128F;
   double r = 0.0;
 
   // Setup Parameters
@@ -850,8 +1075,9 @@ BLResult ImageScaleContext::create(const BLSizeI& to, const BLSizeI& from, uint3
   is_unbound[0] = false;
   is_unbound[1] = false;
 
-  size_t wWeightDataSize = size_t(to.w) * unsigned(kernel_size[0]) * sizeof(int32_t);
-  size_t hWeightDataSize = size_t(to.h) * unsigned(kernel_size[1]) * sizeof(int32_t);
+  size_t weight_size = is_float ? sizeof(double) : sizeof(int32_t);
+  size_t wWeightDataSize = size_t(to.w) * unsigned(kernel_size[0]) * weight_size;
+  size_t hWeightDataSize = size_t(to.h) * unsigned(kernel_size[1]) * weight_size;
   size_t wRecordDataSize = size_t(to.w) * sizeof(Record);
   size_t hRecordDataSize = size_t(to.h) * sizeof(Record);
   size_t data_size = sizeof(Data) + wWeightDataSize + hWeightDataSize + wRecordDataSize + hRecordDataSize;
@@ -884,10 +1110,21 @@ BLResult ImageScaleContext::create(const BLSizeI& to, const BLSizeI& from, uint3
   // Distribute the memory buffer.
   uint8_t* data_ptr = PtrOps::offset<uint8_t>(d, sizeof(Data));
 
-  d->weight_list[kDirHorz] = reinterpret_cast<int32_t*>(data_ptr); data_ptr += wWeightDataSize;
-  d->weight_list[kDirVert] = reinterpret_cast<int32_t*>(data_ptr); data_ptr += hWeightDataSize;
+  uint8_t* weight_data[2] = { data_ptr, data_ptr + wWeightDataSize };
+  data_ptr += wWeightDataSize + hWeightDataSize;
+
+  for (uint32_t dir = 0; dir < 2; dir++) {
+    d->weight_list[dir] = is_float ? nullptr : reinterpret_cast<int32_t*>(weight_data[dir]);
+    d->weight_list_f64[dir] = is_float ? reinterpret_cast<double*>(weight_data[dir]) : nullptr;
+  }
+
   d->record_list[kDirHorz] = reinterpret_cast<Record*>(data_ptr); data_ptr += wRecordDataSize;
   d->record_list[kDirVert] = reinterpret_cast<Record*>(data_ptr);
+
+  if (is_float) {
+    BL_PROPAGATE(image_scale_weights_f64(d, kDirHorz, filter_func));
+    return image_scale_weights_f64(d, kDirVert, filter_func);
+  }
 
   // Built-in filters will probably never fail, however, custom filters can and
   // it wouldn't be safe to just continue.
@@ -929,4 +1166,7 @@ void bl_image_scale_rt_init(BLRuntimeContext* rt) noexcept {
   bl::image_scale_ops.vert[BL_FORMAT_PRGB32] = bl::image_scale_vert_prgb32;
   bl::image_scale_ops.vert[BL_FORMAT_XRGB32] = bl::image_scale_vert_xrgb32;
   bl::image_scale_ops.vert[BL_FORMAT_A8    ] = bl::image_scale_vert_a8;
+
+  bl::image_scale_ops.horz[BL_FORMAT_PRGB128F] = bl::image_scale_horz_prgb128f;
+  bl::image_scale_ops.vert[BL_FORMAT_PRGB128F] = bl::image_scale_vert_prgb128f;
 }

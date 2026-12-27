@@ -38,7 +38,10 @@ public:
     double factor[2];
     double radius[2];
 
+    //! Weights used by 8-bit formats (24.8 fixed point), null if the format is floating point.
     int32_t* weight_list[2];
+    //! Weights used by floating point formats, null if the format is 8-bit.
+    double* weight_list_f64[2];
     Record* record_list[2];
   };
 
@@ -58,7 +61,8 @@ public:
   BL_INLINE int src_height() const noexcept { return data->src_size[kDirVert]; }
 
   BL_HIDDEN BLResult reset() noexcept;
-  BL_HIDDEN BLResult create(const BLSizeI& to, const BLSizeI& from, uint32_t filter) noexcept;
+  //! Creates a context that can only be used to scale images of the given `format`.
+  BL_HIDDEN BLResult create(const BLSizeI& to, const BLSizeI& from, uint32_t filter, uint32_t format) noexcept;
 
   BL_HIDDEN BLResult process_horz_data(uint8_t* dst_line, intptr_t dst_stride, const uint8_t* src_line, intptr_t src_stride, uint32_t format) const noexcept;
   BL_HIDDEN BLResult process_vert_data(uint8_t* dst_line, intptr_t dst_stride, const uint8_t* src_line, intptr_t src_stride, uint32_t format) const noexcept;

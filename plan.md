@@ -621,7 +621,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (74 of 75 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
   * **Left in F8:** NEON version of `f32simd_p.h`, float scaler, float to 8-bit drawing.
 
-* **Task F8-F - float images on 8-bit targets - BUILT AND TESTED 2026-12-27, waiting for confirmation (design approved by the engineer).**
+* **Task F8-F - float images on 8-bit targets - DONE 2026-12-27 (confirmed by the engineer).**
   * **What works now:** `blit_image` (also scaled) and patterns accept PRGB128F images if the target is PRGB32, XRGB32 or A8. All operators, extend modes and thread counts, with and without JIT. No new API functions; calls that returned `BL_ERROR_NOT_IMPLEMENTED` now draw.
   * **How:** the pixel is composited in float and rounded once, with the clamping of `BLImage::convert()`. An unscaled `SRC_COPY` equals `convert()`. No tone mapping, sRGB conversion or dithering.
   * **Code:** new `pipeline/float/f32fill8bpc_p.h`; fillers in `f32fill_p.h` are shared by both kinds of targets; `rastercontext.cpp` uses `PipeFloatRuntime` if the source is PRGB128F; `compopsimplifyimpl_p.h` keeps operators of float sources. The representation of alpha and masks now depends on the target (`WorkData::is_8bpc()`), not on the pipeline. Object code grew by 34 kB (GCC, both CPU versions together).
@@ -630,6 +630,18 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (74 of 75 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer, newui suites and the 19 benchmark workloads not run.
   * **Still refused:** float images as masks, float images in the D3D12 context.
   * **Left in F8:** NEON version of `f32simd_p.h`, float scaler.
+
+* **Task F8-G - float image scaler - WRITTEN 2026-12-27, waiting for the engineer's confirmation.**
+  * **What works now:** `BLImage::scale()` accepts PRGB128F images with all four filters. No new API functions; the call returned `BL_ERROR_NOT_IMPLEMENTED` before.
+  * **How:** same filters, positions and edges as with 8-bit images, but weights and sums are `double`. Constant areas stay bit-identical. Color isn't clamped; alpha is limited to 0..1 and color follows it (only needed for Lanczos). Zero weights are skipped, so an infinite pixel doesn't spread as NaN.
+  * **Code:** `core/imagescale.cpp` and `imagescale_p.h` (`create()` now takes the format, float formats have their own weights), `core/image.cpp`, comment in `core/image.h`. The 8-bit functions didn't change.
+  * **Speed:** 1.5 to 2.1x the time of PRGB32, 1.6x faster with Lanczos. Details in `docs/benchmark-float-backend.md`, section 10.
+  * **Tests:** new unit `image_scale`: 1200 random images against a double-precision reference (sizes 1 to 150, one direction only, negative strides, `dst` equal to `src`), constant colors, reduction of 3000 pixels to one, infinity and NaN, invalid arguments. 16 planted defects: 14 caught, the other 2 don't change the output (they only keep zero weights that are skipped anyway). The test found one real bug in the new code (zero weights in the middle of the Lanczos kernel gave NaN next to infinite pixels), fixed. The portable version (no SSE2) passes the unit on GCC. ASAN/UBSAN reported nothing on `image_scale`, `image`, both float units and `bl_test_context_float`.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). Hashes of 8-bit and float rendering (GCC) and of 6000 images scaled by the 8-bit scaler (MSVC) did not change. ThreadSanitizer, newui suites and the 19 benchmark workloads not run.
+  * **Bugs found in the existing 8-bit scaler, not fixed:**
+    * **Memory overrun with A8 images:** `bl_image_scale_vert_bytes()` writes past the end of the image if the output is very narrow, because aligning the start of a row can take more pixels than the row has. ASAN reports a heap buffer overflow for widths 1, 2, 3 and 5 with the bilinear filter and for width 1 with Lanczos (widths up to 17 tried), and an MSVC test program crashed.
+    * **Large reductions:** weights are rounded to 1/256. The nearest filter returns a transparent image if it reduces 256x or more, and Lanczos is off by 26 of 255 on average at 64x (random noise).
+  * **Left in F8:** NEON version of `f32simd_p.h`.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

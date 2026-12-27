@@ -524,6 +524,13 @@ public:
   //!
   //! If the destination image `dst` doesn't match `size` and the source pixel format the underlying image data will
   //! be re-created.
+  //!
+  //! Color components of \ref BL_FORMAT_PRGB128F images are not limited to the [0, 1] range, alpha is. If a filter that
+  //! has negative weights moves alpha out of this range, color is adjusted together with it.
+  //!
+  //! \note \ref BL_IMAGE_SCALE_FILTER_LANCZOS is the only filter that has negative weights. It produces values that are
+  //! outside of the range of the source next to sharp edges, which can be negative or very bright if the source image
+  //! contains colors that are much greater than one. Use a different filter if that's not acceptable.
   static BL_INLINE_NODEBUG BLResult scale(BLImage& dst, const BLImage& src, const BLSizeI& size, BLImageScaleFilter filter) noexcept {
     return bl_image_scale(&dst, &src, &size, filter);
   }

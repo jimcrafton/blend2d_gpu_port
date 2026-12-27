@@ -670,12 +670,8 @@ BL_API_IMPL BLResult bl_image_scale(BLImageCore* dst, const BLImageCore* src, co
   if (src_impl->format == BL_FORMAT_NONE)
     return bl_image_reset(dst);
 
-  // TODO: [Image Scale] There is no scaler for floating point formats.
-  if (src_impl->format == BL_FORMAT_PRGB128F)
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-
   bl::ImageScaleContext scale_ctx;
-  BL_PROPAGATE(scale_ctx.create(*size, src_impl->size, filter));
+  BL_PROPAGATE(scale_ctx.create(*size, src_impl->size, filter, src_impl->format));
 
   BLFormat format = BLFormat(src_impl->format);
   int tw = scale_ctx.dst_width();

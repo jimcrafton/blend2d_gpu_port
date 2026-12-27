@@ -218,7 +218,7 @@ Each task ends with the existing suites passing unchanged: `bl_test_runner`, `bl
   `bl_image_convert()`: add direct loops between PRGB128F and PRGB32, XRGB32 and A8, before the pixel converter is
   called. To 8-bit: clamp, then round.
 * `core/imagescale.cpp`: the function table is sized by the format count, so the new slot is **null and would crash**.
-  Return `BL_ERROR_NOT_IMPLEMENTED` until a float scaler exists.
+  Return `BL_ERROR_NOT_IMPLEMENTED` until a float scaler exists (done by F8-G).
 * Codecs: check that PNG, BMP, QOI and JPEG encoders return an error for the new format.
 * `attach()`: return `BL_ERROR_NOT_IMPLEMENTED` for float targets until F2. The D3D12 context already refuses formats
   other than PRGB32 and XRGB32.
@@ -319,6 +319,16 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
     Two-stage pipelines are therefore not limited to float targets, use `WorkData::is_8bpc()` to test the target.
   * Still refused: float images as masks, and float images in the D3D12 context. HDR gradients are still clamped to
     0..1 on 8-bit targets.
+* Float image scaler (F8-G): `BLImage::scale()` accepts PRGB128F images. Filters, positions and edges are the same as with
+  8-bit images, but the weights are not quantized.
+  * Weights and sums are `double`, so areas that have a constant color don't change at all. `float` sums were rejected
+    because opaque images could become slightly transparent.
+  * Color is not clamped. Alpha is limited to 0..1 by the last pass, which only matters for Lanczos, the only filter with
+    negative weights. Color is divided by alpha if alpha is above 1, and negative color becomes 0 if alpha is below 0.
+    Clamping only alpha leaves visible rings.
+  * Pixels that have a zero weight are skipped, so an infinite pixel doesn't turn its neighbors into NaN.
+  * Lanczos still overshoots next to very bright pixels: an edge from 0.1 to 50 gives values from -3.9 to 54. Limiting
+    results to the range of the source pixels was rejected, because it removes the sharpening. Use another filter for HDR.
 * Possible next step: a NEON version of `f32simd_p.h`. **JIT is not ruled out later**, since the runtime is chosen per
   context and signatures stay the same.
 
