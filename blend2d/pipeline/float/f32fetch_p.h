@@ -29,7 +29,13 @@ static void BL_CDECL fetch_solid(const ContextData* ctx_data, const void* fetch_
   F32x4 pixel = load_f32x4(static_cast<const FetchData::Solid*>(fetch_data)->prgb128f);
   F32Pixel* out = static_cast<F32Pixel*>(dst);
 
-  for (size_t i = 0; i < n; i++)
+  size_t i = 0;
+#if defined(BL_TARGET_OPT_AVX2)
+  F32x8 two_pixels = combine_f32x8(pixel, pixel);
+  for (; i + 2u <= n; i += 2)
+    store_f32x8(out + i, two_pixels);
+#endif
+  for (; i < n; i++)
     store_f32x4(out + i, pixel);
 }
 
@@ -51,12 +57,46 @@ struct SourcePixel {
     }
   }
 
+#if defined(BL_TARGET_OPT_AVX2)
+  //! Converts two packed 32-bit pixels that have been loaded, but not normalized.
+  static BL_INLINE F32x8 normalize_2x_argb32(const F32x8& x) noexcept {
+    F32x8 pixels = x / splat<F32x8>(255.0f);
+    if constexpr (kFormat == FormatExt::kXRGB32)
+      return combine_color_alpha(pixels, splat<F32x8>(1.0f));
+    else
+      return pixels;
+  }
+
+  //! Loads two pixels, which don't have to be adjacent.
+  static BL_INLINE F32x8 load_2x(const uint8_t* p0, const uint8_t* p1) noexcept {
+    if constexpr (kFormat == FormatExt::kPRGB128F)
+      return combine_f32x8(load_f32x4(p0), load_f32x4(p1));
+    else if constexpr (kFormat == FormatExt::kA8)
+      return combine_f32x8(splat_f32(float(int32_t(*p0))), splat_f32(float(int32_t(*p1)))) / splat<F32x8>(255.0f);
+    else
+      return normalize_2x_argb32(load_2x_argb32(p0, p1));
+  }
+
+  //! Loads two adjacent pixels.
+  static BL_INLINE F32x8 load_2x(const uint8_t* p) noexcept {
+    if constexpr (kFormat == FormatExt::kPRGB32 || kFormat == FormatExt::kXRGB32)
+      return normalize_2x_argb32(load_2x_argb32(p));
+    else
+      return load_2x(p, p + kBPP);
+  }
+#endif
+
   static BL_INLINE void load_span(F32Pixel* out, const uint8_t* p, size_t n) noexcept {
     if constexpr (kFormat == FormatExt::kPRGB128F) {
       memcpy(out, p, n * sizeof(F32Pixel));
     }
     else {
-      for (size_t i = 0; i < n; i++, p += kBPP)
+      size_t i = 0;
+#if defined(BL_TARGET_OPT_AVX2)
+      for (; i + 2u <= n; i += 2, p += kBPP * 2u)
+        store_f32x8(out + i, load_2x(p));
+#endif
+      for (; i < n; i++, p += kBPP)
         store_f32x4(out + i, load(p));
     }
   }
@@ -229,19 +269,21 @@ static void BL_CDECL fetch_pattern_nearest(const ContextData* ctx_data, const vo
 //!
 //! \note If pixels don't have to be finite (`kFinite` is false), zero weight must be handled explicitly as the pixel
 //! that is not used could be infinite or NaN.
-template<bool kFinite>
-struct LerpF64x2 {
-  F64x2 t;
-  F64x2 inv_t;
-  M64x2 is_zero;
+template<typename V, bool kFinite>
+struct LerpF64 {
+  using Mask = decltype(cmp_eq(V{}, V{}));
 
-  BL_INLINE explicit LerpF64x2(double weight) noexcept
-    : t(splat_f64(weight)),
-      inv_t(splat_f64(1.0) - t),
-      is_zero(cmp_eq(t, splat_f64(0.0))) {}
+  V t;
+  V inv_t;
+  Mask is_zero;
 
-  BL_INLINE F64x2 operator()(const F64x2& a, const F64x2& b) const noexcept {
-    F64x2 result = a * inv_t + b * t;
+  BL_INLINE explicit LerpF64(double weight) noexcept
+    : t(splat<V>(weight)),
+      inv_t(splat<V>(1.0) - t),
+      is_zero(cmp_eq(t, splat<V>(0.0))) {}
+
+  BL_INLINE V operator()(const V& a, const V& b) const noexcept {
+    V result = a * inv_t + b * t;
     if constexpr (kFinite)
       return result;
     else
@@ -253,13 +295,28 @@ struct LerpF64x2 {
 template<FormatExt kFormat>
 static BL_INLINE void fetch_pixel_bilinear(F32Pixel* out, const uint8_t* line0, const uint8_t* line1, const PatternAxis::Pair& px, double y_weight) noexcept {
   using Source = SourcePixel<kFormat>;
-  using Lerp = LerpF64x2<kFormat != FormatExt::kPRGB128F>;
+
+  intptr_t x0 = px.i0 * intptr_t(Source::kBPP);
+  intptr_t x1 = px.i1 * intptr_t(Source::kBPP);
+
+#if defined(BL_TARGET_OPT_AVX2)
+  using Lerp = LerpF64<F64x4, kFormat != FormatExt::kPRGB128F>;
 
   Lerp lerp_x(px.weight);
   Lerp lerp_y(y_weight);
 
-  intptr_t x0 = px.i0 * intptr_t(Source::kBPP);
-  intptr_t x1 = px.i1 * intptr_t(Source::kBPP);
+  F32x8 ab = Source::load_2x(line0 + x0, line0 + x1);
+  F32x8 cd = Source::load_2x(line1 + x0, line1 + x1);
+
+  F64x4 p0 = lerp_x(cvt_lo_f64x4(ab), cvt_hi_f64x4(ab));
+  F64x4 p1 = lerp_x(cvt_lo_f64x4(cd), cvt_hi_f64x4(cd));
+
+  store_f64x4_as_f32x4(out, lerp_y(p0, p1));
+#else
+  using Lerp = LerpF64<F64x2, kFormat != FormatExt::kPRGB128F>;
+
+  Lerp lerp_x(px.weight);
+  Lerp lerp_y(y_weight);
 
   F32x4 a = Source::load(line0 + x0);
   F32x4 b = Source::load(line0 + x1);
@@ -272,6 +329,7 @@ static BL_INLINE void fetch_pixel_bilinear(F32Pixel* out, const uint8_t* line0, 
   F64x2 ba1 = lerp_x(cvt_hi_f64x2(c), cvt_hi_f64x2(d));
 
   store_f64x2_as_f32x4(out, lerp_y(rg0, rg1), lerp_y(ba0, ba1));
+#endif
 }
 
 //! Fetches pixels of a transformed pattern with bilinear interpolation.
@@ -388,6 +446,36 @@ struct GradientInterpolator {
     store_f64x2_as_f32x4(out, rg * a, combine_lo_hi(ba * a, a));
   }
 
+#if defined(BL_TARGET_OPT_AVX2)
+  BL_INLINE void store_color(F32Pixel* out, const F64x4& w) const noexcept {
+    F64x4 c = load_f64x4(c0) + load_f64x4(cd) * w;
+    F64x4 a = splat_alpha(c);
+    store_f64x4_as_f32x4(out, combine_color_alpha(c * a, a));
+  }
+
+  //! Stores four colors at `t`, which must be finite.
+  BL_INLINE void fetch4(F32Pixel* out, const F64x4& t) noexcept {
+    F64x4 v_start = splat<F64x4>(start);
+    F64x4 v_end = splat<F64x4>(end);
+
+    if (test_all(and_(cmp_le(v_start, t), cmp_lt(t, v_end)))) {
+      F64x4 w = (t - v_start) / (v_end - v_start);
+      w = zero_unless(cmp_lt(splat<F64x4>(0.0), w), w);
+
+      store_color(out + 0, dup_element<0>(w));
+      store_color(out + 1, dup_element<1>(w));
+      store_color(out + 2, dup_element<2>(w));
+      store_color(out + 3, dup_element<3>(w));
+    }
+    else {
+      double ts[4];
+      store_f64x4(ts, t);
+      for (size_t i = 0; i < 4; i++)
+        fetch1(out + i, ts[i]);
+    }
+  }
+#endif
+
   //! Stores a color at `t`, which must be finite.
   BL_INLINE void fetch1(F32Pixel* out, double t) noexcept {
     if (!(t >= start && t < end))
@@ -438,18 +526,45 @@ static BL_INLINE double extend_gradient_offset(double t, uint32_t extend_mode) n
   return t <= 1.0 ? t : 2.0 - t;
 }
 
+//! Applies PAD extend mode to all offsets.
+template<typename V>
+static BL_INLINE V pad_gradient_offset(const V& t) noexcept {
+  V x = t + splat<V>(kGradientEpsilon);
+  V minus_one = splat<V>(-1.0);
+  return select(cmp_lt(minus_one, x), min(x, splat<V>(2.0)), minus_one);
+}
+
 //! Applies an extend mode to two offsets.
 static BL_INLINE F64x2 extend_gradient_offset(const F64x2& t, uint32_t extend_mode) noexcept {
-  if (extend_mode == BL_EXTEND_MODE_PAD) {
-    F64x2 x = t + splat_f64(kGradientEpsilon);
-    F64x2 minus_one = splat_f64(-1.0);
-    return select(cmp_lt(minus_one, x), min(x, splat_f64(2.0)), minus_one);
-  }
+  if (extend_mode == BL_EXTEND_MODE_PAD)
+    return pad_gradient_offset(t);
 
   double ts[2];
   store_f64x2(ts, t);
   return make_f64x2(extend_gradient_offset(ts[0], extend_mode), extend_gradient_offset(ts[1], extend_mode));
 }
+
+#if defined(BL_TARGET_OPT_AVX2)
+//! Applies an extend mode to four offsets.
+static BL_INLINE F64x4 extend_gradient_offset(const F64x4& t, uint32_t extend_mode) noexcept {
+  if (extend_mode == BL_EXTEND_MODE_PAD)
+    return pad_gradient_offset(t);
+
+  F64x4 zero = splat<F64x4>(0.0);
+  F64x4 one = splat<F64x4>(1.0);
+  F64x4 two = splat<F64x4>(2.0);
+  F64x4 x = t + splat<F64x4>(kGradientEpsilon);
+
+  if (extend_mode == BL_EXTEND_MODE_REPEAT) {
+    x = x - floor(x);
+    return zero_unless(and_(cmp_le(zero, x), cmp_lt(x, one)), x);
+  }
+
+  x = x - floor(x * splat<F64x4>(0.5)) * two;
+  x = zero_unless(and_(cmp_le(zero, x), cmp_lt(x, two)), x);
+  return select(cmp_le(x, one), x, two - x);
+}
+#endif
 
 static void BL_CDECL fetch_gradient_linear(const ContextData* ctx_data, const void* fetch_data, void* dst, int x, int y, size_t n) noexcept {
   bl_unused(ctx_data);
@@ -462,7 +577,15 @@ static void BL_CDECL fetch_gradient_linear(const ContextData* ctx_data, const vo
 
   size_t i = 0;
 
-  F64x2 fx = make_f64x2(double(x), double(x + 1));
+#if defined(BL_TARGET_OPT_AVX2)
+  F64x4 fx4 = make_f64x4(double(x), double(x + 1), double(x + 2), double(x + 3));
+  for (; i + 4u <= n; i += 4, fx4 = fx4 + splat<F64x4>(4.0)) {
+    F64x4 t = fx4 * splat<F64x4>(d->f32.xx) + splat<F64x4>(ty);
+    interpolator.fetch4(out + i, extend_gradient_offset(t, d->f32.extend_mode));
+  }
+#endif
+
+  F64x2 fx = make_f64x2(double(x + int(i)), double(x + int(i) + 1));
   for (; i + 2u <= n; i += 2, fx = fx + splat_f64(2.0)) {
     F64x2 t = fx * splat_f64(d->f32.xx) + splat_f64(ty);
     interpolator.fetch2(out + i, extend_gradient_offset(t, d->f32.extend_mode));
@@ -510,19 +633,20 @@ static BL_INLINE double radial_gradient_offset(const FetchData::Gradient::Float&
   return t1;
 }
 
-//! Calculates offsets of two pixels, the result is the same as \ref radial_gradient_offset() if both `a` is positive and
-//! `dr` is not negative, which is the most common case (the focal circle is inside of the outer circle).
-static BL_INLINE F64x2 radial_gradient_offset_inside(const FetchData::Gradient::Float& d, const F64x2& qx, const F64x2& qy) noexcept {
-  F64x2 a = splat_f64(d.a);
-  F64x2 b = splat_f64(d.fr * d.dr) + qx * splat_f64(d.dx) + qy * splat_f64(d.dy);
-  F64x2 c = qx * qx + qy * qy - splat_f64(d.fr * d.fr);
+//! Calculates offsets of all pixels in a vector, the result is the same as \ref radial_gradient_offset() if both `a` is
+//! positive and `dr` is not negative, which is the most common case (the focal circle is inside of the outer circle).
+template<typename V>
+static BL_INLINE V radial_gradient_offset_inside(const FetchData::Gradient::Float& d, const V& qx, const V& qy) noexcept {
+  V a = splat<V>(d.a);
+  V b = splat<V>(d.fr * d.dr) + qx * splat<V>(d.dx) + qy * splat<V>(d.dy);
+  V c = qx * qx + qy * qy - splat<V>(d.fr * d.fr);
 
-  F64x2 zero = splat_f64(0.0);
-  F64x2 discriminant = b * b + a * c;
-  F64x2 s = sqrt(abs(discriminant));
+  V zero = splat<V>(0.0);
+  V discriminant = b * b + a * c;
+  V s = sqrt(abs(discriminant));
 
   // Avoid subtracting numbers that could be nearly the same.
-  M64x2 m = and_(cmp_le(zero, discriminant), cmp_lt(zero, b));
+  auto m = and_(cmp_le(zero, discriminant), cmp_lt(zero, b));
   return select(m, c, s - b) / select(m, b + s, a);
 }
 
@@ -539,7 +663,17 @@ static void BL_CDECL fetch_gradient_radial(const ContextData* ctx_data, const vo
   size_t i = 0;
 
   if (d->f32.a > 0.0 && d->f32.dr >= 0.0) {
-    F64x2 fx = make_f64x2(double(x), double(x + 1));
+#if defined(BL_TARGET_OPT_AVX2)
+    F64x4 fx4 = make_f64x4(double(x), double(x + 1), double(x + 2), double(x + 3));
+    for (; i + 4u <= n; i += 4, fx4 = fx4 + splat<F64x4>(4.0)) {
+      F64x4 qx = fx4 * splat<F64x4>(d->f32.xx) + splat<F64x4>(tx);
+      F64x4 qy = fx4 * splat<F64x4>(d->f32.xy) + splat<F64x4>(ty);
+      F64x4 t = radial_gradient_offset_inside(d->f32, qx, qy);
+      interpolator.fetch4(out + i, extend_gradient_offset(t, d->f32.extend_mode));
+    }
+#endif
+
+    F64x2 fx = make_f64x2(double(x + int(i)), double(x + int(i) + 1));
     for (; i + 2u <= n; i += 2, fx = fx + splat_f64(2.0)) {
       F64x2 qx = fx * splat_f64(d->f32.xx) + splat_f64(tx);
       F64x2 qy = fx * splat_f64(d->f32.xy) + splat_f64(ty);

@@ -25,8 +25,8 @@ Ratios are frame times, averaged over the 19 workloads (geometric mean). Above 1
 * **Solid rectangles and image copies are much slower than with JIT** (up to 26x), but these frames are short: 0.7 ms
   for 1000 rectangles. Without JIT, 8-bit is slow there as well.
 * **Blend modes are the weakest point:** `blend-layers` takes 17.3 ms, 9 times the 8-bit JIT time. Scaled images
-  (`icons-scaled`, 5.6x) come next. These two are the first candidates for speed work in F8; sections 6 and
-  7 have the results (scaled images: 2.8x).
+  (`icons-scaled`, 5.6x) come next. These two were the first candidates for speed work in F8; sections 6
+  to 8 have the results (now 3.5x and 1.7x if the CPU has AVX2).
 * **Threads help float:** with 8 threads `ui-frame` drops from 3.1 to 0.9 ms and `blend-layers` from 17.3 to 4.2 ms.
 * The D3D12 context is the fastest on large or complex frames, but it only renders 8 bits per component, so it is not a
   replacement if float precision or colors above 1 are needed.
@@ -245,7 +245,57 @@ Time per pixel in ns (MSVC, one thread, best of several runs):
 
 Raw data of the first table: `docs/bench/float-backend-f8d-csv.zip`.
 
-## 8. When to repeat it
+## 8. After F8-E (AVX2 pipelines)
+
+Measured 2026-12-27. F8-E adds a second version of the pipelines, which is used if the CPU has AVX2. The output is
+bit-identical. Both versions were measured in the same executable (a private build with a switch), so the position of
+functions, which made comparisons in section 7 difficult, doesn't matter here.
+
+Float frame times in ms, one thread, MSVC, median of 4 runs:
+
+| | SSE2 | AVX2 | Speedup | SSE2 / JIT | AVX2 / JIT |
+| :-- | --: | --: | --: | --: | --: |
+| `panels-256` | 1.79 | 0.75 | 2.4x | 17.7x | 7.4x |
+| `icons-32` | 0.99 | 0.47 | 2.1x | 15.8x | 7.5x |
+| `blend-layers` | 12.29 | 6.39 | 1.9x | 6.7x | 3.5x |
+| `rects-aligned` | 0.61 | 0.41 | 1.5x | 13.3x | 9.0x |
+| `icons-scaled` | 2.85 | 2.05 | 1.4x | 2.4x | 1.7x |
+| `rects-fractional` | 0.82 | 0.60 | 1.4x | 6.3x | 4.7x |
+| `mask-icons` | 0.79 | 0.59 | 1.3x | 10.4x | 7.8x |
+| `gradient-buttons` | 3.25 | 2.48 | 1.3x | 5.8x | 4.4x |
+| `large-paths` | 9.21 | 7.60 | 1.2x | 3.1x | 2.5x |
+| `ui-frame` | 2.90 | 2.57 | 1.1x | 2.6x | 2.3x |
+| `text-labels` | 5.26 | 5.11 | 1.0x | 2.0x | 1.9x |
+| `large-strokes` | 9.87 | 9.62 | 1.0x | 2.0x | 1.9x |
+| `blend-layers`, 8 threads | 2.49 | 1.54 | 1.6x | 5.0x | 3.1x |
+| `ui-frame`, 8 threads | 1.05 | 0.98 | 1.1x | 2.1x | 1.9x |
+
+Time per pixel in ns (MSVC, one thread, best of several runs):
+
+| | SSE2 | AVX2 | Speedup |
+| :-- | --: | --: | --: |
+| `SRC_OVER` | 0.60 | 0.39 | 1.5x |
+| `MULTIPLY` | 1.03 | 0.48 | 2.1x |
+| `OVERLAY` | 1.65 | 0.66 | 2.5x |
+| `COLOR_DODGE` | 1.80 | 0.71 | 2.5x |
+| `SOFT_LIGHT` | 3.18 | 1.23 | 2.6x |
+| `PRGB32` image, copy | 0.89 | 0.51 | 1.8x |
+| `PRGB32` image, 2x up | 7.85 | 5.32 | 1.5x |
+| `PRGB128F` image, 2x up | 7.29 | 4.32 | 1.7x |
+| Icons 32 to 24, `PRGB32` | 8.39 | 5.78 | 1.5x |
+| Linear gradient | 2.95 | 1.77 | 1.7x |
+| Radial gradient | 6.28 | 3.51 | 1.8x |
+| Conic gradient | 19.6 | 12.6 | 1.6x |
+| Small antialiased circles | 11.6 | 11.7 | 1.0x |
+
+* **Text, strokes and small shapes don't change** as most of their time is spent in the rasterizer.
+* **Builds without JIT don't get faster**, because only builds with JIT detect CPU features.
+* **Ratios in this section can't be compared with sections 3 to 7 exactly.** It's a different build, and frame times of
+  simple workloads depend on it, see section 7.
+
+Raw data of the first table: `docs/bench/float-backend-f8e-csv.zip`.
+
+## 9. When to repeat it
 
 Repeat the three commands of section 2 on the same machine after each change that is meant to make the float backend
 faster, or that touches its pipelines, and add a section with the results.

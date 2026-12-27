@@ -8,8 +8,10 @@
 
 #include <blend2d/core/matrix_p.h>
 #include <blend2d/core/random_p.h>
+#include <blend2d/core/runtime_p.h>
 #include <blend2d/pipeline/pipedefs_p.h>
 #include <blend2d/pipeline/float/f32fetch_p.h>
+#include <blend2d/pipeline/float/f32piperuntime_p.h>
 
 #include <cmath>
 #include <limits>
@@ -115,8 +117,16 @@ struct PatternFetchTester {
   const char* format_name;
   uint8_t pixels[kMaxSize * kMaxSize * 16];
   FetchData::Pattern pattern;
+  FetchFunc nearest_func;
+  FetchFunc bilinear_func;
 
-  explicit PatternFetchTester(const char* format_name) noexcept : rnd(0x1234), format_name(format_name) {}
+  PatternFetchTester(const char* format_name, Float::GetPipeFuncs get_pipe_funcs) noexcept
+    : rnd(0x1234),
+      format_name(format_name) {
+    Signature signature = Signature::from_dst_format(FormatExt::kPRGB128F) | Signature::from_src_format(kFormat);
+    nearest_func = get_pipe_funcs(signature | Signature::from_fetch_type(FetchType::kPatternAffineNNAny)).fetch_func;
+    bilinear_func = get_pipe_funcs(signature | Signature::from_fetch_type(FetchType::kPatternAffineBIAny)).fetch_func;
+  }
 
   uint32_t random(uint32_t n) noexcept { return rnd.next_uint32() % n; }
   double random_double(double a, double b) noexcept { return a + (b - a) * rnd.next_double(); }
@@ -154,10 +164,8 @@ struct PatternFetchTester {
     Float::F32Pixel span[kMaxSpan + 1];
     memset(static_cast<void*>(span), 0xCD, sizeof(span));
 
-    if (bilinear)
-      Float::fetch_pattern_bilinear<kFormat>(nullptr, &pattern, span, x, y, n);
-    else
-      Float::fetch_pattern_nearest<kFormat>(nullptr, &pattern, span, x, y, n);
+    FetchFunc fetch_func = bilinear ? bilinear_func : nearest_func;
+    fetch_func(nullptr, &pattern, span, x, y, n);
 
     for (size_t i = 0; i < n; i++) {
       float expected[4];
@@ -244,17 +252,29 @@ struct PatternFetchTester {
   }
 
   void test() noexcept {
-    INFO("Testing pattern fetchers of floating point targets [%s]", format_name);
+    INFO("  Source format %s", format_name);
     test_transformations(4000);
     test_boundaries(4000);
   }
 };
 
+static void test_pattern_fetchers(Float::GetPipeFuncs get_pipe_funcs) noexcept {
+  PatternFetchTester<FormatExt::kPRGB32>("PRGB32", get_pipe_funcs).test();
+  PatternFetchTester<FormatExt::kXRGB32>("XRGB32", get_pipe_funcs).test();
+  PatternFetchTester<FormatExt::kA8>("A8", get_pipe_funcs).test();
+  PatternFetchTester<FormatExt::kPRGB128F>("PRGB128F", get_pipe_funcs).test();
+}
+
 UNIT(pipeline_float_fetch_pattern, BL_TEST_GROUP_RENDERING_UTILITIES) {
-  PatternFetchTester<FormatExt::kPRGB32>("PRGB32").test();
-  PatternFetchTester<FormatExt::kXRGB32>("XRGB32").test();
-  PatternFetchTester<FormatExt::kA8>("A8").test();
-  PatternFetchTester<FormatExt::kPRGB128F>("PRGB128F").test();
+  INFO("Testing pattern fetchers of floating point targets");
+  test_pattern_fetchers(Float::get_pipe_funcs);
+
+#ifdef BL_BUILD_OPT_AVX2
+  if (bl_runtime_has_avx2(&bl_runtime_context)) {
+    INFO("Testing pattern fetchers of floating point targets [AVX2]");
+    test_pattern_fetchers(Float::get_pipe_funcs_avx2);
+  }
+#endif
 }
 
 } // {Tests}

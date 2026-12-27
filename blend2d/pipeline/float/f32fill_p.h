@@ -40,13 +40,22 @@ struct SpanCompositor {
       size_t count = bl_min(n, kMaxSpanSize);
       fetch(src, x, y, count);
 
+      size_t i = 0;
       if (m == 1.0f) {
-        for (size_t i = 0; i < count; i++, dst += sizeof(F32Pixel))
+#if defined(BL_TARGET_OPT_AVX2)
+        for (; i + 2u <= count; i += 2, dst += sizeof(F32Pixel) * 2u)
+          store_f32x8(dst, CompOp::op(load_f32x8(dst), load_f32x8(&src[i])));
+#endif
+        for (; i < count; i++, dst += sizeof(F32Pixel))
           store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i])));
       }
       else {
-        for (size_t i = 0; i < count; i++, dst += sizeof(F32Pixel))
-          store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i]), m));
+#if defined(BL_TARGET_OPT_AVX2)
+        for (; i + 2u <= count; i += 2, dst += sizeof(F32Pixel) * 2u)
+          store_f32x8(dst, CompOp::op(load_f32x8(dst), load_f32x8(&src[i]), splat<F32x8>(m)));
+#endif
+        for (; i < count; i++, dst += sizeof(F32Pixel))
+          store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i]), splat<F32x4>(m)));
       }
 
       x += count;
@@ -60,8 +69,14 @@ struct SpanCompositor {
     uint8_t* dst = dst_line + x * sizeof(F32Pixel);
 
     fetch(src, x, y, n);
-    for (size_t i = 0; i < n; i++, dst += sizeof(F32Pixel))
-      store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i]), m[i]));
+
+    size_t i = 0;
+#if defined(BL_TARGET_OPT_AVX2)
+    for (; i + 2u <= n; i += 2, dst += sizeof(F32Pixel) * 2u)
+      store_f32x8(dst, CompOp::op(load_f32x8(dst), load_f32x8(&src[i]), load_2x_mask(m + i)));
+#endif
+    for (; i < n; i++, dst += sizeof(F32Pixel))
+      store_f32x4(dst, CompOp::op(load_f32x4(dst), load_f32x4(&src[i]), splat<F32x4>(m[i])));
   }
 };
 

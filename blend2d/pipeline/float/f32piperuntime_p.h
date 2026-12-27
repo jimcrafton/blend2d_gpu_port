@@ -16,13 +16,37 @@
 
 namespace bl::Pipeline {
 
+namespace Float {
+
+//! Functions of a two-stage pipeline, both are null if the pipeline is not implemented by floating point pipelines.
+struct PipeFuncs {
+  FillFunc fill_func;
+  FetchFunc fetch_func;
+};
+
+typedef PipeFuncs (BL_CDECL* GetPipeFuncs)(Signature signature) noexcept;
+
+//! Returns functions of a pipeline described by `signature`.
+//!
+//! The output of all variants is the same, so it doesn't depend on the CPU.
+BL_HIDDEN PipeFuncs BL_CDECL get_pipe_funcs(Signature signature) noexcept;
+
+#ifdef BL_BUILD_OPT_AVX2
+BL_HIDDEN PipeFuncs BL_CDECL get_pipe_funcs_avx2(Signature signature) noexcept;
+#endif
+
+} // {Float}
+
 //! Floating point pipeline runtime.
 //!
 //! Provides two-stage pipelines that render into \ref BL_FORMAT_PRGB128F targets. It's always used by rendering contexts
 //! that have a floating point target regardless of whether JIT is enabled or not.
 class PipeFloatRuntime : public PipeRuntime {
 public:
-  PipeFloatRuntime() noexcept;
+  //! Selects functions for a signature, depends on features of the CPU.
+  Float::GetPipeFuncs _get_pipe_funcs;
+
+  explicit PipeFloatRuntime(Float::GetPipeFuncs get_pipe_funcs) noexcept;
   ~PipeFloatRuntime() noexcept;
 
   static Wrap<PipeFloatRuntime> _global;

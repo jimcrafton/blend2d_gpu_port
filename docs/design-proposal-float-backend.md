@@ -295,8 +295,18 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
     exactly as before.
   * `stops()`, `stop_at()` and `stops_view()` return colors clamped to 0..1 and rounded to 16 bits. 8-bit and D3D12
     contexts draw these. Copying stops through these functions, or with `assign_stops()`, loses the HDR values.
-  * Possible next steps: AVX2 pipelines selected at runtime, and a NEON version of `f32simd_p.h`. **JIT is not ruled out
-    later**, since the runtime is chosen per context and signatures stay the same.
+* AVX2 pipelines (F8-E): the same code is compiled twice, `f32piperuntime.cpp` for the baseline and
+  `f32piperuntime_avx2.cpp` for AVX2, and one of them is selected when Blend2D initializes.
+  * Operators are templates over the vector type, so each formula is written once. AVX2 composites and fetches two pixels
+    at a time, calculates four positions of linear and radial gradients at a time, and interpolates a whole pixel of a
+    scaled image at once. Conic gradients are only compiled with AVX2.
+  * The output is bit-identical to the baseline, so it doesn't depend on the CPU. This is why FMA is not used.
+  * Only builds with JIT detect CPU features, so builds without JIT always use the baseline (unless the compiler targets
+    AVX2 itself).
+  * All pipelines are in anonymous namespaces. Keep it that way: otherwise the linker could use a function compiled for
+    AVX2 on a CPU that doesn't have it.
+* Possible next step: a NEON version of `f32simd_p.h`. **JIT is not ruled out later**, since the runtime is chosen per
+  context and signatures stay the same.
 
 **Order:** F0, F1, F2, F7-A, F3, F4, F5, F6, F7-B, F8. A usable vector and text renderer exists after F3.
 

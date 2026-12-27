@@ -8,9 +8,14 @@
 
 #include <blend2d/core/api-internal_p.h>
 #include <blend2d/support/math_p.h>
+#include <blend2d/support/memops_p.h>
 
 #if defined(BL_TARGET_OPT_SSE2)
   #include <emmintrin.h>
+#endif
+
+#if defined(BL_TARGET_OPT_AVX2)
+  #include <immintrin.h>
 #endif
 
 //! \cond INTERNAL
@@ -27,11 +32,15 @@ namespace {
 //   - `min(a, b)` and `max(a, b)` return `a` if the values are equal or unordered, like `bl_min()` and `bl_max()`.
 //   - Comparisons return a mask, which can only be used by `select()`, `zero_unless()`, `and_()`, and `test_all()`.
 //   - `select(m, a, b)` returns `a` where the mask is set and `b` where it's not.
+//
+// AVX2 adds `F32x8` (two pixels) and `F64x4` (positions of four pixels, or a color), which have the same semantics. They
+// are used in addition to `F32x4` and `F64x2`, so code that uses them must be guarded by `BL_TARGET_OPT_AVX2`. Results
+// must be the same as well, which means that FMA cannot be used as it rounds differently.
 
 #if defined(BL_TARGET_OPT_SSE2)
 
-struct F32x4 { __m128 v; };
-struct F64x2 { __m128d v; };
+struct F32x4 { using Element = float; __m128 v; };
+struct F64x2 { using Element = double; __m128d v; };
 
 using M32x4 = F32x4;
 using M64x2 = F64x2;
@@ -111,8 +120,8 @@ static BL_INLINE void store_f64x2_as_f32x4(void* p, const F64x2& lo, const F64x2
 
 #else
 
-struct F32x4 { float v[4]; };
-struct F64x2 { double v[2]; };
+struct F32x4 { using Element = float; float v[4]; };
+struct F64x2 { using Element = double; double v[2]; };
 
 struct M32x4 { bool v[4]; };
 struct M64x2 { bool v[2]; };
@@ -190,6 +199,113 @@ static BL_INLINE void store_f64x2_as_f32x4(void* p, const F64x2& lo, const F64x2
   store_f32x4(p, F32x4{{float(lo.v[0]), float(lo.v[1]), float(hi.v[0]), float(hi.v[1])}});
 }
 
+#endif
+
+#if defined(BL_TARGET_OPT_AVX2)
+
+struct F32x8 { using Element = float; __m256 v; };
+struct F64x4 { using Element = double; __m256d v; };
+
+using M32x8 = F32x8;
+using M64x4 = F64x4;
+
+static BL_INLINE F32x8 load_f32x8(const void* p) noexcept { return F32x8{_mm256_loadu_ps(static_cast<const float*>(p))}; }
+static BL_INLINE void store_f32x8(void* p, const F32x8& a) noexcept { _mm256_storeu_ps(static_cast<float*>(p), a.v); }
+
+//! Returns a vector having `lo` in the first four elements and `hi` in the last four elements.
+static BL_INLINE F32x8 combine_f32x8(const F32x4& lo, const F32x4& hi) noexcept { return F32x8{_mm256_insertf128_ps(_mm256_castps128_ps256(lo.v), hi.v, 1)}; }
+
+//! Loads masks of two pixels, each is used by four elements.
+static BL_INLINE F32x8 load_2x_mask(const float* p) noexcept {
+  __m128 m = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+  m = _mm_unpacklo_ps(m, m);
+  return combine_f32x8(F32x4{_mm_movelh_ps(m, m)}, F32x4{_mm_movehl_ps(m, m)});
+}
+
+//! Converts two packed 32-bit pixels stored in the low 64 bits of `x`, see \ref unpack_argb32().
+static BL_INLINE F32x8 unpack_2x_argb32(const __m128i& x) noexcept {
+  return F32x8{_mm256_cvtepi32_ps(_mm256_shuffle_epi32(_mm256_cvtepu8_epi32(x), _MM_SHUFFLE(3, 0, 1, 2)))};
+}
+
+//! Loads two adjacent packed 32-bit pixels.
+static BL_INLINE F32x8 load_2x_argb32(const void* p) noexcept {
+  return unpack_2x_argb32(_mm_loadl_epi64(static_cast<const __m128i*>(p)));
+}
+
+//! Loads two packed 32-bit pixels, which don't have to be adjacent.
+static BL_INLINE F32x8 load_2x_argb32(const void* p0, const void* p1) noexcept {
+  __m128i x0 = _mm_cvtsi32_si128(int(MemOps::readU32u(p0)));
+  __m128i x1 = _mm_cvtsi32_si128(int(MemOps::readU32u(p1)));
+  return unpack_2x_argb32(_mm_unpacklo_epi32(x0, x1));
+}
+
+static BL_INLINE F32x8 operator+(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_add_ps(a.v, b.v)}; }
+static BL_INLINE F32x8 operator-(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_sub_ps(a.v, b.v)}; }
+static BL_INLINE F32x8 operator*(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_mul_ps(a.v, b.v)}; }
+static BL_INLINE F32x8 operator/(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_div_ps(a.v, b.v)}; }
+
+static BL_INLINE F32x8 min(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_min_ps(b.v, a.v)}; }
+static BL_INLINE F32x8 max(const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_max_ps(b.v, a.v)}; }
+static BL_INLINE F32x8 sqrt(const F32x8& a) noexcept { return F32x8{_mm256_sqrt_ps(a.v)}; }
+
+static BL_INLINE M32x8 cmp_eq(const F32x8& a, const F32x8& b) noexcept { return M32x8{_mm256_cmp_ps(a.v, b.v, _CMP_EQ_OQ)}; }
+static BL_INLINE M32x8 cmp_lt(const F32x8& a, const F32x8& b) noexcept { return M32x8{_mm256_cmp_ps(a.v, b.v, _CMP_LT_OS)}; }
+static BL_INLINE M32x8 cmp_le(const F32x8& a, const F32x8& b) noexcept { return M32x8{_mm256_cmp_ps(a.v, b.v, _CMP_LE_OS)}; }
+
+static BL_INLINE F32x8 select(const M32x8& m, const F32x8& a, const F32x8& b) noexcept { return F32x8{_mm256_blendv_ps(b.v, a.v, m.v)}; }
+static BL_INLINE F32x8 zero_unless(const M32x8& m, const F32x8& a) noexcept { return F32x8{_mm256_and_ps(m.v, a.v)}; }
+
+static BL_INLINE F32x8 splat_alpha(const F32x8& a) noexcept { return F32x8{_mm256_shuffle_ps(a.v, a.v, _MM_SHUFFLE(3, 3, 3, 3))}; }
+static BL_INLINE F32x8 combine_color_alpha(const F32x8& color, const F32x8& alpha) noexcept { return F32x8{_mm256_blend_ps(color.v, alpha.v, 0x88)}; }
+
+static BL_INLINE F64x4 make_f64x4(double x0, double x1, double x2, double x3) noexcept { return F64x4{_mm256_setr_pd(x0, x1, x2, x3)}; }
+static BL_INLINE F64x4 load_f64x4(const double* p) noexcept { return F64x4{_mm256_loadu_pd(p)}; }
+static BL_INLINE void store_f64x4(double* p, const F64x4& a) noexcept { _mm256_storeu_pd(p, a.v); }
+
+static BL_INLINE F64x4 operator+(const F64x4& a, const F64x4& b) noexcept { return F64x4{_mm256_add_pd(a.v, b.v)}; }
+static BL_INLINE F64x4 operator-(const F64x4& a, const F64x4& b) noexcept { return F64x4{_mm256_sub_pd(a.v, b.v)}; }
+static BL_INLINE F64x4 operator*(const F64x4& a, const F64x4& b) noexcept { return F64x4{_mm256_mul_pd(a.v, b.v)}; }
+static BL_INLINE F64x4 operator/(const F64x4& a, const F64x4& b) noexcept { return F64x4{_mm256_div_pd(a.v, b.v)}; }
+
+static BL_INLINE F64x4 min(const F64x4& a, const F64x4& b) noexcept { return F64x4{_mm256_min_pd(b.v, a.v)}; }
+static BL_INLINE F64x4 abs(const F64x4& a) noexcept { return F64x4{_mm256_andnot_pd(_mm256_set1_pd(-0.0), a.v)}; }
+static BL_INLINE F64x4 sqrt(const F64x4& a) noexcept { return F64x4{_mm256_sqrt_pd(a.v)}; }
+static BL_INLINE F64x4 floor(const F64x4& a) noexcept { return F64x4{_mm256_floor_pd(a.v)}; }
+
+static BL_INLINE M64x4 cmp_eq(const F64x4& a, const F64x4& b) noexcept { return M64x4{_mm256_cmp_pd(a.v, b.v, _CMP_EQ_OQ)}; }
+static BL_INLINE M64x4 cmp_lt(const F64x4& a, const F64x4& b) noexcept { return M64x4{_mm256_cmp_pd(a.v, b.v, _CMP_LT_OS)}; }
+static BL_INLINE M64x4 cmp_le(const F64x4& a, const F64x4& b) noexcept { return M64x4{_mm256_cmp_pd(a.v, b.v, _CMP_LE_OS)}; }
+static BL_INLINE M64x4 and_(const M64x4& a, const M64x4& b) noexcept { return M64x4{_mm256_and_pd(a.v, b.v)}; }
+static BL_INLINE bool test_all(const M64x4& m) noexcept { return _mm256_movemask_pd(m.v) == 0xF; }
+
+static BL_INLINE F64x4 select(const M64x4& m, const F64x4& a, const F64x4& b) noexcept { return F64x4{_mm256_blendv_pd(b.v, a.v, m.v)}; }
+static BL_INLINE F64x4 zero_unless(const M64x4& m, const F64x4& a) noexcept { return F64x4{_mm256_and_pd(m.v, a.v)}; }
+
+//! Returns a vector having all elements set to the element of `a` at `kIndex`.
+template<int kIndex>
+static BL_INLINE F64x4 dup_element(const F64x4& a) noexcept { return F64x4{_mm256_permute4x64_pd(a.v, kIndex * 0x55)}; }
+
+static BL_INLINE F64x4 splat_alpha(const F64x4& a) noexcept { return dup_element<3>(a); }
+static BL_INLINE F64x4 combine_color_alpha(const F64x4& color, const F64x4& alpha) noexcept { return F64x4{_mm256_blend_pd(color.v, alpha.v, 0x8)}; }
+
+//! Converts the first pixel (`lo`) or the second pixel (`hi`) to double precision.
+static BL_INLINE F64x4 cvt_lo_f64x4(const F32x8& a) noexcept { return F64x4{_mm256_cvtps_pd(_mm256_castps256_ps128(a.v))}; }
+static BL_INLINE F64x4 cvt_hi_f64x4(const F32x8& a) noexcept { return F64x4{_mm256_cvtps_pd(_mm256_extractf128_ps(a.v, 1))}; }
+
+//! Converts `a` to single precision and stores it to `p`.
+static BL_INLINE void store_f64x4_as_f32x4(void* p, const F64x4& a) noexcept { _mm_storeu_ps(static_cast<float*>(p), _mm256_cvtpd_ps(a.v)); }
+
+#endif
+
+//! Returns a vector having all elements set to `x` - used by code that doesn't depend on the size of the vector.
+template<typename V> BL_INLINE V splat(typename V::Element x) noexcept;
+
+template<> BL_INLINE F32x4 splat<F32x4>(float x) noexcept { return splat_f32(x); }
+template<> BL_INLINE F64x2 splat<F64x2>(double x) noexcept { return splat_f64(x); }
+
+#if defined(BL_TARGET_OPT_AVX2)
+template<> BL_INLINE F32x8 splat<F32x8>(float x) noexcept { return F32x8{_mm256_set1_ps(x)}; }
+template<> BL_INLINE F64x4 splat<F64x4>(double x) noexcept { return F64x4{_mm256_set1_pd(x)}; }
 #endif
 
 } // {anonymous}

@@ -605,13 +605,21 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Tests:** the `image` unit checks all four combinations of access, with and without a temporary second reference. It fails without the fix. ASAN/UBSAN and LeakSanitizer reported nothing on the `image` unit with it.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (72 of 73 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
 
-* **Task F8-D - scaled image speed - written and tested 2026-12-27, waiting for the engineer's confirmation.**
+* **Task F8-D - scaled image speed - DONE 2026-12-27 (confirmed by the engineer).**
   * **What changed:** only `pipeline/float/f32fetch_p.h`. Pixels inside of the image skip clamping and wrapping, the period of repeated and reflected patterns is remembered instead of being divided for each pixel, patterns that are only scaled look up their lines once per span, and 8-bit sources skip the check for zero weights.
   * **The output is bit-identical**, and a pixel still doesn't depend on its span. A single precision version (about 1.7x faster again) was rejected because it changes the output.
   * **Speed:** `icons-scaled` 1.9x faster (2.8x of the 8-bit JIT, was 5.6x), 2.0x with 8 threads. Details in `docs/benchmark-float-backend.md`, section 7, which also explains why unrelated workloads differ by 15% between two builds.
   * **Tests:** new unit `pipeline_float_fetch_pattern` compares both fetchers with a simple reference (4 formats, all extend modes, random transformations, positions next to boundaries); the old fetchers pass it too. 6 of 7 planted defects caught; the seventh removes a safety margin that cannot change the output. ASAN/UBSAN reported nothing on this unit, the `image` unit and `bl_test_context_float`.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (73 of 74 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
-  * **Left in F8:** AVX2 pipelines selected at runtime, NEON version of `f32simd_p.h`, float scaler, float to 8-bit drawing.
+
+* **Task F8-E - AVX2 pipelines - written and tested 2026-12-27, waiting for the engineer's confirmation.**
+  * **What changed:** `f32simd_p.h` has 256-bit vectors, operators in `f32compop_p.h` are templates over the vector type, `f32fill_p.h` and `f32fetch_p.h` process two pixels (four gradient positions) at a time. The selection of functions moved to the new `f32pipefuncs_p.h`, which is compiled by `f32piperuntime.cpp` and the new `f32piperuntime_avx2.cpp`. `bl_float_pipeline_rt_init()` selects one of them. No public API change.
+  * **The output is bit-identical** (no FMA). Builds without JIT don't detect CPU features, so they keep using SSE2.
+  * **Speed:** `blend-layers` 1.9x faster (3.5x of the 8-bit JIT, was 6.7x), `panels-256` 2.4x, `icons-32` 2.1x, `icons-scaled` 1.4x, `ui-frame` 1.1x, text and strokes unchanged. Details in `docs/benchmark-float-backend.md`, section 8.
+  * **Tests:** new unit `pipeline_float_pipe_funcs` compares both versions (all operators, fill types and sources, special values such as infinity and NaN); `pipeline_float_fetch_pattern` now runs with both. 13 of 14 planted defects caught, including enabled FMA; the last one removes a protection against rounding errors. ASAN/UBSAN reported nothing on both units, the `image` unit and `bl_test_context_float`.
+  * **AVX2 code doesn't leak** into functions used by older CPUs: the release object only exports its entry function (GCC and MSVC). An unoptimized GCC build shares 6 small functions of the standard library, so a build with `-O0` could fail on a CPU without AVX2; other `_avx2.cpp` files were not checked for this.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (74 of 75 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
+  * **Left in F8:** NEON version of `f32simd_p.h`, float scaler, float to 8-bit drawing.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
