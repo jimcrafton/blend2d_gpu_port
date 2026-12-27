@@ -808,7 +808,7 @@ Signature init_gradient_f32(
   FetchData::Gradient& fetch_data,
   BLGradientType gradient_type,
   BLExtendMode extend_mode,
-  const void* values, const BLGradientStop* stops, size_t stop_count, const BLMatrix2D& transform) noexcept {
+  const void* values, const BLGradientStop* stops, const BLRgba* stop_colors, size_t stop_count, const BLMatrix2D& transform) noexcept {
 
   BL_ASSERT(stop_count > 0u);
 
@@ -821,6 +821,7 @@ Signature init_gradient_f32(
 
   FetchData::Gradient::Float& d = fetch_data.f32;
   d = FetchData::Gradient::Float{};
+  d.stop_colors = stop_colors;
   d.extend_mode = extend_mode;
 
   // Move the position to the center of the pixel.

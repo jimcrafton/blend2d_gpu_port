@@ -1423,7 +1423,9 @@ static BLGradientStop make_stop(double offset, double r, double g, double b, dou
 }
 
 // Creates a random gradient of the given type that is visible in an image of size [w, h].
-static BLGradient make_random_gradient(BLRandom& rnd, BLGradientType type, BLExtendMode extend_mode, int w, int h) {
+//
+// If `hdr` is true about two thirds of its stops are floating point colors, which can be outside of [0, 1] range.
+static BLGradient make_random_gradient(BLRandom& rnd, BLGradientType type, BLExtendMode extend_mode, int w, int h, bool hdr = false) {
   auto rand = [&](double lo, double hi) { return lo + rnd.next_double() * (hi - lo); };
 
   BLGradient gradient;
@@ -1456,7 +1458,15 @@ static BLGradient make_random_gradient(BLRandom& rnd, BLGradientType type, BLExt
   double offset = rnd.next_uint32() & 1u ? 0.0 : rand(0.0, 0.3);
   for (size_t i = 0; i < count; i++) {
     BLGradientStop stop = make_stop(offset, rnd.next_double(), rnd.next_double(), rnd.next_double(), opaque ? 1.0 : rnd.next_double());
-    CHECK_RESULT(gradient.add_stop(stop.offset, stop.rgba), BL_SUCCESS);
+    if (hdr && rnd.next_uint32() % 3u) {
+      BLRgba rgba(4.0f, 0.5f, -0.2f, 1.0f);
+      if (rnd.next_uint32() & 1u)
+        rgba.reset(float(rand(-2.0, 8.0)), float(rand(-2.0, 8.0)), float(rand(-0.1, 1.1)), opaque ? 1.0f : float(rand(-0.1, 1.1)));
+      CHECK_RESULT(gradient.add_stop(offset, rgba), BL_SUCCESS);
+    }
+    else {
+      CHECK_RESULT(gradient.add_stop(stop.offset, stop.rgba), BL_SUCCESS);
+    }
     if (i % 3 != 1)
       offset = std::min(offset + rand(0.05, 0.5), 1.0);
   }
@@ -1473,27 +1483,27 @@ static void expected_gradient_color(double out[4], const BLGradient& gradient, d
   const BLGradientStop* stops = gradient.stops();
   size_t count = gradient.size();
 
-  BLRgba64 a = stops[0].rgba;
-  BLRgba64 b = a;
+  BLRgba a = gradient.stop_rgba_at(0);
+  BLRgba b = a;
   double w = 0.0;
 
   for (size_t i = 0; i < count; i++) {
     if (t < stops[i].offset) {
       if (i) {
-        b = stops[i].rgba;
+        b = gradient.stop_rgba_at(i);
         w = (t - stops[i - 1].offset) / (stops[i].offset - stops[i - 1].offset);
       }
       break;
     }
-    a = stops[i].rgba;
+    a = gradient.stop_rgba_at(i);
     b = a;
   }
 
-  auto mix = [&](uint32_t x, uint32_t y) { return (double(x) * (1.0 - w) + double(y) * w) / 65535.0; };
-  out[3] = mix(a.a(), b.a());
-  out[0] = mix(a.r(), b.r()) * out[3];
-  out[1] = mix(a.g(), b.g()) * out[3];
-  out[2] = mix(a.b(), b.b()) * out[3];
+  auto mix = [&](float x, float y) { return double(x) * (1.0 - w) + double(y) * w; };
+  out[3] = mix(a.a, b.a);
+  out[0] = mix(a.r, b.r) * out[3];
+  out[1] = mix(a.g, b.g) * out[3];
+  out[2] = mix(a.b, b.b) * out[3];
 }
 
 // Returns an offset of a gradient at [x, y] in user space.
@@ -1567,8 +1577,8 @@ static void test_gradient_ramp() {
   CHECK(pixel_at(img, kW - 1, 0).r - pixel_at(img, 0, 0).r > 0.0038f, "subtle gradient is a solid color");
 }
 
-static void test_gradient_transform() {
-  printf("Testing gradients against double precision\n");
+static void test_gradient_transform(bool hdr) {
+  printf("Testing gradients having %s stops against double precision\n", hdr ? "floating point" : "16-bit");
 
   constexpr int kW = 130;
   constexpr int kH = 60;
@@ -1581,7 +1591,7 @@ static void test_gradient_transform() {
   for (int n = 0; n < 1800; n++) {
     BLGradientType type = BLGradientType(n % 3);
     BLExtendMode extend_mode = BLExtendMode((n / 3) % 3);
-    BLGradient gradient = make_random_gradient(rnd, type, extend_mode, kW, kH);
+    BLGradient gradient = make_random_gradient(rnd, type, extend_mode, kW, kH, hdr);
 
     // The final transformation is composed of the transformation of the gradient and of the rendering context.
     BLMatrix2D m = BLMatrix2D::make_identity();
@@ -1623,20 +1633,25 @@ static void test_gradient_transform() {
         for (int i = 0; i < 3; i++)
           expected_gradient_color(expected[i], gradient, t + eps * (i - 1), effective_mode);
 
+        // The error is relative if the expected value is not in [-1, 1] range.
+        double limit[4];
+        for (int i = 0; i < 4; i++)
+          limit[i] = std::max(1.0, std::abs(expected[1][i]));
+
         pixel_count++;
         bool skip = false;
         for (int i = 0; i < 4; i++)
-          skip |= !(std::abs(expected[0][i] - expected[2][i]) <= 1e-5);
+          skip |= !(std::abs(expected[0][i] - expected[2][i]) <= 1e-5 * limit[i]);
         if (skip) {
           skipped_count[type]++;
           continue;
         }
 
         Pixel p = pixel_at(img, x, y);
-        error = std::max(error, std::abs(double(p.r) - expected[1][0]));
-        error = std::max(error, std::abs(double(p.g) - expected[1][1]));
-        error = std::max(error, std::abs(double(p.b) - expected[1][2]));
-        error = std::max(error, std::abs(double(p.a) - expected[1][3]));
+        error = std::max(error, std::abs(double(p.r) - expected[1][0]) / limit[0]);
+        error = std::max(error, std::abs(double(p.g) - expected[1][1]) / limit[1]);
+        error = std::max(error, std::abs(double(p.b) - expected[1][2]) / limit[2]);
+        error = std::max(error, std::abs(double(p.a) - expected[1][3]) / limit[3]);
       }
     }
     max_error[type] = std::max(max_error[type], error);
@@ -1851,6 +1866,82 @@ static void test_gradient_special_cases() {
   }
 }
 
+// Tests what is specific to gradients having floating point stops, see also `test_gradient_transform()`.
+static void test_gradient_float_stops() {
+  printf("Testing special cases of gradients having floating point stops\n");
+
+  constexpr int kSize = 60;
+  const BLRgba hdr(4.0f, 0.5f, -0.2f, 1.0f);
+
+  auto render = [&](const BLGradient& gradient, BLFormat format = BL_FORMAT_PRGB128F, BLGradientQuality quality = BL_GRADIENT_QUALITY_NEAREST) {
+    BLImage img = make_image(kSize, kSize, format);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.set_gradient_quality(quality), BL_SUCCESS);
+    CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    return img;
+  };
+
+  BLGradient shapes[3] = {
+    BLGradient(BLLinearGradientValues(5.0, 5.0, 50.0, 40.0)),
+    BLGradient(BLRadialGradientValues(30.0, 30.0, 25.0, 27.0, 28.0)),
+    BLGradient(BLConicGradientValues(30.0, 30.0, 0.5))
+  };
+
+  for (const BLGradient& shape : shapes) {
+    int type = int(shape.type());
+
+    // A single color must be exact.
+    BLGradient gradient(shape);
+    CHECK_RESULT(gradient.add_stop(0.0, hdr), BL_SUCCESS);
+    CHECK_RESULT(gradient.add_stop(1.0, hdr), BL_SUCCESS);
+    BLImage img = render(gradient);
+    for (int i = 0; i < kSize; i++)
+      CHECK_PIXEL(img, i, (i * 7) % kSize, double(hdr.r), double(hdr.g), double(hdr.b), 1.0, 0.0);
+
+    // The output must not depend on how stops are described if 16-bit colors are precise enough.
+    BLGradient a(shape), b(shape), c(shape);
+    BLGradientStop stops[3] = { make_stop(0.1, 0.0, 1.0, 0.0, 1.0), make_stop(0.4, 0.3, 0.7, 0.9, 0.2), make_stop(1.0, 1.0, 0.2, 0.0, 0.6) };
+    CHECK_RESULT(c.add_stop(0.2, hdr), BL_SUCCESS);
+    for (const BLGradientStop& stop : stops) {
+      BLRgba rgba(float(stop.rgba.r()) / 65535.0f, float(stop.rgba.g()) / 65535.0f, float(stop.rgba.b()) / 65535.0f, float(stop.rgba.a()) / 65535.0f);
+      CHECK_RESULT(a.add_stop(stop.offset, stop.rgba), BL_SUCCESS);
+      CHECK_RESULT(b.add_stop(stop.offset, rgba), BL_SUCCESS);
+      CHECK_RESULT(c.add_stop(stop.offset, stop.rgba), BL_SUCCESS);
+    }
+    img = render(a);
+    CHECK(render(b).equals(img), "type=%d", type);
+    CHECK(!render(c).equals(img), "type=%d", type);
+    CHECK_RESULT(c.remove_stop_by_offset(0.2), BL_SUCCESS);
+    CHECK(render(c).equals(img), "type=%d", type);
+
+    // Alpha that is almost one would be opaque if it was rounded to 16 bits.
+    gradient.reset_stops();
+    CHECK_RESULT(gradient.add_stop(0.0, BLRgba(0.0f, 0.0f, 0.0f, 1.0f - 1.0f / 16777216.0f)), BL_SUCCESS);
+    CHECK(gradient.stop_at(0).rgba.a() == 0xFFFFu, "alpha=%u", gradient.stop_at(0).rgba.a());
+    img = make_image(kSize, kSize);
+    BLContext ctx(img);
+    CHECK_RESULT(ctx.fill_all(BLRgba(16777216.0f, 0.0f, 0.0f, 1.0f)), BL_SUCCESS);
+    CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
+    CHECK_RESULT(ctx.end(), BL_SUCCESS);
+    CHECK_PIXEL(img, 30, 20, 1.0, 0.0, 0.0, 1.0, 1e-6);
+
+    // Other targets use colors that are clamped to [0, 1].
+    BLGradient clamped(shape);
+    gradient.reset_stops();
+    gradient.add_stop(0.0, hdr);
+    gradient.add_stop(0.5, BLRgba(-3.0f, 9.0f, 0.25f, 0.5f));
+    gradient.add_stop(1.0, BLRgba(0.0f, 0.0f, 2.0f, 1.0f));
+    clamped.add_stop(0.0, BLRgba64(0xFFFFu, 0x8000u, 0u, 0xFFFFu));
+    clamped.add_stop(0.5, BLRgba64(0u, 0xFFFFu, 0x4000u, 0x8000u));
+    clamped.add_stop(1.0, BLRgba64(0u, 0u, 0xFFFFu, 0xFFFFu));
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 })
+      for (BLGradientQuality quality : { BL_GRADIENT_QUALITY_NEAREST, BL_GRADIENT_QUALITY_DITHER })
+        CHECK(render(gradient, format, quality).equals(render(clamped, format, quality)), "type=%d format=%d quality=%d", type, int(format), int(quality));
+    CHECK(!render(gradient).equals(render(clamped)), "type=%d", type);
+  }
+}
+
 // Tests gradients combined with masks and coverage. The result must be the same as if the gradient was an image.
 static void test_gradient_coverage() {
   printf("Testing gradients with coverage, masks, and alpha\n");
@@ -1863,8 +1954,9 @@ static void test_gradient_coverage() {
   }
 
   BLRandom rnd(0x7531);
-  for (int n = 0; n < 120; n++) {
-    BLGradient gradient = make_random_gradient(rnd, BLGradientType(n % 3), BLExtendMode((n / 3) % 3), kSize, kSize);
+  for (int n = 0; n < 240; n++) {
+    bool hdr = n >= 120;
+    BLGradient gradient = make_random_gradient(rnd, BLGradientType(n % 3), BLExtendMode((n / 3) % 3), kSize, kSize, hdr);
 
     BLImage image = make_image(kSize, kSize);
     {
@@ -1907,7 +1999,8 @@ static void test_gradient_coverage() {
         max_error = std::max(max_error, std::abs(double(a.a) - double(b.a)));
       }
     }
-    CHECK(max_error <= 1e-6, "n=%d error=%g", n, max_error);
+    // Colors of floating point stops are up to 8 times greater.
+    CHECK(max_error <= (hdr ? 8e-6 : 1e-6), "n=%d error=%g", n, max_error);
   }
 }
 
@@ -2083,13 +2176,14 @@ static BLImage render_mixed_scene(uint32_t thread_count, uint64_t seed, BLFontFa
       case 20:
       case 21: {
         // The gradient is changed before it's used by asynchronous rendering, which must not affect it.
-        BLGradient gradient = make_random_gradient(rnd, BLGradientType(rnd.next_uint32() % 3u), BLExtendMode(rnd.next_uint32() % 3u), w, h);
+        BLGradient gradient = make_random_gradient(rnd, BLGradientType(rnd.next_uint32() % 3u), BLExtendMode(rnd.next_uint32() % 3u), w, h, i % 3 != 0);
         if (i & 1)
           CHECK_RESULT(gradient.set_transform(image_transform), BL_SUCCESS);
         CHECK_RESULT(ctx.set_stroke_style(gradient), BL_SUCCESS);
         CHECK_RESULT(ctx.stroke_rect(rect), BL_SUCCESS);
         CHECK_RESULT(ctx.fill_path(rand_path(5), gradient), BL_SUCCESS);
         CHECK_RESULT(gradient.add_stop(0.5, BLRgba32(0xFFFF00FFu)), BL_SUCCESS);
+        CHECK_RESULT(gradient.replace_stop(0, 0.7, color), BL_SUCCESS);
         CHECK_RESULT(ctx.fill_mask(BLPointI(int(rect.x), int(rect.y)), mask, gradient), BL_SUCCESS);
         CHECK_RESULT(gradient.reset_stops(), BL_SUCCESS);
         result = ctx.stroke_circle(rect.x, rect.y, rect.w * 0.3);
@@ -2361,7 +2455,7 @@ static void test_operator_styles() {
       const BLRgba& c = colors[i];
       Pixel src { c.r * c.a, c.g * c.a, c.b * c.a, c.a };
 
-      for (int mode = 0; mode < 3; mode++) {
+      for (int mode = 0; mode < 4; mode++) {
         BLImage img;
         CHECK_RESULT(img.assign_deep(background), BL_SUCCESS);
         BLContext ctx(img);
@@ -2375,16 +2469,16 @@ static void test_operator_styles() {
           CHECK_RESULT(ctx.fill_triangle(-100.0, -100.0, 300.0, -100.0, -100.0, 300.0), BL_SUCCESS);
         }
         else {
-          // Gradients cannot have such stops.
-          if (hdr)
+          // Stops described by 16-bit colors cannot be used in this case.
+          if (hdr && mode == 2)
             continue;
           BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 10.0, 0.0));
-          gradient.add_stop(0.0, make_stop(0.0, c.r, c.g, c.b, c.a).rgba);
+          CHECK_RESULT(mode == 2 ? gradient.add_stop(0.0, make_stop(0.0, c.r, c.g, c.b, c.a).rgba) : gradient.add_stop(0.0, c), BL_SUCCESS);
           CHECK_RESULT(ctx.fill_all(gradient), BL_SUCCESS);
         }
         CHECK_RESULT(ctx.end(), BL_SUCCESS);
 
-        // Stops have 16 bits per component.
+        // Stops used by the third mode have 16 bits per component.
         double epsilon = mode == 2 ? 4e-5 : 1e-6;
         double max_error = 0.0;
         for (int y = 0; y < kSize; y++) {
@@ -2851,9 +2945,11 @@ static int run() {
   test_image_geometry();
   test_image_coverage();
   test_gradient_ramp();
-  test_gradient_transform();
+  test_gradient_transform(false);
+  test_gradient_transform(true);
   test_gradient_geometry();
   test_gradient_special_cases();
+  test_gradient_float_stops();
   test_gradient_coverage();
   test_all_operators();
   test_operator_styles();

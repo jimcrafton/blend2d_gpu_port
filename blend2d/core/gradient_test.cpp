@@ -8,7 +8,11 @@
 
 #include <blend2d/core/gradient_p.h>
 #include <blend2d/core/object_p.h>
+#include <blend2d/core/random_p.h>
 #include <blend2d/core/rgba_p.h>
+
+#include <cmath>
+#include <limits>
 
 namespace bl {
 namespace Tests {
@@ -190,6 +194,384 @@ UNIT(gradient_remove_stops, BL_TEST_GROUP_RENDERING_STYLES) {
     EXPECT_EQ(c.size(), 1u);
 
     EXPECT_EQ(original.size(), 4u);
+  }
+}
+
+// Simple model of gradient stops, which is used to verify gradients that have both 16-bit and floating point colors.
+struct GradientStopsModel {
+  static constexpr size_t kMaxStops = 32;
+
+  struct Stop {
+    double offset;
+    BLRgba64 rgba64;
+    BLRgba rgba;
+  };
+
+  size_t size = 0;
+  Stop stops[kMaxStops];
+
+  static Stop make_stop(double offset, const BLRgba64& c) noexcept {
+    return Stop{offset, c, BLRgba(float(c.r()) / 65535.0f, float(c.g()) / 65535.0f, float(c.b()) / 65535.0f, float(c.a()) / 65535.0f)};
+  }
+
+  static Stop make_stop(double offset, const BLRgba& c) noexcept {
+    // Adding a positive zero changes a negative zero to a positive one.
+    BLRgba normalized(c.r + 0.0f, c.g + 0.0f, c.b + 0.0f, c.a > 1.0f ? 1.0f : c.a > 0.0f ? c.a : 0.0f);
+    return Stop{offset, normalized.to_rgba64(), normalized};
+  }
+
+  bool needs_float_colors() const noexcept {
+    for (size_t i = 0; i < size; i++) {
+      if (make_stop(0.0, stops[i].rgba64).rgba != stops[i].rgba) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void remove(size_t start, size_t end) noexcept {
+    for (size_t i = end; i < size; i++) {
+      stops[start + i - end] = stops[i];
+    }
+    size -= end - start;
+  }
+
+  void add(const Stop& stop) noexcept {
+    size_t i = 0;
+    while (i < size && stops[i].offset <= stop.offset) {
+      i++;
+    }
+
+    if (i >= 2 && stops[i - 2].offset == stop.offset) {
+      stops[i - 1] = stop;
+      return;
+    }
+
+    for (size_t j = size; j > i; j--) {
+      stops[j] = stops[j - 1];
+    }
+    stops[i] = stop;
+    size++;
+  }
+
+  void replace(size_t index, const Stop& stop) noexcept {
+    if (stops[index].offset == stop.offset) {
+      stops[index] = stop;
+    }
+    else {
+      remove(index, index + 1);
+      add(stop);
+    }
+  }
+
+  void verify(const BLGradient& g) const noexcept {
+    EXPECT_EQ(g.size(), size);
+    EXPECT_GE(g.capacity(), size);
+    EXPECT_EQ(GradientInternal::get_stop_colors(GradientInternal::get_impl(&g)) != nullptr, needs_float_colors());
+
+    // The same stops added one by one must create the same gradient.
+    BLGradient rebuilt;
+    for (size_t i = 0; i < size; i++) {
+      BLRgba rgba = g.stop_rgba_at(i);
+      EXPECT_EQ(g.stop_at(i).offset, stops[i].offset);
+      EXPECT_EQ(g.stop_at(i).rgba.value, stops[i].rgba64.value);
+      EXPECT_EQ(memcmp(&rgba, &stops[i].rgba, sizeof(BLRgba)), 0);
+      EXPECT_SUCCESS(rebuilt.add_stop(stops[i].offset, stops[i].rgba));
+    }
+
+    // A default constructed gradient is never equal to a gradient that has allocated data.
+    if (size) {
+      EXPECT_TRUE(g == rebuilt);
+    }
+  }
+};
+
+UNIT(gradient_float_stops, BL_TEST_GROUP_RENDERING_STYLES) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const BLRgba hdr(4.0f, 0.5f, -0.2f, 1.0f);
+
+  INFO("Testing floating point colors of gradient stops");
+  {
+    BLGradient g;
+    EXPECT_SUCCESS(g.add_stop(1.0, BLRgba64(0x0123456789ABCDEFu)));
+    EXPECT_SUCCESS(g.add_stop(0.0, hdr));
+    EXPECT_SUCCESS(g.add_stop(0.5, BLRgba(-0.0f, 1e30f, -1e30f, 5.0f)));
+
+    EXPECT_TRUE(g.stop_rgba_at(0) == hdr);
+    EXPECT_TRUE(g.stop_rgba_at(1) == BLRgba(0.0f, 1e30f, -1e30f, 1.0f));
+    EXPECT_FALSE(std::signbit(g.stop_rgba_at(1).r));
+    EXPECT_EQ(g.stop_rgba_at(2).a, float(0x0123) / 65535.0f);
+    EXPECT_EQ(g.stop_rgba_at(2).r, float(0x4567) / 65535.0f);
+
+    EXPECT_EQ(g.stop_at(0).rgba.value, BLRgba64(0xFFFFu, 0x8000u, 0u, 0xFFFFu).value);
+    EXPECT_EQ(g.stop_at(1).rgba.value, BLRgba64(0u, 0xFFFFu, 0u, 0xFFFFu).value);
+    EXPECT_EQ(g.stop_at(2).rgba.value, 0x0123456789ABCDEFu);
+
+    BLRgba out = hdr;
+    EXPECT_EQ(bl_gradient_get_stop_rgba(&g, 3, &out), BL_ERROR_INVALID_VALUE);
+    EXPECT_TRUE(out == BLRgba(0.0f, 0.0f, 0.0f, 0.0f));
+  }
+
+  INFO("Testing that invalid stops don't change the gradient");
+  for (uint32_t shared = 0; shared < 2; shared++) {
+    for (uint32_t has_float_stop = 0; has_float_stop < 2; has_float_stop++) {
+      BLGradient g;
+      EXPECT_SUCCESS(g.add_stop(0.0, BLRgba32(0xFF102030u)));
+      EXPECT_SUCCESS(g.add_stop(1.0, has_float_stop ? hdr : BLRgba(1.0f, 1.0f, 1.0f, 1.0f)));
+
+      BLGradient copy;
+      if (shared) {
+        copy = g;
+      }
+
+      const BLGradientStop* stops = g.stops();
+      for (float bad : { inf, -inf, nan }) {
+        for (uint32_t component = 0; component < 4; component++) {
+          float c[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+          c[component] = bad;
+          EXPECT_EQ(g.add_stop(0.5, BLRgba(c[0], c[1], c[2], c[3])), BL_ERROR_INVALID_VALUE);
+          EXPECT_EQ(g.replace_stop(0, 0.0, BLRgba(c[0], c[1], c[2], c[3])), BL_ERROR_INVALID_VALUE);
+          EXPECT_EQ(g.replace_stop(0, 0.5, BLRgba(c[0], c[1], c[2], c[3])), BL_ERROR_INVALID_VALUE);
+        }
+      }
+      for (double bad : { -0.1, 1.1, double(inf), double(nan) }) {
+        EXPECT_EQ(g.add_stop(bad, hdr), BL_ERROR_INVALID_VALUE);
+        EXPECT_EQ(g.replace_stop(0, bad, hdr), BL_ERROR_INVALID_VALUE);
+      }
+      EXPECT_EQ(g.replace_stop(2, 0.5, hdr), BL_ERROR_INVALID_VALUE);
+
+      EXPECT_EQ(g.stops(), stops);
+      EXPECT_EQ(g.size(), 2u);
+      EXPECT_EQ(g.stop_at(0).rgba.value, 0xFFFF101020203030u);
+      EXPECT_TRUE(g.stop_rgba_at(1) == (has_float_stop ? hdr : BLRgba(1.0f, 1.0f, 1.0f, 1.0f)));
+    }
+  }
+
+  INFO("Testing equality of gradients having floating point colors");
+  {
+    BLGradient a, b;
+    EXPECT_SUCCESS(a.add_stop(0.0, BLRgba(1.0f, 0.0f, -0.0f, 1.0f)));
+    EXPECT_SUCCESS(b.add_stop(0.0, BLRgba32(0xFFFF0000u)));
+    EXPECT_TRUE(a == b);
+
+    // These colors only differ if they are not clamped.
+    EXPECT_SUCCESS(a.add_stop(1.0, BLRgba(2.0f, 0.0f, 0.0f, 1.0f)));
+    EXPECT_SUCCESS(b.add_stop(1.0, BLRgba(3.0f, 0.0f, 0.0f, 1.0f)));
+    EXPECT_EQ(a.stop_at(1).rgba.value, b.stop_at(1).rgba.value);
+    EXPECT_FALSE(a == b);
+
+    EXPECT_SUCCESS(b.replace_stop(1, 1.0, BLRgba32(0xFFFF0000u)));
+    EXPECT_FALSE(a == b);
+    EXPECT_FALSE(b == a);
+
+    EXPECT_SUCCESS(b.replace_stop(1, 1.0, BLRgba(2.0f, 0.0f, 0.0f, 1.0f)));
+    EXPECT_TRUE(a == b);
+  }
+
+  INFO("Testing that reserved capacity is preserved when the first floating point color is added");
+  {
+    BLGradient g;
+    EXPECT_SUCCESS(g.reserve(100));
+    EXPECT_SUCCESS(g.add_stop(0.0, BLRgba32(0xFF000000u)));
+    EXPECT_SUCCESS(g.add_stop(1.0, hdr));
+    EXPECT_GE(g.capacity(), 100u);
+  }
+
+  INFO("Testing random modifications of gradients having both 16-bit and floating point colors");
+  BLRandom rnd(0x1234);
+
+  for (uint32_t test = 0; test < 2000; test++) {
+    BLGradient g;
+    GradientStopsModel model;
+
+    // Most tests use only a few floating point colors, so the gradient often starts and stops using them.
+    uint32_t float_ratio = test % 5u;
+
+    auto rand_offset = [&]() { return double(rnd.next_uint32() % 9u) * 0.125; };
+    auto rand_rgba64 = [&]() { return BLRgba64(rnd.next_uint64()); };
+    auto rand_rgba = [&]() {
+      switch (rnd.next_uint32() % 6u) {
+        case 0: return BLRgba(1.0f, 0.0f, 0.0f, 1.0f);
+        case 1: return GradientStopsModel::make_stop(0.0, rand_rgba64()).rgba;
+        case 2: return BLRgba(-0.0f, 1.0f, -0.0f, -3.0f);
+        case 3: return BLRgba(0.0f, 1.0f, 0.0f, 0.9999999f);
+        case 4: return BLRgba(1.0f, 1.0f, 0.0f, 7.0f);
+        default: return BLRgba(float(rnd.next_double() * 20.0 - 5.0), float(rnd.next_double()), 1e-20f, float(rnd.next_double()));
+      }
+    };
+
+    for (uint32_t step = 0; step < 40; step++) {
+      BLGradient copy;
+      GradientStopsModel copy_model;
+
+      if (rnd.next_uint32() & 1u) {
+        copy = g;
+        copy_model = model;
+      }
+
+      size_t size = model.size;
+      size_t start = rnd.next_uint32() % (size + 1u);
+      size_t end = start + rnd.next_uint32() % (size - start + 1u);
+      double offset = rand_offset();
+      bool use_float = rnd.next_uint32() % 5u < float_ratio;
+      BLRgba rgba = rand_rgba();
+      BLRgba64 rgba64 = rand_rgba64();
+      GradientStopsModel::Stop stop = use_float ? GradientStopsModel::make_stop(offset, rgba) : GradientStopsModel::make_stop(offset, rgba64);
+
+      switch (rnd.next_uint32() % 16u) {
+        case 0: case 1: case 2: case 3: case 4: case 5: {
+          EXPECT_SUCCESS(use_float ? g.add_stop(offset, rgba) : g.add_stop(offset, rgba64));
+          model.add(stop);
+          break;
+        }
+
+        case 6: case 7: case 8: {
+          size_t index = start;
+          if (index < size) {
+            if (rnd.next_uint32() & 1u) {
+              stop.offset = model.stops[index].offset;
+            }
+            EXPECT_SUCCESS(use_float ? g.replace_stop(index, stop.offset, rgba) : g.replace_stop(index, stop.offset, rgba64));
+            model.replace(index, stop);
+          }
+          break;
+        }
+
+        case 9: {
+          EXPECT_SUCCESS(g.remove_stops(BLRange{start, end}));
+          model.remove(start, end);
+          break;
+        }
+
+        case 10: {
+          if (start < size) {
+            EXPECT_SUCCESS(g.remove_stop(start));
+            model.remove(start, start + 1);
+          }
+          break;
+        }
+
+        case 11: {
+          bool all = (rnd.next_uint32() & 1u) != 0;
+          size_t a = 0;
+          while (a < size && model.stops[a].offset < offset) {
+            a++;
+          }
+          size_t b = a;
+          while (b < size && model.stops[b].offset == offset && (all || b == a)) {
+            b++;
+          }
+          EXPECT_SUCCESS(g.remove_stop_by_offset(offset, all));
+          model.remove(a, b);
+          break;
+        }
+
+        case 12: {
+          size_t a = 0;
+          while (a < size && model.stops[a].offset < offset) {
+            a++;
+          }
+          size_t b = a;
+          while (b < size && model.stops[b].offset <= offset + 0.25) {
+            b++;
+          }
+          EXPECT_SUCCESS(g.remove_stops_by_offset(offset, offset + 0.25));
+          model.remove(a, b);
+          break;
+        }
+
+        case 13: {
+          EXPECT_SUCCESS(rnd.next_uint32() & 1u ? g.shrink() : g.reserve(rnd.next_uint32() % (size + 10u)));
+          break;
+        }
+
+        case 14: {
+          EXPECT_SUCCESS(rnd.next_uint32() & 1u ? g.set_value(0, offset) : g.set_values(BLLinearGradientValues(1.0, 2.0, 3.0, 4.0)));
+          break;
+        }
+
+        default: {
+          // These functions replace all stops, so they also remove all floating point colors.
+          uint32_t kind = rnd.next_uint32() % 4u;
+          if (kind == 0) {
+            EXPECT_SUCCESS(g.reset_stops());
+            model.size = 0;
+          }
+          else {
+            BLGradientStop stops[4];
+            size_t n = kind == 1 ? size_t(0) : size_t(rnd.next_uint32() % 4u);
+
+            model.size = 0;
+            for (size_t i = 0; i < n; i++) {
+              stops[i].reset(rand_offset(), rand_rgba64());
+              model.add(GradientStopsModel::make_stop(stops[i].offset, stops[i].rgba));
+            }
+
+            if (kind == 3) {
+              EXPECT_SUCCESS(g.assign_stops(stops, n));
+            }
+            else {
+              EXPECT_SUCCESS(g.create(BLLinearGradientValues(0.0, 0.0, 1.0, 1.0), BL_EXTEND_MODE_PAD, stops, n));
+            }
+          }
+          break;
+        }
+      }
+
+      model.verify(g);
+      copy_model.verify(copy);
+    }
+  }
+}
+
+UNIT(gradient_reserve, BL_TEST_GROUP_RENDERING_STYLES) {
+  INFO("Testing reserve of gradients that are shared and not shared");
+
+  for (size_t size = 0; size <= 40; size++) {
+    for (size_t n = 0; n <= size + 5u; n++) {
+      for (uint32_t variant = 0; variant < 4; variant++) {
+        bool shared = (variant & 1u) != 0;
+        bool float_colors = (variant & 2u) != 0;
+
+        // Every stop has a different color, so it's verified that all of them are preserved.
+        BLGradient original;
+        for (size_t i = 0; i < size; i++) {
+          double offset = double(i) / 64.0;
+          if (float_colors) {
+            EXPECT_SUCCESS(original.add_stop(offset, BLRgba(float(i) + 2.0f, 0.0f, 0.0f, 1.0f)));
+          }
+          else {
+            EXPECT_SUCCESS(original.add_stop(offset, BLRgba64(0xFFFF000000000000u | i)));
+          }
+        }
+
+        BLGradient g(original);
+        if (!shared) {
+          original.reset();
+        }
+
+        EXPECT_SUCCESS(g.reserve(n));
+        EXPECT_GE(g.capacity(), bl_max(size, n));
+
+        for (const BLGradient* x : { &g, &original }) {
+          if (x == &original && !shared) {
+            continue;
+          }
+
+          EXPECT_EQ(x->size(), size);
+          for (size_t i = 0; i < size; i++) {
+            EXPECT_EQ(x->stop_at(i).offset, double(i) / 64.0);
+            if (float_colors) {
+              EXPECT_EQ(x->stop_rgba_at(i).r, float(i) + 2.0f);
+            }
+            else {
+              EXPECT_EQ(x->stop_at(i).rgba.value, 0xFFFF000000000000u | i);
+            }
+          }
+        }
+      }
+    }
   }
 }
 

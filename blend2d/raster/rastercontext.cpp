@@ -426,9 +426,10 @@ public:
   }
 };
 
-static BL_INLINE bool is_gradient_opaque(const BLGradientStop* stops, size_t stop_count) noexcept {
+static BL_INLINE bool is_gradient_opaque(const BLGradientStop* stops, const BLRgba* stop_colors, size_t stop_count) noexcept {
+  // NOTE: Alpha that is slightly less than one would be rounded to 0xFFFF, so it's important to check the exact color.
   for (size_t i = 0; i < stop_count; i++)
-    if (stops[i].rgba.a() != 0xFFFFu)
+    if (stop_colors ? stop_colors[i].a != 1.0f : stops[i].rgba.a() != 0xFFFFu)
       return false;
   return true;
 }
@@ -516,6 +517,7 @@ static BL_INLINE bool init_non_solid_fetch_data(
       if (ctx_impl->render_target_info.is_float()) {
         // Floating point targets calculate colors from gradient stops, so they need neither LUT nor BLGradientInfo.
         const BLGradientStop* stops = gradient_impl->stops;
+        const BLRgba* stop_colors = GradientInternal::get_stop_colors(gradient_impl);
         size_t stop_count = gradient_impl->size;
 
         if (!stop_count) {
@@ -525,10 +527,10 @@ static BL_INLINE bool init_non_solid_fetch_data(
           break;
         }
 
-        fetch_data->extra.format = uint8_t(is_gradient_opaque(stops, stop_count) ? FormatExt::kFRGB128F : FormatExt::kPRGB128F);
+        fetch_data->extra.format = uint8_t(is_gradient_opaque(stops, stop_colors, stop_count) ? FormatExt::kFRGB128F : FormatExt::kPRGB128F);
         fetch_data->signature = Pipeline::FetchUtils::init_gradient_f32(
           fetch_data->pipeline_data.gradient, GradientInternal::get_gradient_type(gradient), GradientInternal::get_extend_mode(gradient),
-          gradient_impl->values, stops, stop_count, *transform);
+          gradient_impl->values, stops, stop_colors, stop_count, *transform);
         break;
       }
 

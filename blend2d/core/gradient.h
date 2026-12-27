@@ -306,12 +306,15 @@ BL_API BLResult BL_CDECL bl_gradient_reset_stops(BLGradientCore* self) BL_NOEXCE
 BL_API BLResult BL_CDECL bl_gradient_assign_stops(BLGradientCore* self, const BLGradientStop* stops, size_t n) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_add_stop_rgba32(BLGradientCore* self, double offset, uint32_t argb32) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_add_stop_rgba64(BLGradientCore* self, double offset, uint64_t argb64) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_gradient_add_stop_rgba(BLGradientCore* self, double offset, const BLRgba* rgba) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stop(BLGradientCore* self, size_t index) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stop_by_offset(BLGradientCore* self, double offset, uint32_t all) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stops_by_index(BLGradientCore* self, size_t r_start, size_t r_end) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stops_by_offset(BLGradientCore* self, double offset_min, double offset_max) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_replace_stop_rgba32(BLGradientCore* self, size_t index, double offset, uint32_t rgba32) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_replace_stop_rgba64(BLGradientCore* self, size_t index, double offset, uint64_t rgba64) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_gradient_replace_stop_rgba(BLGradientCore* self, size_t index, double offset, const BLRgba* rgba) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_gradient_get_stop_rgba(const BLGradientCore* self, size_t index, BLRgba* rgba_out) BL_NOEXCEPT_C;
 BL_API size_t BL_CDECL bl_gradient_index_of_stop(const BLGradientCore* self, double offset) BL_NOEXCEPT_C BL_PURE;
 BL_API BLResult BL_CDECL bl_gradient_get_transform(const BLGradientCore* self, BLMatrix2D* transform_out) BL_NOEXCEPT_C;
 BL_API BLTransformType BL_CDECL bl_gradient_get_transform_type(const BLGradientCore* self) BL_NOEXCEPT_C;
@@ -608,6 +611,10 @@ public:
   BL_INLINE_NODEBUG BLResult shrink() noexcept { return bl_gradient_shrink(this); }
 
   //! Returns the gradient stop data.
+  //!
+  //! \note Colors of stops added as \ref BLRgba are clamped to `[0, 1]` and rounded to 16 bits here, use
+  //! \ref stop_rgba_at() to get their exact values. This also applies to \ref stop_at() and \ref stops_view(), and it
+  //! means that passing the returned stops to another gradient would lose the exact values.
   [[nodiscard]]
   BL_INLINE_NODEBUG const BLGradientStop* stops() const noexcept { return _impl()->stops; }
 
@@ -616,6 +623,19 @@ public:
   BL_INLINE const BLGradientStop& stop_at(size_t i) const noexcept {
     BL_ASSERT(i < size());
     return _impl()->stops[i];
+  }
+
+  //! Returns a floating point color of a gradient stop at `i`.
+  //!
+  //! If the stop was added as \ref BLRgba its color is returned as is (only alpha was clamped to `[0, 1]`), otherwise
+  //! its 16-bit components are converted to `[0, 1]` range.
+  [[nodiscard]]
+  BL_INLINE BLRgba stop_rgba_at(size_t i) const noexcept {
+    BL_ASSERT(i < size());
+
+    BLRgba rgba;
+    bl_gradient_get_stop_rgba(this, i, &rgba);
+    return rgba;
   }
 
   //! Returns gradient stops and their count as \ref BLArrayView<BLGradientStop>.
@@ -659,6 +679,17 @@ public:
   //! \note The offset value must be in `[0, 1]` range.
   BL_INLINE_NODEBUG BLResult add_stop(double offset, const BLRgba64& rgba64) noexcept { return bl_gradient_add_stop_rgba64(this, offset, rgba64.value); }
 
+  //! Adds a color stop described as a floating point color `rgba` at the given `offset`.
+  //!
+  //! Red, green, and blue components are not limited to `[0, 1]` range, which makes HDR gradients possible. Alpha is
+  //! clamped to `[0, 1]`. Returns \ref BL_ERROR_INVALID_VALUE if any component is infinite or NaN.
+  //!
+  //! \note Only \ref BL_FORMAT_PRGB128F targets use the exact color, other targets use a color that has all components
+  //! clamped to `[0, 1]`, see \ref stops().
+  //!
+  //! \note The offset value must be in `[0, 1]` range.
+  BL_INLINE_NODEBUG BLResult add_stop(double offset, const BLRgba& rgba) noexcept { return bl_gradient_add_stop_rgba(this, offset, &rgba); }
+
   //! Removes stop at the given `index`.
   //!
   //! \note This function should be used together with `index_of_stop()`, which returns index to the stop array.
@@ -689,6 +720,12 @@ public:
   //!
   //! The operation leads to the same result as `remove_stop(index)` followed by `add_stop(offset, rgba64)`.
   BL_INLINE_NODEBUG BLResult replace_stop(size_t index, double offset, const BLRgba64& rgba64) noexcept { return bl_gradient_replace_stop_rgba64(this, index, offset, rgba64.value); }
+
+  //! Replaces stop at the given `index` with a new color stop described by `offset` and floating point color `rgba`.
+  //!
+  //! The operation leads to the same result as `remove_stop(index)` followed by `add_stop(offset, rgba)`. The gradient
+  //! is not changed if the operation fails.
+  BL_INLINE_NODEBUG BLResult replace_stop(size_t index, double offset, const BLRgba& rgba) noexcept { return bl_gradient_replace_stop_rgba(this, index, offset, &rgba); }
 
   //! Returns the index of a color stop in stops[] array of the given `offset`.
   //!

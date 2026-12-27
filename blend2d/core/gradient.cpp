@@ -52,6 +52,11 @@ static BL_INLINE_NODEBUG BLGradientStop* get_stops(const BLGradientCore* self) n
 
 static constexpr size_t kInitialImplSize = IntOps::align_up(impl_size_from_capacity(2).value(), BL_OBJECT_IMPL_ALIGNMENT);
 
+// Flags that a new impl must have to hold all stops of the given `impl`.
+static BL_INLINE_NODEBUG uint32_t get_required_stop_flags(const BLGradientPrivateImpl* impl) noexcept {
+  return (impl->stop_flags & kStopFlagColorsUsed) ? kStopFlagsAll : kStopFlagNone;
+}
+
 // bl::Gradient - Internals - Analysis
 // ===================================
 
@@ -171,6 +176,85 @@ static BL_NOINLINE size_t copy_unsafe_stops(BLGradientStop* dst, const BLGradien
 
   // Returns the final number of stops kept. Could be the same as `n` or less.
   return j;
+}
+
+// bl::Gradient - Internals - Floating Point Colors
+// ================================================
+
+// Converts a 16-bit color to the closest floating point color.
+static BL_INLINE BLRgba rgba_from_rgba64(const BLRgba64& c) noexcept {
+  return BLRgba(float(int(c.r())) / 65535.0f, float(int(c.g())) / 65535.0f, float(int(c.b())) / 65535.0f, float(int(c.a())) / 65535.0f);
+}
+
+// Tests whether `color` cannot be represented by a 16-bit color without a loss of precision.
+static BL_INLINE bool is_float_color(const BLRgba& color, const BLRgba64& rgba64) noexcept {
+  BLRgba c = rgba_from_rgba64(rgba64);
+  return !((c.r == color.r) & (c.g == color.g) & (c.b == color.b) & (c.a == color.a));
+}
+
+// Clamps alpha to [0, 1] and replaces negative zeros, so the same colors always have the same representation.
+static BL_INLINE BLRgba normalize_color(const BLRgba& color) noexcept {
+  auto no_negative_zero = [](float x) noexcept -> float { return x == 0.0f ? 0.0f : x; };
+  return BLRgba(no_negative_zero(color.r), no_negative_zero(color.g), no_negative_zero(color.b), no_negative_zero(bl_clamp(color.a, 0.0f, 1.0f)));
+}
+
+// Starts using floating point colors of an `impl` that has a storage for them.
+static BL_INLINE void use_stop_colors(BLGradientPrivateImpl* impl) noexcept {
+  BL_ASSERT(impl->stop_flags & kStopFlagColorStorage);
+
+  if (impl->stop_flags & kStopFlagColorsUsed)
+    return;
+
+  BLRgba* colors = stop_color_storage(impl);
+  for (size_t i = 0; i < impl->size; i++)
+    colors[i] = rgba_from_rgba64(impl->stops[i].rgba);
+  impl->stop_flags |= kStopFlagColorsUsed;
+}
+
+// Stops using floating point colors if there is no stop that needs them. Must be called after a stop was removed or
+// replaced, so a gradient only uses them if they make a difference.
+static BL_INLINE void drop_unused_stop_colors(BLGradientPrivateImpl* impl) noexcept {
+  const BLRgba* colors = get_stop_colors(impl);
+  if (!colors)
+    return;
+
+  for (size_t i = 0; i < impl->size; i++)
+    if (is_float_color(colors[i], impl->stops[i].rgba))
+      return;
+  impl->stop_flags &= ~uint32_t(kStopFlagColorsUsed);
+}
+
+// Copies stops between two impls. If `dst` uses floating point colors, but `src` does not, they are converted.
+static BL_INLINE void copy_impl_stops(BLGradientPrivateImpl* dst, size_t dst_index, const BLGradientPrivateImpl* src, size_t src_index, size_t n) noexcept {
+  BL_ASSERT(get_stop_colors(dst) || !get_stop_colors(src));
+  copy_stops(dst->stops + dst_index, src->stops + src_index, n);
+
+  if (get_stop_colors(dst)) {
+    BLRgba* dst_colors = stop_color_storage(dst) + dst_index;
+    const BLRgba* src_colors = get_stop_colors(src);
+
+    for (size_t i = 0; i < n; i++)
+      dst_colors[i] = src_colors ? src_colors[src_index + i] : rgba_from_rgba64(src->stops[src_index + i].rgba);
+  }
+}
+
+// Moves stops within a single impl.
+static BL_INLINE void move_impl_stops(BLGradientPrivateImpl* impl, size_t dst_index, size_t src_index, size_t n) noexcept {
+  move_stops(impl->stops + dst_index, impl->stops + src_index, n);
+
+  if (get_stop_colors(impl)) {
+    BLRgba* colors = stop_color_storage(impl);
+    memmove(colors + dst_index, colors + src_index, n * sizeof(BLRgba));
+  }
+}
+
+// Sets a single stop, `color` is null if the color is described by `rgba64`.
+static BL_INLINE void set_impl_stop(BLGradientPrivateImpl* impl, size_t index, double offset, const BLRgba64& rgba64, const BLRgba* color) noexcept {
+  BL_ASSERT(get_stop_colors(impl) || !color);
+  impl->stops[index].reset(offset, rgba64);
+
+  if (get_stop_colors(impl))
+    stop_color_storage(impl)[index] = color ? *color : rgba_from_rgba64(rgba64);
 }
 
 static BL_INLINE BLGradientLUT* copyMaybeNullLUT(BLGradientLUT* lut) noexcept {
@@ -339,19 +423,20 @@ BLGradientLUT* ensure_lut64(BLGradientPrivateImpl* impl, uint32_t lut_size) noex
 // bl::Gradient - Internals - Alloc & Free Impl
 // ============================================
 
-static BLResult alloc_impl(BLGradientCore* self, BLObjectImplSize impl_size, const void* values, size_t value_count, const BLMatrix2D* transform) noexcept {
+static BLResult alloc_impl(BLGradientCore* self, BLObjectImplSize impl_size, const void* values, size_t value_count, const BLMatrix2D* transform, uint32_t stop_flags = kStopFlagNone) noexcept {
   BLObjectInfo info = BLObjectInfo::from_type_with_marker(BL_OBJECT_TYPE_GRADIENT);
   BL_PROPAGATE(ObjectInternal::alloc_impl_t<BLGradientPrivateImpl>(self, info, impl_size));
 
   BLGradientPrivateImpl* impl = get_impl(self);
   impl->stops = PtrOps::offset<BLGradientStop>(impl, sizeof(BLGradientPrivateImpl));
   impl->size = 0;
-  impl->capacity = capacity_from_impl_size(impl_size);
+  impl->capacity = capacity_from_impl_size(impl_size, stop_flags);
   impl->transform = *transform;
   init_values(impl->values, static_cast<const double*>(values), value_count);
   impl->lut32 = nullptr;
   impl->lut64 = nullptr;
   impl->info32.packed = 0;
+  impl->stop_flags = stop_flags;
   return BL_SUCCESS;
 }
 
@@ -363,16 +448,17 @@ BLResult free_impl(BLGradientPrivateImpl* impl) noexcept {
 // bl::Gradient - Internals - Deep Copy & Mutation
 // ===============================================
 
-static BL_NOINLINE BLResult deep_copy(BLGradientCore* self, const BLGradientCore* other, bool copy_cache) noexcept {
+static BL_NOINLINE BLResult deep_copy(BLGradientCore* self, const BLGradientCore* other, bool copy_cache, uint32_t stop_flags) noexcept {
   uint32_t fields = other->_d.fields();
   const BLGradientPrivateImpl* other_impl = get_impl(other);
 
   BLGradientCore newO;
-  BL_PROPAGATE(alloc_impl(&newO, impl_size_from_capacity(other_impl->capacity), other_impl->values, value_count_table[get_gradient_type(other)], &other_impl->transform));
+  BL_PROPAGATE(alloc_impl(&newO, impl_size_from_capacity(other_impl->capacity, stop_flags), other_impl->values, value_count_table[get_gradient_type(other)], &other_impl->transform, stop_flags));
 
   newO._d.info.set_fields(fields);
   BLGradientPrivateImpl* new_impl = get_impl(&newO);
-  new_impl->size = copy_stops(new_impl->stops, other_impl->stops, other_impl->size);
+  copy_impl_stops(new_impl, 0, other_impl, 0, other_impl->size);
+  new_impl->size = other_impl->size;
 
   if (copy_cache) {
     new_impl->lut32 = copyMaybeNullLUT(other_impl->lut32);
@@ -386,12 +472,109 @@ static BL_NOINLINE BLResult deep_copy(BLGradientCore* self, const BLGradientCore
 static BL_INLINE BLResult make_mutable(BLGradientCore* self, bool copy_cache) noexcept {
   // NOTE: `copy_cache` should be a constant so its handling should have zero cost.
   if (!is_impl_mutable(get_impl(self)))
-    return deep_copy(self, self, copy_cache);
+    return deep_copy(self, self, copy_cache, get_required_stop_flags(get_impl(self)));
 
   if (!copy_cache)
     return invalidate_lut_cache(get_impl(self));
 
   return BL_SUCCESS;
+}
+
+// Makes the gradient mutable and using floating point colors. The capacity doesn't change.
+static BL_INLINE BLResult make_mutable_with_colors(BLGradientCore* self) noexcept {
+  BLGradientPrivateImpl* self_impl = get_impl(self);
+  if (!is_impl_mutable(self_impl) || !(self_impl->stop_flags & kStopFlagColorStorage))
+    return deep_copy(self, self, false, kStopFlagsAll);
+
+  use_stop_colors(self_impl);
+  return invalidate_lut_cache(self_impl);
+}
+
+// bl::Gradient - Internals - Add & Replace Stop
+// =============================================
+
+static BLResult replace_stop(BLGradientCore* self, size_t index, double offset, const BLRgba64& rgba64, const BLRgba* color) noexcept;
+
+// Adds a stop, `color` is null if the color is described by `rgba64`.
+static BLResult add_stop(BLGradientCore* self, double offset, const BLRgba64& rgba64, const BLRgba* color) noexcept {
+  if (BL_UNLIKELY(!(offset >= 0.0 && offset <= 1.0)))
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  BLGradientPrivateImpl* self_impl = get_impl(self);
+  BLGradientStop* stops = self_impl->stops;
+
+  size_t i = 0;
+  size_t n = self_impl->size;
+
+  if (n && offset >= stops[0].offset) {
+    i = bl::binary_search_closest_last(stops, n, GradientStopMatcher(offset));
+
+    // If there are two stops that have the same offset then we would replace the second one. This is supported
+    // and it would make a sharp transition.
+    if (i > 0 && stops[i - 1].offset == offset)
+      return replace_stop(self, i, offset, rgba64, color);
+
+    // Insert a new stop after `i`.
+    i++;
+  }
+
+  // If we are here it means that we are going to insert a stop at `i`. All other cases were handled at this point
+  // so focus on generic insert, which could be just a special case of append operation, but we don't really care.
+  bool is_mutable = is_impl_mutable(self_impl);
+  bool has_storage = !color || (self_impl->stop_flags & kStopFlagColorStorage) != 0;
+
+  if (!is_mutable || !has_storage || n >= self_impl->capacity) {
+    BLGradientCore newO;
+
+    uint32_t stop_flags = color ? uint32_t(kStopFlagsAll) : get_required_stop_flags(self_impl);
+    BLObjectImplSize impl_size = bl_object_expand_impl_size(impl_size_from_capacity(n + 1, stop_flags));
+
+    // Don't lose the capacity that was reserved if the only reason to be here is a missing storage.
+    if (is_mutable)
+      impl_size = bl_max(impl_size, impl_size_from_capacity(self_impl->capacity, stop_flags));
+
+    BL_PROPAGATE(alloc_impl(&newO, impl_size, self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform, stop_flags));
+
+    BLGradientPrivateImpl* new_impl = get_impl(&newO);
+    newO._d.info.set_fields(self->_d.fields());
+
+    copy_impl_stops(new_impl, 0, self_impl, 0, i);
+    set_impl_stop(new_impl, i, offset, rgba64, color);
+    copy_impl_stops(new_impl, i + 1, self_impl, i, n - i);
+
+    new_impl->size = n + 1;
+    return replace_instance(self, &newO);
+  }
+  else {
+    if (color)
+      use_stop_colors(self_impl);
+
+    move_impl_stops(self_impl, i + 1, i, n - i);
+    set_impl_stop(self_impl, i, offset, rgba64, color);
+
+    self_impl->size = n + 1;
+    return invalidate_lut_cache(self_impl);
+  }
+}
+
+// Replaces a stop, `color` is null if the color is described by `rgba64`.
+static BLResult replace_stop(BLGradientCore* self, size_t index, double offset, const BLRgba64& rgba64, const BLRgba* color) noexcept {
+  if (BL_UNLIKELY(index >= get_size(self)))
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  // After this nothing has to be allocated, because adding a stop after another one was removed fits the capacity.
+  BL_PROPAGATE(color ? make_mutable_with_colors(self) : make_mutable(self, false));
+
+  BLGradientPrivateImpl* self_impl = get_impl(self);
+  if (self_impl->stops[index].offset == offset) {
+    set_impl_stop(self_impl, index, offset, rgba64, color);
+    drop_unused_stop_colors(self_impl);
+    return BL_SUCCESS;
+  }
+  else {
+    BL_PROPAGATE(bl_gradient_remove_stop(self, index));
+    return add_stop(self, offset, rgba64, color);
+  }
 }
 
 } // {GradientInternal}
@@ -521,6 +704,7 @@ BL_API_IMPL BLResult bl_gradient_create(BLGradientCore* self, BLGradientType typ
     self->_d.info.set_fields(pack_abcp(type, extend_mode, transform_type));
     init_values(self_impl->values, static_cast<const double*>(values), value_count_table[type]);
     self_impl->size = copy_unsafe_stops(self_impl->stops, stops, n, analysis);
+    self_impl->stop_flags &= ~uint32_t(kStopFlagColorsUsed);
     self_impl->transform.reset(*transform);
 
     return invalidate_lut_cache(self_impl);
@@ -535,18 +719,20 @@ BL_API_IMPL BLResult bl_gradient_shrink(BLGradientCore* self) noexcept {
   BL_ASSERT(self->_d.is_gradient());
 
   BLGradientPrivateImpl* self_impl = get_impl(self);
-  BLObjectImplSize current_size = impl_size_from_capacity(self_impl->capacity);
-  BLObjectImplSize fitting_size = impl_size_from_capacity(self_impl->size);
+  uint32_t stop_flags = get_required_stop_flags(self_impl);
+  BLObjectImplSize current_size = impl_size_from_capacity(self_impl->capacity, self_impl->stop_flags);
+  BLObjectImplSize fitting_size = impl_size_from_capacity(self_impl->size, stop_flags);
 
   if (current_size - fitting_size < BL_OBJECT_IMPL_ALIGNMENT)
     return BL_SUCCESS;
 
   BLGradientCore newO;
-  BL_PROPAGATE(alloc_impl(&newO, fitting_size, self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform));
+  BL_PROPAGATE(alloc_impl(&newO, fitting_size, self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform, stop_flags));
 
   BLGradientPrivateImpl* new_impl = get_impl(&newO);
   newO._d.info.set_fields(self->_d.fields());
-  new_impl->size = copy_stops(new_impl->stops, self_impl->stops, self_impl->size);
+  copy_impl_stops(new_impl, 0, self_impl, 0, self_impl->size);
+  new_impl->size = self_impl->size;
   new_impl->lut32 = copyMaybeNullLUT(self_impl->lut32);
   new_impl->lut64 = copyMaybeNullLUT(self_impl->lut64);
 
@@ -565,12 +751,17 @@ BL_API_IMPL BLResult bl_gradient_reserve(BLGradientCore* self, size_t n) noexcep
 
   BLGradientCore newO;
 
-  BLObjectImplSize impl_size = bl_max(impl_size_from_capacity(n), BLObjectImplSize(kInitialImplSize));
-  BL_PROPAGATE(alloc_impl(&newO, impl_size, self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform));
+  // If the gradient is shared `n` could be less than the number of stops, which must always fit.
+  n = bl_max(n, self_impl->size);
+
+  uint32_t stop_flags = get_required_stop_flags(self_impl);
+  BLObjectImplSize impl_size = bl_max(impl_size_from_capacity(n, stop_flags), BLObjectImplSize(kInitialImplSize));
+  BL_PROPAGATE(alloc_impl(&newO, impl_size, self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform, stop_flags));
 
   BLGradientPrivateImpl* new_impl = get_impl(&newO);
   newO._d.info.set_fields(self->_d.fields());
-  new_impl->size = copy_stops(new_impl->stops, self_impl->stops, self_impl->size);
+  copy_impl_stops(new_impl, 0, self_impl, 0, self_impl->size);
+  new_impl->size = self_impl->size;
   new_impl->lut32 = copyMaybeNullLUT(self_impl->lut32);
   new_impl->lut64 = copyMaybeNullLUT(self_impl->lut64);
 
@@ -706,6 +897,7 @@ BL_API_IMPL BLResult bl_gradient_reset_stops(BLGradientCore* self) noexcept {
   }
   else {
     self_impl->size = 0;
+    self_impl->stop_flags &= ~uint32_t(kStopFlagColorsUsed);
     return invalidate_lut_cache(self_impl);
   }
 }
@@ -737,6 +929,7 @@ BL_API_IMPL BLResult bl_gradient_assign_stops(BLGradientCore* self, const BLGrad
   }
   else {
     self_impl->size = copy_unsafe_stops(self_impl->stops, stops, n, analysis);
+    self_impl->stop_flags &= ~uint32_t(kStopFlagColorsUsed);
     return invalidate_lut_cache(self_impl);
   }
 }
@@ -752,56 +945,19 @@ BL_API_IMPL BLResult bl_gradient_add_stop_rgba64(BLGradientCore* self, double of
   using namespace bl::GradientInternal;
   BL_ASSERT(self->_d.is_gradient());
 
-  if (BL_UNLIKELY(!(offset >= 0.0 && offset <= 1.0)))
+  return add_stop(self, offset, BLRgba64(rgba64), nullptr);
+}
+
+BL_API_IMPL BLResult bl_gradient_add_stop_rgba(BLGradientCore* self, double offset, const BLRgba* rgba) noexcept {
+  using namespace bl::GradientInternal;
+  BL_ASSERT(self->_d.is_gradient());
+
+  if (BL_UNLIKELY(!bl::Math::is_finite(rgba->r, rgba->g, rgba->b, rgba->a)))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
-  BLGradientPrivateImpl* self_impl = get_impl(self);
-  BLGradientStop* stops = self_impl->stops;
-
-  size_t i = 0;
-  size_t n = self_impl->size;
-
-  if (n && offset >= stops[0].offset) {
-    i = bl::binary_search_closest_last(stops, n, GradientStopMatcher(offset));
-
-    // If there are two stops that have the same offset then we would replace the second one. This is supported
-    // and it would make a sharp transition.
-    if (i > 0 && stops[i - 1].offset == offset)
-      return bl_gradient_replace_stop_rgba64(self, i, offset, rgba64);
-
-    // Insert a new stop after `i`.
-    i++;
-  }
-
-  // If we are here it means that we are going to insert a stop at `i`. All other cases were handled at this point
-  // so focus on generic insert, which could be just a special case of append operation, but we don't really care.
-  size_t immutable_msk = bl::IntOps::bool_as_mask<size_t>(!is_impl_mutable(self_impl));
-
-  if ((n | immutable_msk) >= self_impl->capacity) {
-    BLGradientCore newO;
-
-    BLObjectImplSize impl_size = bl_object_expand_impl_size(impl_size_from_capacity(n + 1));
-    BL_PROPAGATE(alloc_impl(&newO, impl_size, self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform));
-
-    BLGradientPrivateImpl* new_impl = get_impl(&newO);
-    newO._d.info.set_fields(self->_d.fields());
-
-    BLGradientStop* new_stops = new_impl->stops;
-    copy_stops(new_stops, stops, i);
-
-    new_stops[i].reset(offset, BLRgba64(rgba64));
-    copy_stops(new_stops + i + 1, stops + i, n - i);
-
-    new_impl->size = n + 1;
-    return replace_instance(self, &newO);
-  }
-  else {
-    move_stops(stops + i + 1, stops + i, n - i);
-    stops[i].reset(offset, BLRgba64(rgba64));
-
-    self_impl->size = n + 1;
-    return invalidate_lut_cache(self_impl);
-  }
+  BLRgba color = normalize_color(*rgba);
+  BLRgba64 rgba64 = color.to_rgba64();
+  return add_stop(self, offset, rgba64, is_float_color(color, rgba64) ? &color : nullptr);
 }
 
 BL_API_IMPL BLResult bl_gradient_remove_stop(BLGradientCore* self, size_t index) noexcept {
@@ -858,7 +1014,6 @@ BL_API_IMPL BLResult bl_gradient_remove_stops_by_index(BLGradientCore* self, siz
     return BL_SUCCESS;
 
   BLGradientPrivateImpl* self_impl = get_impl(self);
-  BLGradientStop* stops = self_impl->stops;
 
   size_t removed_count = end - index;
   size_t shifted_count = size - end;
@@ -866,21 +1021,23 @@ BL_API_IMPL BLResult bl_gradient_remove_stops_by_index(BLGradientCore* self, siz
 
   if (!is_impl_mutable(self_impl)) {
     BLGradientCore newO;
-    BL_PROPAGATE(alloc_impl(&newO, impl_size_from_capacity(after_count), self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform));
+    uint32_t stop_flags = get_required_stop_flags(self_impl);
+    BL_PROPAGATE(alloc_impl(&newO, impl_size_from_capacity(after_count, stop_flags), self_impl->values, BL_GRADIENT_VALUE_MAX_VALUE + 1u, &self_impl->transform, stop_flags));
 
     BLGradientPrivateImpl* new_impl = get_impl(&newO);
     newO._d.info.set_fields(self->_d.fields());
 
-    BLGradientStop* new_stops = new_impl->stops;
-    copy_stops(new_stops, stops, index);
-    copy_stops(new_stops + index, stops + end, shifted_count);
+    copy_impl_stops(new_impl, 0, self_impl, 0, index);
+    copy_impl_stops(new_impl, index, self_impl, end, shifted_count);
 
     new_impl->size = after_count;
+    drop_unused_stop_colors(new_impl);
     return replace_instance(self, &newO);
   }
   else {
-    move_stops(stops + index, stops + end, shifted_count);
+    move_impl_stops(self_impl, index, end, shifted_count);
     self_impl->size = after_count;
+    drop_unused_stop_colors(self_impl);
     return invalidate_lut_cache(self_impl);
   }
 }
@@ -921,22 +1078,34 @@ BL_API_IMPL BLResult bl_gradient_replace_stop_rgba64(BLGradientCore* self, size_
   using namespace bl::GradientInternal;
   BL_ASSERT(self->_d.is_gradient());
 
-  if (BL_UNLIKELY(index >= get_size(self)))
+  return replace_stop(self, index, offset, BLRgba64(rgba64), nullptr);
+}
+
+BL_API_IMPL BLResult bl_gradient_replace_stop_rgba(BLGradientCore* self, size_t index, double offset, const BLRgba* rgba) noexcept {
+  using namespace bl::GradientInternal;
+  BL_ASSERT(self->_d.is_gradient());
+
+  if (BL_UNLIKELY(!(offset >= 0.0 && offset <= 1.0) || !bl::Math::is_finite(rgba->r, rgba->g, rgba->b, rgba->a)))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
-  BL_PROPAGATE(make_mutable(self, false));
+  BLRgba color = normalize_color(*rgba);
+  BLRgba64 rgba64 = color.to_rgba64();
+  return replace_stop(self, index, offset, rgba64, is_float_color(color, rgba64) ? &color : nullptr);
+}
 
-  BLGradientPrivateImpl* self_impl = get_impl(self);
-  BLGradientStop* stops = self_impl->stops;
+BL_API_IMPL BLResult bl_gradient_get_stop_rgba(const BLGradientCore* self, size_t index, BLRgba* rgba_out) noexcept {
+  using namespace bl::GradientInternal;
+  BL_ASSERT(self->_d.is_gradient());
 
-  if (stops[index].offset == offset) {
-    stops[index].rgba.value = rgba64;
-    return BL_SUCCESS;
+  const BLGradientPrivateImpl* self_impl = get_impl(self);
+  if (BL_UNLIKELY(index >= self_impl->size)) {
+    rgba_out->reset();
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
   }
-  else {
-    BL_PROPAGATE(bl_gradient_remove_stop(self, index));
-    return bl_gradient_add_stop_rgba64(self, offset, rgba64);
-  }
+
+  const BLRgba* colors = get_stop_colors(self_impl);
+  *rgba_out = colors ? colors[index] : rgba_from_rgba64(self_impl->stops[index].rgba);
+  return BL_SUCCESS;
 }
 
 BL_API_IMPL size_t bl_gradient_index_of_stop(const BLGradientCore* self, double offset) noexcept {
@@ -1017,7 +1186,17 @@ BL_API_IMPL bool bl_gradient_equals(const BLGradientCore* a, const BLGradientCor
 
   size_t size = a_impl->size;
   unsigned eq = unsigned(a_impl->transform == b_impl->transform) & unsigned(size == b_impl->size);
-  return eq && memcmp(a_impl->stops, b_impl->stops, size * sizeof(BLGradientStop)) == 0;
+  if (!eq || memcmp(a_impl->stops, b_impl->stops, size * sizeof(BLGradientStop)) != 0)
+    return false;
+
+  // Floating point colors are only used if there is a stop that needs them, so if only one gradient uses them the
+  // gradients are different. Colors are normalized, thus the same colors always have the same representation.
+  const BLRgba* a_colors = get_stop_colors(a_impl);
+  const BLRgba* b_colors = get_stop_colors(b_impl);
+
+  if (!a_colors || !b_colors)
+    return a_colors == b_colors;
+  return memcmp(a_colors, b_colors, size * sizeof(BLRgba)) == 0;
 }
 
 // bl::Gradient - Runtime Registration

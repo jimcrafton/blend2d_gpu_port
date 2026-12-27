@@ -141,6 +141,8 @@ struct BLGradientPrivateImpl : public BLGradientImpl {
   };
   //! Information regarding gradient stops.
   BLGradientInfo info32;
+  //! Describes floating point colors of gradient stops, see \ref bl::GradientInternal::StopFlags.
+  uint32_t stop_flags;
 };
 
 //! \}
@@ -148,15 +150,54 @@ struct BLGradientPrivateImpl : public BLGradientImpl {
 namespace bl {
 namespace GradientInternal {
 
+//! \name BLGradient - Internals - Constants
+//! \{
+
+//! Flags that describe floating point colors of gradient stops.
+//!
+//! Colors that cannot be represented by \ref BLRgba64 exactly are stored in a `BLRgba[capacity]` array that follows the
+//! `BLGradientStop[capacity]` array. If it's used it contains colors of all stops, and `BLGradientStop::rgba` is always
+//! a color that is clamped to [0, 1] and rounded to 16 bits.
+enum StopFlags : uint32_t {
+  kStopFlagNone = 0x0u,
+  //! The impl has a storage for floating point colors.
+  kStopFlagColorStorage = 0x1u,
+  //! Floating point colors are used, which means that there is at least one stop that needs them.
+  kStopFlagColorsUsed = 0x2u,
+
+  kStopFlagsAll = kStopFlagColorStorage | kStopFlagColorsUsed
+};
+
+//! \}
+
 //! \name BLGradient - Internals - Common Functionality (Container)
 //! \{
 
-static BL_INLINE_CONSTEXPR BLObjectImplSize impl_size_from_capacity(size_t n) noexcept {
-  return BLObjectImplSize(sizeof(BLGradientPrivateImpl) + n * sizeof(BLGradientStop));
+static BL_INLINE_CONSTEXPR size_t stop_size_from_flags(uint32_t stop_flags) noexcept {
+  return sizeof(BLGradientStop) + ((stop_flags & kStopFlagColorStorage) ? sizeof(BLRgba) : size_t(0));
 }
 
-static BL_INLINE_CONSTEXPR size_t capacity_from_impl_size(BLObjectImplSize impl_size) noexcept {
-  return (impl_size.value() - sizeof(BLGradientPrivateImpl)) / sizeof(BLGradientStop);
+static BL_INLINE_CONSTEXPR BLObjectImplSize impl_size_from_capacity(size_t n, uint32_t stop_flags = kStopFlagNone) noexcept {
+  return BLObjectImplSize(sizeof(BLGradientPrivateImpl) + n * stop_size_from_flags(stop_flags));
+}
+
+static BL_INLINE_CONSTEXPR size_t capacity_from_impl_size(BLObjectImplSize impl_size, uint32_t stop_flags = kStopFlagNone) noexcept {
+  return (impl_size.value() - sizeof(BLGradientPrivateImpl)) / stop_size_from_flags(stop_flags);
+}
+
+//! \}
+
+//! \name BLGradient - Internals - Floating Point Colors
+//! \{
+
+//! Returns the storage of floating point colors, only valid if the impl has \ref kStopFlagColorStorage flag.
+static BL_INLINE_NODEBUG BLRgba* stop_color_storage(const BLGradientPrivateImpl* impl) noexcept {
+  return reinterpret_cast<BLRgba*>(impl->stops + impl->capacity);
+}
+
+//! Returns floating point colors of all stops or null if all colors are described by \ref BLGradientStop.
+static BL_INLINE_NODEBUG const BLRgba* get_stop_colors(const BLGradientPrivateImpl* impl) noexcept {
+  return (impl->stop_flags & kStopFlagColorsUsed) ? stop_color_storage(impl) : nullptr;
 }
 
 //! \}

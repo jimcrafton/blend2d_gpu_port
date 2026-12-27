@@ -560,13 +560,33 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (67 of 68 units). newui suites not re-run.
   * **Left in F8:** scaled images (still 5.1x of the 8-bit JIT), AVX2 pipelines selected at runtime, HDR gradient stops, half-float export, float scaler, float to 8-bit drawing.
 
-* **Bug fix B2 - gradient stops lost - written and tested 2026-12-26, waiting for the engineer's confirmation.** Found while preparing F8-B, which depends on it.
+* **Bug fix B2 - gradient stops lost - DONE 2026-12-26 (confirmed by the engineer).** Found while preparing F8-B, which depends on it.
   * **Removing stops from a shared gradient removed all of them:** `bl_gradient_remove_stops_by_index()` never set the size of the new copy. It affected every function that removes stops. The other owners of the data were not affected.
   * **The last stop was dropped** if `assign_stops()`, `create()` or a constructor got stops that are not sorted, or more than two stops at one offset: the loop in `copy_unsafe_stops()` ended at `n - 1`. Such gradients now render with the missing stop, on all contexts.
   * **Fix:** two lines in `core/gradient.cpp`. Upstream code (Blend2D 0.21.2), so consider reporting it there.
   * **Tests:** new units `gradient_assign_stops` (all arrays of up to 5 stops at 4 offsets) and `gradient_remove_stops` (all ranges, shared and not shared). Each fix is caught when reverted; ASAN/UBSAN reported nothing.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (69 of 70 units). ThreadSanitizer and newui suites not run.
   * **Found, not fixed:** `bl_gradient_equals()` ignores the values of the gradient (points, radii, angle), so two different gradients can compare equal.
+
+* **Task F8-B - HDR gradient stops - DONE 2026-12-26 (confirmed by the engineer).**
+  * **API:** `bl_gradient_add_stop_rgba()`, `bl_gradient_replace_stop_rgba()`, `bl_gradient_get_stop_rgba()`; in C++ `add_stop()` and `replace_stop()` accept `BLRgba`, and `stop_rgba_at(i)` reads any stop as `BLRgba`. RGB is not clamped, alpha is clamped to 0..1, NaN / infinity / a bad offset return `BL_ERROR_INVALID_VALUE` and leave the gradient unchanged.
+  * **Storage:** a `BLRgba` array behind the stops in the same memory block, only used while at least one stop has a color that 16 bits cannot represent exactly (`stop_flags` in `BLGradientPrivateImpl`, which fills former padding on 64-bit targets). `BLGradientStop`, `BLGradientImpl` and the capacity of other gradients don't change. All edits go through shared helpers that handle both arrays. Equality also compares the float colors.
+  * **`stops()`, `stop_at()` and `stops_view()`** return colors clamped to 0..1 and rounded to 16 bits, and 8-bit and D3D12 contexts draw these. `create()`, `assign_stops()` and `reset_stops()` replace all stops, so they drop float colors.
+  * **Rendering:** float targets read the float colors when a new segment starts; still interpolated unpremultiplied in double precision, then premultiplied. A gradient is only opaque if all its float alphas are exactly 1.
+  * **Precision:** linear, radial and conic gradients with stops such as (4, 0.5, -0.2, 1) are within 1.1e-7 of a double precision reference (relative above 1; the limit is 1e-5).
+  * **Tests:** new unit `gradient_float_stops` (2000 random sequences of 40 edits compared with a simple model, on gradients that are shared and not shared, plus invalid input, getters and equality). `bl_test_context_float` (538637 checks with JIT, 537701 without) uses float stops in the precision, coverage, operator and thread (0, 1, 2, 4, 8) tests. All 13 deliberate defects were caught. ASAN/UBSAN and ThreadSanitizer reported nothing.
+  * **Gradients without float stops are bit-identical to before:** 8-bit (GCC no-JIT) and float (MSVC and GCC) hashes did not change. On D3D12 a gradient with HDR stops matches its clamped version in 18 of 18 scenes (scratch program, not in the repo).
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (70 of 71 units). newui suites and benchmarks not run.
+  * **Found, not fixed (upstream code):**
+    * `reserve(n)` on a gradient that is shared writes past the end of the new memory block if `n` is less than the number of stops (heap corruption, confirmed by AddressSanitizer). Fixed by B3.
+    * `replace_stop()` with a 32-bit or 64-bit color and an invalid offset returns an error, but the stop is already removed.
+    * A default constructed gradient is not equal to a gradient whose stops were all removed.
+
+* **Bug fix B3 - gradient reserve() corrupts memory - written and tested 2026-12-26, waiting for the engineer's confirmation.**
+  * **Bug:** if a gradient shares its data with a copy, `bl_gradient_reserve()` allocates a new block for `n` stops, but it copied all stops even if there are more than `n` of them.
+  * **Fix:** `n = bl_max(n, self_impl->size)`, as arrays, strings and paths already do. Upstream code (Blend2D 0.21.2), so consider reporting it there.
+  * **Tests:** new unit `gradient_reserve` (0 to 40 stops, all `n` up to 5 more, shared and not shared, 16-bit and float colors); `gradient_float_stops` now also reserves less than the number of stops. Both fail without the fix; ASAN/UBSAN reported nothing on the gradient units with it.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (71 of 72 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

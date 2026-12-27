@@ -277,6 +277,13 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
   repeat it after each speed change. Blend modes and scaled images were the slowest compared with 8-bit.
   * Done first (F8-A): operators, gradients and image fetchers process whole pixels in SSE2 registers (`f32simd_p.h`,
     with a portable version for other targets), without changing the output.
+* HDR gradient stops (F8-B): `add_stop()` and `replace_stop()` accept `BLRgba`, `stop_rgba_at()` reads it back.
+  * RGB is not clamped, alpha is clamped to 0..1, NaN and infinity are refused and leave the gradient unchanged (D3).
+  * `BLGradientStop` keeps its layout. Colors that 16 bits cannot represent exactly are stored in a `BLRgba` array behind
+    the stops, in the same memory block. It is only used while at least one stop needs it, so other gradients render
+    exactly as before.
+  * `stops()`, `stop_at()` and `stops_view()` return colors clamped to 0..1 and rounded to 16 bits. 8-bit and D3D12
+    contexts draw these. Copying stops through these functions, or with `assign_stops()`, loses the HDR values.
   * Possible next steps: AVX2 pipelines selected at runtime, and a NEON version of `f32simd_p.h`. **JIT is not ruled out
     later**, since the runtime is chosen per context and signatures stay the same.
 

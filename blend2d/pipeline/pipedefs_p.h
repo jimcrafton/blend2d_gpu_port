@@ -1166,6 +1166,8 @@ struct alignas(16) FetchData {
         struct { double offset, repeat; };
       };
 
+      //! Floating point colors of gradient stops, owned by the gradient, null if colors are stored in gradient stops.
+      const BLRgba* stop_colors;
       //! Extend mode - PAD, REPEAT, or REFLECT.
       uint32_t extend_mode;
     };
@@ -1264,14 +1266,16 @@ Signature init_gradient(
 
 //! Initializes a gradient that is used by a floating point target.
 //!
-//! \note `stops` are not copied, the caller must keep them alive. Only `kGradientLinearNNPad`, `kGradientRadialNNPad`,
-//! and `kGradientConicNN` fetch types are used, all of them support all extend modes.
+//! If `stop_colors` is not null it contains `stop_count` colors that are used instead of colors stored in `stops`.
+//!
+//! \note Neither `stops` nor `stop_colors` are copied, the caller must keep them alive. Only `kGradientLinearNNPad`,
+//! `kGradientRadialNNPad`, and `kGradientConicNN` fetch types are used, all of them support all extend modes.
 Signature init_gradient_f32(
   FetchData::Gradient& fetch_data,
   BLGradientType gradient_type,
   BLExtendMode extend_mode,
   const void* values,
-  const BLGradientStop* stops, size_t stop_count,
+  const BLGradientStop* stops, const BLRgba* stop_colors, size_t stop_count,
   const BLMatrix2D& transform) noexcept;
 
 } // {FetchUtils}

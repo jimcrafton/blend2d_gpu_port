@@ -233,6 +233,8 @@ static constexpr double kGradientEpsilon = 1e-10;
 //! Calculates colors of a gradient from its stops.
 struct GradientInterpolator {
   const BLGradientStop* stops;
+  //! Floating point colors of all stops, null if colors stored in `stops` should be used.
+  const BLRgba* colors;
   size_t size;
 
   //! Range of offsets of the current segment, which is only a cache - it has no effect on the output.
@@ -243,15 +245,26 @@ struct GradientInterpolator {
 
   BL_INLINE GradientInterpolator(const FetchData::Gradient* d) noexcept
     : stops(d->stops.data),
+      colors(d->f32.stop_colors),
       size(d->stops.size),
       start(0.0),
       end(0.0) {}
 
-  static BL_INLINE void unpack(double out[4], const BLRgba64& c) noexcept {
-    out[0] = double(int(c.r())) / 65535.0;
-    out[1] = double(int(c.g())) / 65535.0;
-    out[2] = double(int(c.b())) / 65535.0;
-    out[3] = double(int(c.a())) / 65535.0;
+  BL_INLINE void unpack(double out[4], size_t index) const noexcept {
+    if (colors) {
+      const BLRgba& c = colors[index];
+      out[0] = double(c.r);
+      out[1] = double(c.g);
+      out[2] = double(c.b);
+      out[3] = double(c.a);
+    }
+    else {
+      const BLRgba64& c = stops[index].rgba;
+      out[0] = double(int(c.r())) / 65535.0;
+      out[1] = double(int(c.g())) / 65535.0;
+      out[2] = double(int(c.b())) / 65535.0;
+      out[3] = double(int(c.a())) / 65535.0;
+    }
   }
 
   BL_NOINLINE void find_segment(double t) noexcept {
@@ -273,8 +286,8 @@ struct GradientInterpolator {
     // There is a single color before the first stop and after the last stop.
     start = i > 0u ? stops[i - 1u].offset : -Math::inf<double>();
     end = i < size ? stops[i].offset : Math::inf<double>();
-    unpack(c0, stops[i > 0u ? i - 1u : i].rgba);
-    unpack(cd, stops[i < size ? i : i - 1u].rgba);
+    unpack(c0, i > 0u ? i - 1u : i);
+    unpack(cd, i < size ? i : i - 1u);
 
     for (size_t j = 0; j < 4; j++)
       cd[j] -= c0[j];
