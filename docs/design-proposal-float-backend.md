@@ -284,6 +284,10 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
   repeat it after each speed change. Blend modes and scaled images were the slowest compared with 8-bit.
   * Done first (F8-A): operators, gradients and image fetchers process whole pixels in SSE2 registers (`f32simd_p.h`,
     with a portable version for other targets), without changing the output.
+  * Scaled images (F8-D): a fast path for pixels inside of the image, and the period of repeated and reflected patterns
+    is remembered instead of being calculated for each pixel. The output did not change. Interpolating in single
+    precision would be about 1.7x faster again, but it changes the output (up to 1.8e-7 for colors in 0..1, up to 0.002
+    for a dark pixel next to one that has a value of 10000), so it was not done.
 * HDR gradient stops (F8-B): `add_stop()` and `replace_stop()` accept `BLRgba`, `stop_rgba_at()` reads it back.
   * RGB is not clamped, alpha is clamped to 0..1, NaN and infinity are refused and leave the gradient unchanged (D3).
   * `BLGradientStop` keeps its layout. Colors that 16 bits cannot represent exactly are stored in a `BLRgba` array behind

@@ -25,7 +25,8 @@ Ratios are frame times, averaged over the 19 workloads (geometric mean). Above 1
 * **Solid rectangles and image copies are much slower than with JIT** (up to 26x), but these frames are short: 0.7 ms
   for 1000 rectangles. Without JIT, 8-bit is slow there as well.
 * **Blend modes are the weakest point:** `blend-layers` takes 17.3 ms, 9 times the 8-bit JIT time. Scaled images
-  (`icons-scaled`, 5.6x) come next. These two are the first candidates for speed work in F8; section 6 has the results.
+  (`icons-scaled`, 5.6x) come next. These two are the first candidates for speed work in F8; sections 6 and
+  7 have the results (scaled images: 2.8x).
 * **Threads help float:** with 8 threads `ui-frame` drops from 3.1 to 0.9 ms and `blend-layers` from 17.3 to 4.2 ms.
 * The D3D12 context is the fastest on large or complex frames, but it only renders 8 bits per component, so it is not a
   replacement if float precision or colors above 1 are needed.
@@ -210,7 +211,41 @@ Time per pixel in ns (large fills, MSVC, one thread, best of several runs, proto
 
 Raw data: `docs/bench/float-backend-f8a-csv.zip`.
 
-## 7. When to repeat it
+## 7. After F8-D (scaled images)
+
+Measured 2026-12-27. F8-D only changes how transformed images are fetched; the output is bit-identical to F8-A.
+
+`icons-scaled` (400 images, 32x32 to 24x24), float frame times in ms, median of 4 runs, old and new alternating:
+
+| | Before | After | Speedup | Before / JIT | After / JIT |
+| :-- | --: | --: | --: | --: | --: |
+| Default settings | 7.83 | 4.15 | 1.9x | 5.6x | 2.8x |
+| Tolerance 0.01 | 8.53 | 3.94 | 2.2x | 5.9x | 2.8x |
+| 8 threads | 1.66 | 0.85 | 2.0x | 3.2x | 1.7x |
+
+Time per pixel in ns (MSVC, one thread, best of several runs):
+
+| | Before | After | Speedup | 8-bit JIT |
+| :-- | --: | --: | --: | --: |
+| Icons 32 to 24, `PRGB32` | 22.7 | 8.5 | 2.7x | 3.5 |
+| Icons 32 to 24, `PRGB128F` | 16.6 | 7.9 | 2.1x | - |
+| Icons 32 to 24, nearest, `PRGB32` | 7.7 | 2.4 | 3.2x | 1.3 |
+| Large image, 2x up, `PRGB32` | 13.7 | 7.9 | 1.7x | 3.1 |
+| Rotated, `PRGB32` | 16.5 | 10.8 | 1.5x | 3.1 |
+| Repeated, 1.7x, `PRGB32` | 22.6 | 8.5 | 2.7x | 3.1 |
+
+* **Why icons were so slow:** images are drawn with the REFLECT extend mode. Every pixel after the first period (2x the
+  size of the image, counted from the origin of the target) needed a division, so only images close to the origin were
+  fast. The period is now remembered from pixel to pixel.
+* **Other workloads don't change, even if a run shows a difference of 15%.** In this session `icons-32`, `panels-256` and
+  `rects-fractional` were repeatedly about 15% slower with the new build, although their machine code is the same. The
+  cause is the position of functions in the executable: linking the same objects with different `/FUNCTIONPADMIN` values
+  changes these workloads by up to about 50%, old and new alike, and with three of six values both were equally fast. So
+  differences of this size between two builds don't prove anything on their own.
+
+Raw data of the first table: `docs/bench/float-backend-f8d-csv.zip`.
+
+## 8. When to repeat it
 
 Repeat the three commands of section 2 on the same machine after each change that is meant to make the float backend
 faster, or that touches its pipelines, and add a section with the results.

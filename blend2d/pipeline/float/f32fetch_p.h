@@ -67,24 +67,65 @@ struct PatternAxis {
   int64_t size;
   //! Size of a repeated tile (doubled if reflected), zero if the extend mode is PAD.
   int64_t period;
+  //! Index of the last pixel.
+  double last;
+  //! Start of the period that contained the last position, always zero if the extend mode is PAD.
+  double offset;
+
+  //! Two adjacent pixels and a weight of the second one.
+  struct Pair {
+    intptr_t i0;
+    intptr_t i1;
+    double weight;
+  };
 
   BL_INLINE PatternAxis(int size, uint32_t extend_mode) noexcept
     : size(size),
-      period(extend_mode == BL_EXTEND_MODE_PAD ? 0 : extend_mode == BL_EXTEND_MODE_REPEAT ? int64_t(size) : int64_t(size) * 2) {}
+      period(extend_mode == BL_EXTEND_MODE_PAD ? 0 : extend_mode == BL_EXTEND_MODE_REPEAT ? int64_t(size) : int64_t(size) * 2),
+      last(double(size - 1)),
+      offset(0.0) {}
 
   //! Moves `v` close to the image so it can be converted to an integer.
-  BL_INLINE double normalize(double v) const noexcept {
+  //!
+  //! The next position is most likely in the same period, so the period is remembered to avoid a division. Positions
+  //! close to the end of the period are always calculated, so the result never depends on the remembered period.
+  BL_INLINE double normalize(double v) noexcept {
     if (!period) {
       // All pixels outside of the image are the same, so the distance is not important (this also handles NaNs).
       return v > -1.0 ? bl_min(v, double(size)) : -1.0;
     }
 
     double p = double(period);
-    if (v >= 0.0 && v < p)
-      return v;
+    double n = v - offset;
+    if (n >= 0.0 && n < p - 1.0)
+      return n;
 
-    v -= double(floor_to_int64(v / p)) * p;
-    return v >= 0.0 && v < p ? v : 0.0;
+    offset = double(floor_to_int64(v / p)) * p;
+    n = v - offset;
+    return n >= 0.0 && n < p ? n : 0.0;
+  }
+
+  //! Returns an index of a pixel at position `v`, which can be arbitrary.
+  BL_INLINE intptr_t nearest(double v) noexcept {
+    // Most pixels are inside of the image, so avoid everything that is only required by extend modes.
+    double n = v - offset;
+    if (BL_LIKELY(n >= 0.0 && n < last))
+      return intptr_t(int32_t(n));
+
+    return index(floor_to_int64(normalize(v)));
+  }
+
+  //! Returns two pixels to interpolate at position `v`, which can be arbitrary.
+  BL_INLINE Pair pair(double v) noexcept {
+    double n = v - offset;
+    if (BL_LIKELY(n >= 0.0 && n < last)) {
+      int32_t i = int32_t(n);
+      return Pair{intptr_t(i), intptr_t(i) + 1, n - double(i)};
+    }
+
+    n = normalize(v);
+    int64_t i = floor_to_int64(n);
+    return Pair{index(i), index(i + 1), n - double(i)};
   }
 
   //! Returns an index of a pixel at `i`, which must be a normalized position or the position that follows it.
@@ -161,23 +202,76 @@ static void BL_CDECL fetch_pattern_nearest(const ContextData* ctx_data, const vo
   PatternAxis axis_x(d->src.size.w, d->f32.extend_x);
   PatternAxis axis_y(d->src.size.h, d->f32.extend_y);
 
+  const uint8_t* pixel_data = d->src.pixel_data;
+  intptr_t stride = d->src.stride;
+
+  double xx = d->f32.xx;
+  double xy = d->f32.xy;
   double tx = double(y) * d->f32.yx + d->f32.tx;
   double ty = double(y) * d->f32.yy + d->f32.ty;
 
+  if (xy == 0.0) {
+    // All pixels are fetched from the same line if the pattern is only scaled and translated.
+    const uint8_t* line = pixel_data + axis_y.nearest(ty) * stride;
+    for (size_t i = 0; i < n; i++)
+      store_f32x4(out + i, Source::load(line + axis_x.nearest(double(x + int(i)) * xx + tx) * intptr_t(Source::kBPP)));
+    return;
+  }
+
   for (size_t i = 0; i < n; i++) {
     double fx = double(x + int(i));
-    int64_t ix = PatternAxis::floor_to_int64(axis_x.normalize(fx * d->f32.xx + tx));
-    int64_t iy = PatternAxis::floor_to_int64(axis_y.normalize(fx * d->f32.xy + ty));
-
-    store_f32x4(out + i, Source::load(d->src.pixel_data + axis_y.index(iy) * d->src.stride + axis_x.index(ix) * intptr_t(Source::kBPP)));
+    const uint8_t* line = pixel_data + axis_y.nearest(fx * xy + ty) * stride;
+    store_f32x4(out + i, Source::load(line + axis_x.nearest(fx * xx + tx) * intptr_t(Source::kBPP)));
   }
 }
 
 //! Interpolates in double precision, which means that interpolating pixels that are the same doesn't change them.
 //!
-//! \note Zero weight must be handled explicitly as the pixel that is not used doesn't have to be finite.
-static BL_INLINE F64x2 lerp_f64x2(const F64x2& a, const F64x2& b, const F64x2& t) noexcept {
-  return select(cmp_eq(t, splat_f64(0.0)), a, a * (splat_f64(1.0) - t) + b * t);
+//! \note If pixels don't have to be finite (`kFinite` is false), zero weight must be handled explicitly as the pixel
+//! that is not used could be infinite or NaN.
+template<bool kFinite>
+struct LerpF64x2 {
+  F64x2 t;
+  F64x2 inv_t;
+  M64x2 is_zero;
+
+  BL_INLINE explicit LerpF64x2(double weight) noexcept
+    : t(splat_f64(weight)),
+      inv_t(splat_f64(1.0) - t),
+      is_zero(cmp_eq(t, splat_f64(0.0))) {}
+
+  BL_INLINE F64x2 operator()(const F64x2& a, const F64x2& b) const noexcept {
+    F64x2 result = a * inv_t + b * t;
+    if constexpr (kFinite)
+      return result;
+    else
+      return select(is_zero, a, result);
+  }
+};
+
+//! Interpolates two pixels of `line0` and two pixels of `line1`.
+template<FormatExt kFormat>
+static BL_INLINE void fetch_pixel_bilinear(F32Pixel* out, const uint8_t* line0, const uint8_t* line1, const PatternAxis::Pair& px, double y_weight) noexcept {
+  using Source = SourcePixel<kFormat>;
+  using Lerp = LerpF64x2<kFormat != FormatExt::kPRGB128F>;
+
+  Lerp lerp_x(px.weight);
+  Lerp lerp_y(y_weight);
+
+  intptr_t x0 = px.i0 * intptr_t(Source::kBPP);
+  intptr_t x1 = px.i1 * intptr_t(Source::kBPP);
+
+  F32x4 a = Source::load(line0 + x0);
+  F32x4 b = Source::load(line0 + x1);
+  F32x4 c = Source::load(line1 + x0);
+  F32x4 d = Source::load(line1 + x1);
+
+  F64x2 rg0 = lerp_x(cvt_lo_f64x2(a), cvt_lo_f64x2(b));
+  F64x2 ba0 = lerp_x(cvt_hi_f64x2(a), cvt_hi_f64x2(b));
+  F64x2 rg1 = lerp_x(cvt_lo_f64x2(c), cvt_lo_f64x2(d));
+  F64x2 ba1 = lerp_x(cvt_hi_f64x2(c), cvt_hi_f64x2(d));
+
+  store_f64x2_as_f32x4(out, lerp_y(rg0, rg1), lerp_y(ba0, ba1));
 }
 
 //! Fetches pixels of a transformed pattern with bilinear interpolation.
@@ -185,44 +279,36 @@ template<FormatExt kFormat>
 static void BL_CDECL fetch_pattern_bilinear(const ContextData* ctx_data, const void* fetch_data, void* dst, int x, int y, size_t n) noexcept {
   bl_unused(ctx_data);
 
-  using Source = SourcePixel<kFormat>;
   const FetchData::Pattern* d = static_cast<const FetchData::Pattern*>(fetch_data);
   F32Pixel* out = static_cast<F32Pixel*>(dst);
 
   PatternAxis axis_x(d->src.size.w, d->f32.extend_x);
   PatternAxis axis_y(d->src.size.h, d->f32.extend_y);
 
+  const uint8_t* pixel_data = d->src.pixel_data;
+  intptr_t stride = d->src.stride;
+
+  double xx = d->f32.xx;
+  double xy = d->f32.xy;
   double tx = double(y) * d->f32.yx + d->f32.tx;
   double ty = double(y) * d->f32.yy + d->f32.ty;
 
+  if (xy == 0.0) {
+    // All pixels are fetched from the same two lines if the pattern is only scaled and translated.
+    PatternAxis::Pair py = axis_y.pair(ty);
+    const uint8_t* line0 = pixel_data + py.i0 * stride;
+    const uint8_t* line1 = pixel_data + py.i1 * stride;
+
+    for (size_t i = 0; i < n; i++)
+      fetch_pixel_bilinear<kFormat>(out + i, line0, line1, axis_x.pair(double(x + int(i)) * xx + tx), py.weight);
+    return;
+  }
+
   for (size_t i = 0; i < n; i++) {
     double fx = double(x + int(i));
-    double px = axis_x.normalize(fx * d->f32.xx + tx);
-    double py = axis_y.normalize(fx * d->f32.xy + ty);
-
-    int64_t ix = PatternAxis::floor_to_int64(px);
-    int64_t iy = PatternAxis::floor_to_int64(py);
-
-    F64x2 wx = splat_f64(px - double(ix));
-    F64x2 wy = splat_f64(py - double(iy));
-
-    const uint8_t* line0 = d->src.pixel_data + axis_y.index(iy) * d->src.stride;
-    const uint8_t* line1 = d->src.pixel_data + axis_y.index(iy + 1) * d->src.stride;
-
-    intptr_t x0 = axis_x.index(ix) * intptr_t(Source::kBPP);
-    intptr_t x1 = axis_x.index(ix + 1) * intptr_t(Source::kBPP);
-
-    F32x4 a = Source::load(line0 + x0);
-    F32x4 b = Source::load(line0 + x1);
-    F32x4 c = Source::load(line1 + x0);
-    F32x4 e = Source::load(line1 + x1);
-
-    F64x2 rg0 = lerp_f64x2(cvt_lo_f64x2(a), cvt_lo_f64x2(b), wx);
-    F64x2 ba0 = lerp_f64x2(cvt_hi_f64x2(a), cvt_hi_f64x2(b), wx);
-    F64x2 rg1 = lerp_f64x2(cvt_lo_f64x2(c), cvt_lo_f64x2(e), wx);
-    F64x2 ba1 = lerp_f64x2(cvt_hi_f64x2(c), cvt_hi_f64x2(e), wx);
-
-    store_f64x2_as_f32x4(out + i, lerp_f64x2(rg0, rg1, wy), lerp_f64x2(ba0, ba1, wy));
+    PatternAxis::Pair px = axis_x.pair(fx * xx + tx);
+    PatternAxis::Pair py = axis_y.pair(fx * xy + ty);
+    fetch_pixel_bilinear<kFormat>(out + i, pixel_data + py.i0 * stride, pixel_data + py.i1 * stride, px, py.weight);
   }
 }
 

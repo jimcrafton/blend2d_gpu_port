@@ -597,13 +597,21 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Existing bug found (fixed by B4):** calling `BLImage::create_from_data()` again on an external image with different access (read-write, then read-only) leaks 96 bytes and never calls the destroy function of the new data. `init_ref_count_to_base()` in `core/object_p.h` changes the immutable flag, but not the reference count. The `image` unit does this, so LeakSanitizer reports it, also without F8-C.
   * **Not run:** ThreadSanitizer, newui suites, rendering benchmarks, clang-cl and ARM builds.
 
-* **Bug fix B4 - create_from_data() with different access - written and tested 2026-12-26, waiting for the engineer's confirmation.**
+* **Bug fix B4 - create_from_data() with different access - DONE 2026-12-27 (confirmed by the engineer).**
   * **Bug:** `BLImage::create_from_data()` reuses the image data block if the image already uses external data that isn't shared. `init_ref_count_to_base()` then changed the immutable flag, but not the reference count (1 if writable, 3 if read-only). If the access differed from the previous call, the block leaked and the destroy function of the new data was never called. Also:
     * Read-write, then read-only: the image was still writable, so drawing could write to read-only data.
     * Read-only, then read-write: the image looked shared, so writes went to a copy and never reached the buffer of the caller.
   * **Fix:** one line in `core/object_p.h` sets the reference count too. `create_from_data()` is the only caller. Upstream code, so consider reporting it there.
   * **Tests:** the `image` unit checks all four combinations of access, with and without a temporary second reference. It fails without the fix. ASAN/UBSAN and LeakSanitizer reported nothing on the `image` unit with it.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (72 of 73 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
+
+* **Task F8-D - scaled image speed - written and tested 2026-12-27, waiting for the engineer's confirmation.**
+  * **What changed:** only `pipeline/float/f32fetch_p.h`. Pixels inside of the image skip clamping and wrapping, the period of repeated and reflected patterns is remembered instead of being divided for each pixel, patterns that are only scaled look up their lines once per span, and 8-bit sources skip the check for zero weights.
+  * **The output is bit-identical**, and a pixel still doesn't depend on its span. A single precision version (about 1.7x faster again) was rejected because it changes the output.
+  * **Speed:** `icons-scaled` 1.9x faster (2.8x of the 8-bit JIT, was 5.6x), 2.0x with 8 threads. Details in `docs/benchmark-float-backend.md`, section 7, which also explains why unrelated workloads differ by 15% between two builds.
+  * **Tests:** new unit `pipeline_float_fetch_pattern` compares both fetchers with a simple reference (4 formats, all extend modes, random transformations, positions next to boundaries); the old fetchers pass it too. 6 of 7 planted defects caught; the seventh removes a safety margin that cannot change the output. ASAN/UBSAN reported nothing on this unit, the `image` unit and `bl_test_context_float`.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (73 of 74 units). 8-bit and float output hashes did not change (GCC). ThreadSanitizer and newui suites not run.
+  * **Left in F8:** AVX2 pipelines selected at runtime, NEON version of `f32simd_p.h`, float scaler, float to 8-bit drawing.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

@@ -300,6 +300,7 @@ set(BLEND2D_SRC_LIST
 
   blend2d/pipeline/float/f32compop_p.h
   blend2d/pipeline/float/f32fetch_p.h
+  blend2d/pipeline/float/f32fetch_test.cpp
   blend2d/pipeline/float/f32fill_p.h
   blend2d/pipeline/float/f32pixel_p.h
   blend2d/pipeline/float/f32piperuntime_p.h
