@@ -323,14 +323,17 @@ static BL_INLINE bool is_impl_ref_count_equal_to_base(const BLObjectImpl* impl) 
   return header->ref_count == header->base_ref_count_value();
 }
 
-//! Initializes the reference count of `impl` to its base value, considering the passed `immediate` flag.
+//! Initializes the reference count of `impl` to its base value, considering the passed `immutable` flag.
 //!
 //! The base value is either 1 if the impl is mutable, or 3, if the impl is immutable.
+//!
+//! \note This function can only be used when there is a single reference to the `impl`.
 static BL_INLINE void init_ref_count_to_base(BLObjectImpl* impl, bool immutable) noexcept {
   size_t ri_flags = BLObjectImplHeader::kRefCountedFlag | (size_t(immutable) << BLObjectImplHeader::kImmutableFlagShift);
 
   BLObjectImplHeader* header = get_impl_header(impl);
   header->flags = (header->flags & ~BLObjectImplHeader::kImmutableFlag) | ri_flags;
+  header->ref_count = header->base_ref_count_value();
 }
 
 //! Returns a reference count of `impl`.

@@ -491,6 +491,44 @@ UNIT(image, BL_TEST_GROUP_IMAGE_CONTAINERS) {
     EXPECT_EQ(external_data_info.external_data, external_data_ptr);
     EXPECT_EQ(external_data_info.destroy_count, 1u);
 
+    // Test create_from_data() called on an image that already uses external data, with all combinations of access flags.
+    for (BLDataAccessFlags first_access : { BL_DATA_ACCESS_RW, BL_DATA_ACCESS_READ }) {
+      for (BLDataAccessFlags second_access : { BL_DATA_ACCESS_RW, BL_DATA_ACCESS_READ }) {
+        for (bool shared : { false, true }) {
+          uint32_t first_data[4] = { 1, 2, 3, 4 };
+          uint32_t second_data[4] = { 5, 6, 7, 8 };
+
+          ExternalDataInfo first_info {};
+          ExternalDataInfo second_info {};
+
+          EXPECT_SUCCESS(img.create_from_data(2, 2, BL_FORMAT_PRGB32, first_data, 8, first_access, destroy_func, &first_info));
+          EXPECT_SUCCESS(img.create_from_data(2, 2, BL_FORMAT_PRGB32, second_data, 8, second_access, destroy_func, &second_info));
+          EXPECT_EQ(first_info.external_data, first_data);
+          EXPECT_EQ(first_info.destroy_count, 1u);
+          EXPECT_EQ(second_info.destroy_count, 0u);
+
+          // The data must be kept until the last reference is destroyed.
+          if (shared) {
+            BLImage copy(img);
+            EXPECT_SUCCESS(copy.reset());
+            EXPECT_EQ(second_info.destroy_count, 0u);
+          }
+
+          // Only writable data can be used directly, otherwise the image must make its own copy.
+          bool writable = second_access == BL_DATA_ACCESS_RW;
+          EXPECT_SUCCESS(img.make_mutable(&img_data));
+          EXPECT_EQ(img_data.pixel_data == second_data, writable);
+          EXPECT_EQ(static_cast<uint32_t*>(img_data.pixel_data)[0], 5u);
+          EXPECT_EQ(second_info.destroy_count, writable ? 0u : 1u);
+
+          EXPECT_SUCCESS(img.reset());
+          EXPECT_EQ(second_info.external_data, second_data);
+          EXPECT_EQ(first_info.destroy_count, 1u);
+          EXPECT_EQ(second_info.destroy_count, 1u);
+        }
+      }
+    }
+
     free(external_data_ptr);
   }
 
