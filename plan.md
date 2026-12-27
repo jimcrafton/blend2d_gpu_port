@@ -549,7 +549,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Tests:** the new unit `path_add_geometry_array` (`core/path_test.cpp`) compares each array call with a path built by simple calls, 1 to 9 items, both directions, with and without a transformation, invalid boxes skipped. It fails if any one of the six places is reverted. AddressSanitizer reported an over-read in all six cases before the fix and none after.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (67 of 68 units). newui suites not re-run.
 
-* **Task F8-A - blend mode speed - written and tested 2026-12-26, waiting for the engineer's confirmation.**
+* **Task F8-A - blend mode speed - DONE 2026-12-26 (confirmed by the engineer).**
   * **What changed:** operators, gradients and image fetchers process a whole pixel per SSE2 register, without branches; linear and radial gradients calculate two pixels at once. New `f32simd_p.h` has the few vector functions they need, with a portable version for targets without SSE2. Radial gradients whose focal circle is not inside the outer one, and conic gradients, still calculate offsets one pixel at a time.
   * **Same order of operations as before, so the output is bit-identical** to F7-B (all operators, 11 kinds of source; MSVC and GCC with SSE2, GCC with the portable version). Don't use FMA or reorder the formulas if this has to stay true.
   * **Fetchers must store whole pixels:** four separate float stores followed by a 16-byte load stall the CPU, which made simple operators slower in the first attempt.
@@ -559,6 +559,14 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Tests:** `bl_test_context_float` (508236 checks with JIT, 507300 without) has a new test for `SRC_COPY` over a destination that is not finite. In a scratch copy with the same code: ASAN/UBSAN and ThreadSanitizer reported nothing; all 11 deliberate defects were caught, one of them only by the new test. 8-bit output byte-identical (GCC no-JIT).
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (67 of 68 units). newui suites not re-run.
   * **Left in F8:** scaled images (still 5.1x of the 8-bit JIT), AVX2 pipelines selected at runtime, HDR gradient stops, half-float export, float scaler, float to 8-bit drawing.
+
+* **Bug fix B2 - gradient stops lost - written and tested 2026-12-26, waiting for the engineer's confirmation.** Found while preparing F8-B, which depends on it.
+  * **Removing stops from a shared gradient removed all of them:** `bl_gradient_remove_stops_by_index()` never set the size of the new copy. It affected every function that removes stops. The other owners of the data were not affected.
+  * **The last stop was dropped** if `assign_stops()`, `create()` or a constructor got stops that are not sorted, or more than two stops at one offset: the loop in `copy_unsafe_stops()` ended at `n - 1`. Such gradients now render with the missing stop, on all contexts.
+  * **Fix:** two lines in `core/gradient.cpp`. Upstream code (Blend2D 0.21.2), so consider reporting it there.
+  * **Tests:** new units `gradient_assign_stops` (all arrays of up to 5 stops at 4 offsets) and `gradient_remove_stops` (all ranges, shared and not shared). Each fix is caught when reverted; ASAN/UBSAN reported nothing.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (69 of 70 units). ThreadSanitizer and newui suites not run.
+  * **Found, not fixed:** `bl_gradient_equals()` ignores the values of the gradient (points, radii, angle), so two different gradients can compare equal.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
