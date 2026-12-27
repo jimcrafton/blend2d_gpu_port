@@ -542,12 +542,23 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (66 of 67 units). newui suites not re-run.
   * **Speed:** see `docs/benchmark-float-backend.md` (8-bit CPU, float CPU and the D3D12 context on the same workloads). `bl_bench_d3d12` has the columns `nojit`, `float` and `fdiff` for it.
 
-* **Bug fix B1 - counter-clockwise polygons, box and rectangle arrays - WRITTEN 2026-12-26, waiting for the engineer's confirmation.**
+* **Bug fix B1 - counter-clockwise polygons, box and rectangle arrays - DONE 2026-12-26 (confirmed by the engineer).**
   * **Bug:** `bl_path_add_geometry()` reads arrays backwards if the direction is not clockwise, but it started at `n - 1`, where `n` is the number of path commands (`count + 1` for polygons, `count * 5` for boxes and rectangles). `add_polygon()`, `add_box_array()` and `add_rect_array()` were affected, both int and double. Polygons got one garbage point and lost their first one; boxes and rectangles came mostly from memory outside the array.
   * **Fix:** `src += array->size - 1` in six places in `core/path.cpp`. Clockwise (the default) and `add_polyline()` were right.
   * **Origin:** upstream code (Blend2D 0.21.2), so consider reporting it there.
   * **Tests:** the new unit `path_add_geometry_array` (`core/path_test.cpp`) compares each array call with a path built by simple calls, 1 to 9 items, both directions, with and without a transformation, invalid boxes skipped. It fails if any one of the six places is reverted. AddressSanitizer reported an over-read in all six cases before the fix and none after.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (67 of 68 units). newui suites not re-run.
+
+* **Task F8-A - blend mode speed - written and tested 2026-12-26, waiting for the engineer's confirmation.**
+  * **What changed:** operators, gradients and image fetchers process a whole pixel per SSE2 register, without branches; linear and radial gradients calculate two pixels at once. New `f32simd_p.h` has the few vector functions they need, with a portable version for targets without SSE2. Radial gradients whose focal circle is not inside the outer one, and conic gradients, still calculate offsets one pixel at a time.
+  * **Same order of operations as before, so the output is bit-identical** to F7-B (all operators, 11 kinds of source; MSVC and GCC with SSE2, GCC with the portable version). Don't use FMA or reorder the formulas if this has to stay true.
+  * **Fetchers must store whole pixels:** four separate float stores followed by a 16-byte load stall the CPU, which made simple operators slower in the first attempt.
+  * **Speed:** about 1.2x faster on average over the 19 benchmark workloads; `blend-layers` 1.5x (6.3x of the 8-bit JIT, was 9.1x), image copies up to 2.5x, most blend formulas 1.4-1.9x. Text and small shapes hardly change. Details in `docs/benchmark-float-backend.md`, section 6.
+  * **Slower than before:** many blend modes with the portable version (up to about 1.3x, `SOFT_LIGHT` 1.6x), which AArch64 would use; a NEON version of `f32simd_p.h` would fix it. A few simple operators with GCC.
+  * **Benchmark document corrected:** 8-bit pipelines used without JIT only implement `SRC_OVER` and `SRC_COPY`, so the no-JIT time of `blend-layers` was meaningless. `bl_bench_d3d12` still prints it.
+  * **Tests:** `bl_test_context_float` (508236 checks with JIT, 507300 without) has a new test for `SRC_COPY` over a destination that is not finite. In a scratch copy with the same code: ASAN/UBSAN and ThreadSanitizer reported nothing; all 11 deliberate defects were caught, one of them only by the new test. 8-bit output byte-identical (GCC no-JIT).
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (67 of 68 units). newui suites not re-run.
+  * **Left in F8:** scaled images (still 5.1x of the 8-bit JIT), AVX2 pipelines selected at runtime, HDR gradient stops, half-float export, float scaler, float to 8-bit drawing.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

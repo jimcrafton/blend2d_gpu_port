@@ -274,8 +274,11 @@ Two independent parts. Part A is small and gives the largest visible gain, so **
 * OpenEXR: keep it outside the library. The memory layout is already interleaved RGBA float, so a caller can hand the
   buffer to OpenEXR or OpenImageIO directly. EXR expects premultiplied alpha, which matches.
 * Speed: profile first. The baseline against 8-bit Blend2D and the D3D12 context is in `docs/benchmark-float-backend.md`;
-  repeat it after each speed change. Blend modes and scaled images are the slowest compared with 8-bit. One pixel is one 128-bit SIMD register, so the span loops suit compiler vectorization or
-  `blend2d/simd/`. **JIT is not ruled out later**, since the runtime is chosen per context and signatures stay the same.
+  repeat it after each speed change. Blend modes and scaled images were the slowest compared with 8-bit.
+  * Done first (F8-A): operators, gradients and image fetchers process whole pixels in SSE2 registers (`f32simd_p.h`,
+    with a portable version for other targets), without changing the output.
+  * Possible next steps: AVX2 pipelines selected at runtime, and a NEON version of `f32simd_p.h`. **JIT is not ruled out
+    later**, since the runtime is chosen per context and signatures stay the same.
 
 **Order:** F0, F1, F2, F7-A, F3, F4, F5, F6, F7-B, F8. A usable vector and text renderer exists after F3.
 

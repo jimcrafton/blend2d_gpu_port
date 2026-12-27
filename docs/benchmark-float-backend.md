@@ -1,6 +1,7 @@
 # Float backend benchmark: 8-bit CPU vs float CPU vs D3D12
 
-Status: baseline measured 2026-12-26, after task F7-B and **before** any speed work on the float backend (F8). It compares
+Status: sections 1 to 5 are the baseline, measured 2026-12-26 after task F7-B and **before** any speed work on the float
+backend (F8). Section 6 has the results of the first speed task (F8-A), about 1.2x faster on average. It compares
 regular Blend2D (8 bits per component, with and without JIT), the float backend (`BL_FORMAT_PRGB128F`, no JIT) and the
 D3D12 context on the same 19 workloads. The history of the D3D12 context alone is in `docs/benchmark-task-6.9.md`; those
 numbers come from a different machine, so don't mix them with the ones below.
@@ -12,17 +13,19 @@ Ratios are frame times, averaged over the 19 workloads (geometric mean). Above 1
 | Float compared with | Default settings | Same flatten tolerance (0.01) | 8 threads |
 | :-- | --: | --: | --: |
 | 8-bit, JIT (regular Blend2D) | 4.9x | 3.6x | 3.3x |
-| 8-bit, no JIT | 1.9x | 1.5x | 1.9x |
+| 8-bit, no JIT (18 workloads) | 1.8x | 1.4x | 1.7x |
 | D3D12 context | 5.3x | 4.8x | 1.6x |
 
 * **Text and vector shapes cost 2-4x of regular Blend2D.** A newui-like window frame (`ui-frame`) takes 3.1 ms on float,
   1.2 ms on 8-bit and 0.7 ms on the GPU.
 * **Part of that is accuracy that was asked for.** Float targets flatten curves at 0.01 px, others at 0.2 px. At the same
   tolerance text costs only 1.1-1.2x of regular Blend2D.
+* **Corrected 2026-12-26:** the no-JIT averages leave out `blend-layers`. The 8-bit pipelines used without JIT only
+  implement `SRC_OVER` and `SRC_COPY`, so the blended layers were not drawn and the time was meaningless.
 * **Solid rectangles and image copies are much slower than with JIT** (up to 26x), but these frames are short: 0.7 ms
   for 1000 rectangles. Without JIT, 8-bit is slow there as well.
-* **Blend modes are the weakest point:** `blend-layers` takes 17.3 ms, 9 times the 8-bit time, with or without JIT. Scaled
-  images (`icons-scaled`, 5.6x) come next. These two are the first candidates for speed work in F8.
+* **Blend modes are the weakest point:** `blend-layers` takes 17.3 ms, 9 times the 8-bit JIT time. Scaled images
+  (`icons-scaled`, 5.6x) come next. These two are the first candidates for speed work in F8; section 6 has the results.
 * **Threads help float:** with 8 threads `ui-frame` drops from 3.1 to 0.9 ms and `blend-layers` from 17.3 to 4.2 ms.
 * The D3D12 context is the fastest on large or complex frames, but it only renders 8 bits per component, so it is not a
   replacement if float precision or colors above 1 are needed.
@@ -78,7 +81,7 @@ targets and at 0.2 px on the others.
 | `icons-scaled` | 1.35 | 2.33 | 7.54 | 0.50 | 5.6x | 3.2x | 15.2x | 2 | 2 |
 | `mask-icons` | 0.08 | 0.61 | 0.96 | 0.46 | 11.6x | 1.6x | 2.1x | 0 | 1 |
 | `panels-256` | 0.12 | 2.08 | 3.02 | 0.49 | 25.7x | 1.5x | 6.2x | 0 | 0 |
-| `blend-layers` | 1.93 | 1.92 | 17.31 | 0.64 | 9.0x | 9.0x | 27.0x | 18 | 17 |
+| `blend-layers` | 1.93 | n/a | 17.31 | 0.64 | 9.0x | n/a | 27.0x | 18 | 17 |
 | `ui-frame` | 1.18 | 1.67 | 3.10 | 0.68 | 2.6x | 1.9x | 4.6x | 29 | 21 |
 | `ui-frame-cleared` | 1.24 | 1.85 | 3.59 | 0.74 | 2.9x | 1.9x | 4.8x | 29 | 21 |
 | `ui-frame-dpi` | 1.40 | 2.29 | 4.82 | 0.78 | 3.4x | 2.1x | 6.2x | 32 | 23 |
@@ -104,7 +107,7 @@ Everybody processes about the same number of line segments, so this compares the
 | `icons-scaled` | 1.39 | 2.34 | 7.50 | 0.50 | 5.4x | 3.2x | 14.9x | 2 | 2 |
 | `mask-icons` | 0.11 | 0.69 | 0.95 | 0.45 | 8.8x | 1.4x | 2.1x | 0 | 1 |
 | `panels-256` | 0.12 | 3.05 | 3.37 | 0.49 | 28.7x | 1.1x | 6.8x | 0 | 0 |
-| `blend-layers` | 1.97 | 1.97 | 17.59 | 0.66 | 8.9x | 9.0x | 26.6x | 3 | 3 |
+| `blend-layers` | 1.97 | n/a | 17.59 | 0.66 | 8.9x | n/a | 26.6x | 3 | 3 |
 | `ui-frame` | 1.94 | 2.46 | 3.09 | 0.79 | 1.6x | 1.3x | 3.9x | 4 | 2 |
 | `ui-frame-cleared` | 1.97 | 2.67 | 3.57 | 0.70 | 1.8x | 1.3x | 5.1x | 4 | 2 |
 | `ui-frame-dpi` | 2.40 | 3.56 | 4.82 | 0.93 | 2.0x | 1.4x | 5.2x | 3 | 3 |
@@ -128,7 +131,7 @@ Everybody processes about the same number of line segments, so this compares the
 | `icons-scaled` | 0.30 | 0.57 | 1.39 | 0.44 | 4.6x | 2.5x | 3.1x |
 | `mask-icons` | 0.06 | 0.14 | 0.28 | 0.46 | 4.8x | 1.9x | 0.6x |
 | `panels-256` | 0.05 | 0.49 | 0.77 | 0.49 | 16.5x | 1.6x | 1.6x |
-| `blend-layers` | 0.46 | 0.49 | 4.23 | 0.64 | 9.1x | 8.6x | 6.6x |
+| `blend-layers` | 0.46 | n/a | 4.23 | 0.64 | 9.1x | n/a | 6.6x |
 | `ui-frame` | 0.37 | 0.49 | 0.89 | 0.69 | 2.4x | 1.8x | 1.3x |
 | `ui-frame-cleared` | 0.36 | 0.52 | 1.02 | 0.63 | 2.8x | 2.0x | 1.6x |
 | `ui-frame-dpi` | 0.45 | 0.67 | 1.38 | 0.79 | 3.1x | 2.1x | 1.8x |
@@ -136,7 +139,78 @@ Everybody processes about the same number of line segments, so this compares the
 | `large-paths` | 0.61 | 2.70 | 2.80 | 0.83 | 4.6x | 1.0x | 3.4x |
 | `large-strokes` | 1.07 | 2.03 | 2.69 | 1.90 | 2.5x | 1.3x | 1.4x |
 
-## 6. When to repeat it
+## 6. After F8-A (SSE2 operators, gradients and images)
+
+Measured 2026-12-26. F8-A changes how pixels are calculated, not the result: the output is bit-identical to F7-B.
+
+Averages over the workloads (geometric mean); "before" was measured again in the same session:
+
+| | Default settings | Tolerance 0.01 | 8 threads |
+| :-- | --: | --: | --: |
+| Float speedup (before / after) | 1.2x | 1.2x | 1.3x |
+| Float / 8-bit JIT, before | 5.1x | 3.7x | 3.3x |
+| Float / 8-bit JIT, after | 4.4x | 3.1x | 2.7x |
+| Float / 8-bit no JIT, after (18 workloads) | 1.5x | 1.2x | 1.4x |
+
+Float frame times in ms, default settings, single-threaded:
+
+| Workload | Before | After | Speedup | After / JIT |
+| :-- | --: | --: | --: | --: |
+| `rects-aligned` | 0.77 | 0.60 | 1.28x | 13.1x |
+| `rects-fractional` | 0.97 | 0.77 | 1.26x | 5.6x |
+| `circles-small` | 2.27 | 2.11 | 1.08x | 3.1x |
+| `glyph-paths` | 3.95 | 3.77 | 1.05x | 2.7x |
+| `buttons` | 3.85 | 3.72 | 1.03x | 3.4x |
+| `gradient-buttons` | 3.73 | 3.31 | 1.13x | 5.9x |
+| `text-labels` | 5.42 | 5.23 | 1.04x | 2.0x |
+| `text-paragraph` | 13.19 | 12.96 | 1.02x | 3.9x |
+| `icons-32` | 3.14 | 1.62 | 1.94x | 12.7x |
+| `icons-scaled` | 15.14 | 12.74 | 1.19x | 5.1x |
+| `mask-icons` | 1.93 | 1.61 | 1.20x | 10.6x |
+| `panels-256` | 6.24 | 2.53 | 2.47x | 12.1x |
+| `blend-layers` | 34.74 | 23.70 | 1.47x | 6.3x |
+| `ui-frame` | 7.60 | 5.92 | 1.28x | 2.6x |
+| `ui-frame-cleared` | 7.26 | 6.56 | 1.11x | 2.8x |
+| `ui-frame-dpi` | 8.81 | 8.37 | 1.05x | 2.9x |
+| `ui-dirty-row` | 0.40 | 0.35 | 1.15x | 2.2x |
+| `large-paths` | 21.61 | 22.13 | 0.98x | 3.7x |
+| `large-strokes` | 20.84 | 18.46 | 1.13x | 1.9x |
+
+* **Don't compare these times with sections 3 to 5.** From about `text-paragraph` on, the machine was at its slower level
+  (see section 2), so they are about 2x higher. Only the ratios are useful. `text-paragraph` / JIT is too high for the
+  same reason: the JIT column switched levels between the runs.
+* **Runs:** 4 with default settings, 3 with each of the others, old and new alternating, started only when the CPU was idle.
+  Speedups that differ from 1 by less than about 10% mean nothing.
+* **Image copies gain the most, text and shapes the least,** because those spend their time in the rasterizer.
+* **`blend-layers` is limited by gradients:** in a profile the radial gradient below the `OVERLAY` layer took more time
+  than all blend formulas together.
+
+Time per pixel in ns (large fills, MSVC, one thread, best of several runs, prototype with the same code):
+
+| | Before | After | Speedup |
+| :-- | --: | --: | --: |
+| `SRC_OVER` | 1.08 | 0.56 | 1.9x |
+| `PLUS` | 1.07 | 0.58 | 1.8x |
+| `MULTIPLY` | 1.93 | 1.01 | 1.9x |
+| `SCREEN` | 0.80 | 0.59 | 1.4x |
+| `OVERLAY` | 2.69 | 1.60 | 1.7x |
+| `COLOR_DODGE` | 3.17 | 1.75 | 1.8x |
+| `SOFT_LIGHT` | 4.38 | 3.17 | 1.4x |
+| Linear gradient | 3.96 | 3.22 | 1.2x |
+| Radial gradient | 8.49 | 6.44 | 1.3x |
+| Conic gradient | 20.8 | 19.9 | 1.0x |
+| `PRGB32` image, copy | 2.58 | 0.96 | 2.7x |
+| `PRGB32` image, scaled (bilinear) | 18.9 | 13.5 | 1.4x |
+
+* **Other CPUs:** targets without SSE2 (AArch64) use the portable version of the same code. Tested with GCC on x86, it was
+  up to about 1.3x slower than before for many blend modes and 1.6x for `SOFT_LIGHT`, but faster for gradients and scaled
+  images. Not measured on a real AArch64 machine.
+* **GCC with SSE2** gains about as much as MSVC, but `DST_OUT`, and `SRC_COPY` and `MODULATE` with a global alpha, are
+  slower than before (0.36 to 0.52, 0.36 to 0.70 and 0.51 to 0.69 ns).
+
+Raw data: `docs/bench/float-backend-f8a-csv.zip`.
+
+## 7. When to repeat it
 
 Repeat the three commands of section 2 on the same machine after each change that is meant to make the float backend
 faster, or that touches its pipelines, and add a section with the results.
