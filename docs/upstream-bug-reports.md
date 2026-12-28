@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B8, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B9, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -17,13 +17,15 @@ program is clean on our branch.
 | B7 | Large reductions of 8-bit images | broken | **broken** | 3 |
 | B8 | `replace_stop()` removes the stop although it fails | broken | **broken** | 6 |
 | B8 | Wrong results of comparing gradients (two causes) | broken | fixed | 4 (optional) |
+| B9 | `PIN_LIGHT` crashes with AVX-512 | broken | **broken** | 7 (Blend2D), 8 (asmjit) |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5 and 6 matter most, as upstream's next version still has these bugs. Report 4 is only useful if there will be
-  another 0.21.x release.
+* Reports 1, 2, 3, 5, 6 and 7 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+  there will be another 0.21.x release.
+* Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
 * Searches of the existing issues (open and closed) on 2026-12-27 found no report of any of these bugs.
 * The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
@@ -507,3 +509,88 @@ if (BL_UNLIKELY(!(offset >= 0.0 && offset <= 1.0)))
 With this change the gradient keeps both stops on both branches.
 
 Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
+
+---
+
+## Report 7: PIN_LIGHT with AVX-512 (B9)
+
+**Title:** `BL_COMP_OP_PIN_LIGHT` crashes with an illegal instruction on AVX-512 (XRGB32 target, opaque source)
+
+Drawing with `PIN_LIGHT` on an `XRGB32` image crashes in the JIT compiled pipeline if the source is opaque, there is no
+global alpha, and the CPU supports AVX-512. Solid colors, gradients and image blits are affected.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(64, 64, BL_FORMAT_XRGB32);
+  BLContext ctx(image);
+  ctx.fill_all(BLRgba32(0xFF406090u));
+
+  ctx.set_comp_op(BL_COMP_OP_PIN_LIGHT);
+  ctx.fill_all(BLRgba32(0xFFC04020u)); // Crashes here.
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+  printf("%08X (expected FF816040)\n", static_cast<const uint32_t*>(data.pixel_data)[0]);
+}
+```
+
+**Cause:** the variant without source and destination alpha uses `v_blendv_u8()`. With AVX-512 the vectors are 512-bit,
+but asmjit always emits `vpblendvb`, which only exists for 128-bit and 256-bit vectors.
+
+**Suggested fix:** no blend is needed, because `max(min(Dc, 2.Sc), 2.Sc - 1)` gives the same result in both cases. In
+`compoppart.cpp` (on `dev` `comp_op_part.cpp`), replace everything after the first `v_slli_i16()` of that variant:
+
+```cpp
+pc->v_slli_i16(sv, sv, 1);                                                    // 2.Sc
+pc->v_min_i16(dv, dv, sv);                                                    // min(Dc, 2.Sc)
+pc->v_sub_i16(sv, sv, pc->simd_const(&ct.p_00FF00FF00FF00FF, Bcst::kNA, sv)); // 2.Sc - 1
+pc->v_max_i16(dv, dv, sv);                                                    // max(min(Dc, 2.Sc), 2.Sc - 1)
+
+out.uc.init(dv);
+```
+
+With this change the program prints the expected color on both branches. It's also faster than before with SSE2, SSE4.1
+and AVX2.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 8: asmjit v_blendv_u8 with 512-bit vectors (cause of B9)
+
+**Title:** `UniCompiler::v_blendv_u8()` emits an invalid instruction if the vectors are 512-bit
+
+`UniOpVVVV::kBlendV_U8` always emits `vpblendvb` if AVX is available (`uni_compiler_x86.cpp`). This instruction has no
+EVEX form, so 512-bit vectors cannot be used, but there is no error: the generated code fails with an illegal instruction.
+
+The assembler accepts the operands as well:
+
+```cpp
+#include <asmjit/ujit.h>
+#include <stdio.h>
+
+using namespace asmjit;
+
+int main() {
+  JitRuntime rt;
+  CodeHolder code;
+  code.init(rt.environment(), rt.cpu_features());
+
+  x86::Assembler a(&code);
+  Error err = a.vpblendvb(x86::zmm0, x86::zmm1, x86::zmm2, x86::zmm3);
+  printf("error=%u size=%zu\n", unsigned(err), code.code_size()); // Prints error=0 size=7.
+}
+```
+
+**Possible fix:** for 512-bit vectors, move the mask to a K register (`vpmovb2m`) and use `vpblendmb`, or use
+`vpternlogd` if the mask is always all zeros or all ones per byte.
+
+Tested on c5e044a. Blend2D runs into this with `BL_COMP_OP_PIN_LIGHT`.
+
+Environment: Linux x86-64, GCC 15.2, AMD Zen 5 CPU.

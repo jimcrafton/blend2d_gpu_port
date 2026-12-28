@@ -10,6 +10,7 @@
 #include <blend2d/core/gradient_p.h>
 #include <blend2d/core/image_p.h>
 #include <blend2d/core/pattern_p.h>
+#include <blend2d/core/runtime.h>
 
 // bl::Context - Tests
 // ===================
@@ -851,6 +852,121 @@ static void test_context_prgb128f_refused() {
 #endif
 }
 
+#if !defined(BL_BUILD_NO_JIT)
+static BL_INLINE uint32_t pin_light_component(uint32_t d, uint32_t s) noexcept {
+  return s * 2u <= 255u ? bl_min(d, s * 2u) : bl_max(d, s * 2u - 255u);
+}
+
+// Draws all combinations of source and destination components with PIN_LIGHT, neither the source nor the destination has
+// alpha. Each row has a single source color and all destination components, `span_width` is the width of each draw.
+static void test_context_pin_light_opaque_with(const BLContextCreateInfo& create_info, uint32_t style, int span_width) {
+  static constexpr int kWidth = 259;
+  static constexpr int kHeight = 256;
+
+  auto dst_pixel = [](uint32_t x) noexcept { return BLRgba32(x & 0xFFu, (x * 7u) & 0xFFu, 255u - (x & 0xFFu)); };
+  auto src_pixel = [](uint32_t y) noexcept { return BLRgba32(y, (y * 3u) & 0xFFu, 255u - y); };
+
+  BLImage dst;
+  BLImage src;
+  EXPECT_SUCCESS(dst.create(kWidth, kHeight, BL_FORMAT_XRGB32));
+  EXPECT_SUCCESS(src.create(kWidth, kHeight, BL_FORMAT_XRGB32));
+
+  BLImageData dst_data;
+  BLImageData src_data;
+  EXPECT_SUCCESS(dst.make_mutable(&dst_data));
+  EXPECT_SUCCESS(src.make_mutable(&src_data));
+
+  for (int y = 0; y < kHeight; y++) {
+    uint32_t* dst_line = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst_data.pixel_data) + intptr_t(y) * dst_data.stride);
+    uint32_t* src_line = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(src_data.pixel_data) + intptr_t(y) * src_data.stride);
+
+    for (int x = 0; x < kWidth; x++) {
+      dst_line[x] = dst_pixel(uint32_t(x)).value;
+      src_line[x] = src_pixel(uint32_t(y)).value;
+    }
+  }
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_PIN_LIGHT));
+
+  for (int y = 0; y < kHeight; y++) {
+    BLRgba32 color = src_pixel(uint32_t(y));
+    BLGradient gradient(BLLinearGradientValues(0.0, 0.0, kWidth, 0.0));
+    EXPECT_SUCCESS(gradient.add_stop(0.0, color));
+    EXPECT_SUCCESS(gradient.add_stop(1.0, color));
+
+    for (int x = 0; x < kWidth; x += span_width) {
+      BLRectI rect(x, y, bl_min(span_width, kWidth - x), 1);
+      switch (style) {
+        case 0: EXPECT_SUCCESS(ctx.fill_rect(rect, color)); break;
+        case 1: EXPECT_SUCCESS(ctx.fill_rect(rect, gradient)); break;
+        case 2: EXPECT_SUCCESS(ctx.fill_rect(rect, BLPattern(src))); break;
+        case 3: EXPECT_SUCCESS(ctx.blit_image(BLPointI(x, y), src, rect)); break;
+      }
+    }
+  }
+
+  EXPECT_SUCCESS(ctx.end());
+  EXPECT_SUCCESS(dst.get_data(&dst_data));
+
+  for (int y = 0; y < kHeight; y++) {
+    const uint32_t* dst_line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(dst_data.pixel_data) + intptr_t(y) * dst_data.stride);
+    BLRgba32 s = src_pixel(uint32_t(y));
+
+    for (int x = 0; x < kWidth; x++) {
+      BLRgba32 d = dst_pixel(uint32_t(x));
+      BLRgba32 expected(pin_light_component(d.r(), s.r()), pin_light_component(d.g(), s.g()), pin_light_component(d.b(), s.b()));
+
+      // The unused byte of XRGB32 is ignored.
+      EXPECT_EQ(dst_line[x] & 0x00FFFFFFu, expected.value & 0x00FFFFFFu)
+        .message("PIN_LIGHT is wrong at [%d, %d] (cpu_features=0x%08X, style=%u, span_width=%d)",
+          x, y, create_info.cpu_features, style, span_width);
+    }
+  }
+}
+
+// PIN_LIGHT without source and destination alpha used an instruction that doesn't exist with 512-bit vectors.
+static void test_context_pin_light_opaque() {
+  INFO("Testing PIN_LIGHT without source and destination alpha with various CPU features");
+
+  static constexpr int span_widths[] = { 259, 7, 1 };
+
+  auto test_all = [](const BLContextCreateInfo& create_info) {
+    for (uint32_t style = 0; style < 4; style++) {
+      for (int span_width : span_widths) {
+        test_context_pin_light_opaque_with(create_info, style, span_width);
+      }
+    }
+  };
+
+  BLContextCreateInfo create_info {};
+  test_all(create_info);
+
+#if defined(BL_JIT_ARCH_X86)
+  static constexpr uint32_t x86_features[] = {
+    BL_RUNTIME_CPU_FEATURE_X86_SSE2,
+    BL_RUNTIME_CPU_FEATURE_X86_SSSE3,
+    BL_RUNTIME_CPU_FEATURE_X86_SSE4_1,
+    BL_RUNTIME_CPU_FEATURE_X86_AVX,
+    BL_RUNTIME_CPU_FEATURE_X86_AVX2,
+    BL_RUNTIME_CPU_FEATURE_X86_AVX512
+  };
+
+  BLRuntimeSystemInfo system_info {};
+  EXPECT_SUCCESS(BLRuntime::query_system_info(&system_info));
+
+  create_info.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME | BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES;
+  for (uint32_t feature : x86_features) {
+    if (system_info.cpu_features & feature) {
+      create_info.cpu_features = feature;
+      test_all(create_info);
+    }
+  }
+#endif // BL_JIT_ARCH_X86
+}
+#endif // !BL_BUILD_NO_JIT
+
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
   BLContext ctx(img);
@@ -862,6 +978,9 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_style_release();
   test_context_stroke_options_threads();
   test_context_prgb128f_refused();
+#if !defined(BL_BUILD_NO_JIT)
+  test_context_pin_light_opaque();
+#endif // !BL_BUILD_NO_JIT
 }
 
 } // {Tests}

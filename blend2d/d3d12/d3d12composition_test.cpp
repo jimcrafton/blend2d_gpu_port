@@ -199,24 +199,14 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
       const bool opaque_dst = target == BL_FORMAT_XRGB32;
       for (uint32_t source = 0; source < kSrcCount; source++) {
         for (uint32_t mask : masks) {
-          // Upstream bug: the CPU pipeline of PIN_LIGHT without source and destination alpha (XRGB32 target, opaque
-          // source, no global alpha) executes an illegal instruction. The CPU skips that tile and draws it on a PRGB32
-          // target holding the same opaque pixels instead: the variant with destination alpha, the same math rounded in
-          // another order (limit 1).
-          const bool pin_light_substitute = opaque_dst && mask == 255u && (source == kSrcImageXRGB || source == kSrcSolidOpaque);
-          uint32_t calls = 0;
-
-          BLImage cpu, gpu, cpu_pin_light;
+          BLImage cpu, gpu;
           auto dst_fn = [opaque_dst](uint32_t x, uint32_t y) { return blend_dest_pixel(x, y, opaque_dst); };
           EXPECT_SUCCESS(blend_fill_image(cpu, 1024, 1024, target, dst_fn));
           EXPECT_SUCCESS(blend_fill_image(gpu, 1024, 1024, target, dst_fn));
-          EXPECT_SUCCESS(blend_fill_image(cpu_pin_light, 1024, 1024, BL_FORMAT_PRGB32, dst_fn));
 
-          auto draw = [&](BLContext& ctx, uint32_t first, uint32_t last, bool skip_pin_light) {
+          const bool ok = blend_render_both("exact table", cpu, gpu, [&](BLContext& ctx) {
             BLResult r = ctx.set_global_alpha(double(mask) / 255.0);
-            for (uint32_t op = first; op <= last && r == BL_SUCCESS; op++) {
-              if (op == BL_COMP_OP_PIN_LIGHT && skip_pin_light)
-                continue;
+            for (uint32_t op = kBlendFirst; op <= kBlendLast && r == BL_SUCCESS; op++) {
               const int tx = int((op - kBlendFirst) & 3u) * 256;
               const int ty = int((op - kBlendFirst) >> 2) * 256;
               r = ctx.set_comp_op(BLCompOp(op));
@@ -230,39 +220,24 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
                 r = ctx.fill_rect(BLRectI(tx, ty, 256, 256), BLRgba32(solid_colors[source]));
             }
             return r;
-          };
-
-          // The CPU context draws first (see `blend_render_both()`).
-          const bool ok = blend_render_both("exact table", cpu, gpu, [&](BLContext& ctx) {
-            return draw(ctx, kBlendFirst, kBlendLast, pin_light_substitute && calls++ == 0u);
           });
           EXPECT_TRUE(ok);
           if (!ok)
             continue;
 
-          if (pin_light_substitute) {
-            BLContext ctx;
-            EXPECT_SUCCESS(ctx.begin(cpu_pin_light));
-            EXPECT_SUCCESS(draw(ctx, BL_COMP_OP_PIN_LIGHT, BL_COMP_OP_PIN_LIGHT, false));
-            EXPECT_SUCCESS(ctx.end());
-          }
-
-          BLImageData dc, dg, ds, dp;
+          BLImageData dc, dg, ds;
           EXPECT_SUCCESS(cpu.get_data(&dc));
           EXPECT_SUCCESS(gpu.get_data(&dg));
-          EXPECT_SUCCESS(cpu_pin_light.get_data(&dp));
           EXPECT_SUCCESS((source == kSrcImageXRGB ? src_xrgb : src_prgb).get_data(&ds));
 
           for (uint32_t op = kBlendFirst; op <= kBlendLast; op++) {
             const uint32_t tx = ((op - kBlendFirst) & 3u) * 256u;
             const uint32_t ty = ((op - kBlendFirst) >> 2) * 256u;
-            const bool substitute = pin_light_substitute && op == BL_COMP_OP_PIN_LIGHT;
-            const BLImageData& ref = substitute ? dp : dc;
-            const uint32_t limit = substitute ? 1u : blend_exact_limit(op);
+            const uint32_t limit = blend_exact_limit(op);
             uint32_t worst = 0, bad = 0, bx = 0, by = 0;
             for (uint32_t y = 0; y < 256; y++) {
               for (uint32_t x = 0; x < 256; x++) {
-                const uint32_t d = blend_pixel_diff(blend_pixel_at(dg, tx + x, ty + y), blend_pixel_at(ref, tx + x, ty + y), opaque_dst);
+                const uint32_t d = blend_pixel_diff(blend_pixel_at(dg, tx + x, ty + y), blend_pixel_at(dc, tx + x, ty + y), opaque_dst);
                 if (d > limit && !bad++) {
                   bx = x;
                   by = y;
@@ -277,7 +252,7 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
               const uint32_t s_px = source <= kSrcImageXRGB ? blend_pixel_at(ds, bx, by) : solid_colors[source];
               INFO("  %s, %s target, %s, mask %u: %u pixels above %u (max %u), first at (%u,%u): S %08X D %08X gpu %08X cpu %08X",
                    blend_op_name(op), opaque_dst ? "XRGB32" : "PRGB32", source_names[source], mask, bad, limit, worst, bx, by,
-                   s_px, blend_dest_pixel(bx, by, opaque_dst), blend_pixel_at(dg, tx + bx, ty + by), blend_pixel_at(ref, tx + bx, ty + by));
+                   s_px, blend_dest_pixel(bx, by, opaque_dst), blend_pixel_at(dg, tx + bx, ty + by), blend_pixel_at(dc, tx + bx, ty + by));
             }
           }
         }
@@ -324,10 +299,7 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
       for (uint32_t shapes = op == BL_COMP_OP_MINUS ? 1u : 0x3Fu; shapes <= 0x3Fu; shapes = op == BL_COMP_OP_MINUS ? shapes << 1 : 0x40u) {
         BLImage cpu, gpu;
         auto dst_fn = [opaque_dst](uint32_t x, uint32_t y) { return blend_dest_pixel(x + 40u, y + 40u, opaque_dst); };
-        // PIN_LIGHT with an opaque source on XRGB32 crashes the CPU pipeline (see the exact table test): its reference is
-        // drawn on a PRGB32 target holding the same opaque pixels.
-        const BLFormat cpu_format = opaque_dst && op == BL_COMP_OP_PIN_LIGHT ? BL_FORMAT_PRGB32 : target;
-        EXPECT_SUCCESS(blend_fill_image(cpu, 200, 120, cpu_format, dst_fn));
+        EXPECT_SUCCESS(blend_fill_image(cpu, 200, 120, target, dst_fn));
         EXPECT_SUCCESS(blend_fill_image(gpu, 200, 120, target, dst_fn));
 
         const bool ok = blend_render_both("antialiased", cpu, gpu, [&](BLContext& ctx) {

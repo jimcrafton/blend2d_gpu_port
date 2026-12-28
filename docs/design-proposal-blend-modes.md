@@ -176,6 +176,7 @@ grep confirms nothing is left.
 
 1. PIN_LIGHT on an XRGB32 target with an opaque source and no global alpha crashes the JIT pipeline with an illegal
    instruction. A scan of all 320 combinations found only this one. The tests draw its reference on PRGB32.
+   (Fixed by B9 on 2026-12-27, the tests now use the real CPU result.)
 2. MINUS leaves the fully covered interior of an antialiased solid fill unchanged; its edges, and rect fills, are
    composited. The antialiasing test draws MINUS one shape per scene and skips those pixels. The exact table covers
    the interior.

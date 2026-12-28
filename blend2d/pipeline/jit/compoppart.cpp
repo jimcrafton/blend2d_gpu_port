@@ -5069,16 +5069,16 @@ void CompOpPart::v_mask_proc_rgba32_vec(Pixel& out, PixelCount n, PixelFlags fla
       //   Dc' = min(Dc, 2.Sc)
       // else
       //   Dc' = max(Dc, 2.Sc - 1)
+      //
+      // Which is the same as max(min(Dc, 2.Sc), 2.Sc - 1), because 2.Sc - 1 <= 0 in the first case and Dc <= 2.Sc in the
+      // second. NOTE: Don't use `v_blendv_u8()` here, asmjit emits an invalid instruction if the vectors are 512-bit.
 
       pc->v_slli_i16(sv, sv, 1);                                                                   // 2.Sc
-      pc->v_min_i16(xv, sv, dv);                                                                   // min(Dc, 2.Sc)
-
-      pc->v_cmp_gt_i16(yv, sv, pc->simd_const(&ct.p_00FF00FF00FF00FF, Bcst::kNA, yv));             // !(2.Sc <= 1)
+      pc->v_min_i16(dv, dv, sv);                                                                   // min(Dc, 2.Sc)
       pc->v_sub_i16(sv, sv, pc->simd_const(&ct.p_00FF00FF00FF00FF, Bcst::kNA, sv));                // 2.Sc - 1
-      pc->v_max_i16(dv, dv, sv);                                                                   // max(Dc, 2.Sc - 1)
+      pc->v_max_i16(dv, dv, sv);                                                                   // max(min(Dc, 2.Sc), 2.Sc - 1)
 
-      pc->v_blendv_u8(xv, xv, dv, yv);                                                             // 2.Sc <= 1 ? min(Dc, 2.Sc) : max(Dc, 2.Sc - 1)
-      out.uc.init(xv);
+      out.uc.init(dv);
     }
 
     FetchUtils::satisfy_pixels(pc, out, flags);
