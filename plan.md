@@ -696,7 +696,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Origin:** upstream code, still in `dev`, and asmjit. Drafts are reports 7 and 8 in `docs/upstream-bug-reports.md`; the suggested fix was checked on both upstream branches.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
-* **Bug fix B10 - MINUS skips the interior of shapes with AVX-512 - WRITTEN 2026-12-28, waiting for the engineer's confirmation.**
+* **Bug fix B10 - MINUS skips the interior of shapes with AVX-512 - DONE 2026-12-28 (confirmed by the engineer).**
   * **Bug:** on CPUs with AVX-512, MINUS drew only the edges of circles and paths and a few pixels next to them (solid colors and gradients, PRGB32 and XRGB32). The JIT changed the coverage register although it was marked immutable, and restored only its lower 256 bits. The next pixels then looked like they are not covered.
   * **Fix:** `pipeline/jit/compoppart.cpp` inverts the coverage in a free register, so there is nothing to restore. Rejected: restoring the whole register (more instructions, still changes immutable coverage).
   * **Speed (GCC, scratch copy, 800x800 blit with global alpha):** SSE2 0.355 -> 0.349 ms, SSE4.1 0.353 -> 0.342 ms, AVX2 0.177 -> 0.178 ms, AVX-512 0.089 -> 0.083 ms.
@@ -705,8 +705,17 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Found, not fixed (all in upstream `master` 58ca946):**
     1. MINUS with a solid color on PRGB32 ignores global alpha when it calculates the alpha channel (all CPU levels, also in `dev`). Opaque color at 0.6 over alpha C0 gives FF instead of E6. The D3D12 shader copies this on purpose, so both must be changed together.
     2. SSE pipelines draw the last 1 or 2 pixels of a row wrong if a circle or path is clipped by the right edge of a PRGB32 image and the width modulo 4 is 2 or 3: SRC_IN, SRC_OUT, SRC_ATOP, XOR. Also in `dev`.
-    3. SSE and AVX pipelines (no AVX2) skip the interior of circles and paths on A8 images with opaque solid colors. Seen with a width of 150, not with 100, 160 or 300. `dev` already fixes it.
-  * The new test uses a width of 152 because of 2 and 3.
+    3. SSE and AVX pipelines (no AVX2) skip the interior of circles and paths on A8 images with opaque solid colors. Seen with a width of 150, not with 100, 160 or 300. `dev` already fixes it. (Fixed by B11.)
+  * The new test uses a width of 152 because of 2.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
+
+* **Bug fix B11 - opaque fills of A8 images without AVX2 - WRITTEN 2026-12-28, waiting for the engineer's confirmation.**
+  * **Bug:** on CPUs without AVX2, circles and paths on A8 images were drawn wrong with an opaque solid color or CLEAR if the address of a row was not a multiple of 4 (for example width 150). The memset loop aligned the destination to 16 bytes, so the remaining length was no longer a multiple of 4. The pointer error added up from row to row: shapes slid sideways, and up to 88 bytes were written outside the image. ARM should be affected too (same code, not tested).
+  * **Fix:** `inline_fill_span_loop()` in `pipeline/jit/fetchutilsinlineloops.cpp` keeps the two lowest address bits, and uses unaligned stores after the main loop. Same as upstream's `dev`. Rejected: no alignment at all (large fills would always use unaligned stores).
+  * **Speed (GCC, scratch copy, circles with radius 20 and 400, A8 and PRGB32):** unchanged within measurement noise.
+  * **Tests:** the unit `context` now draws A8 images with 5 widths and 4 address offsets at 6 CPU feature levels (solid, CLEAR, A8 pattern, A8 image blit), compares them with an aligned image, and checks guard bytes. 4 of 4 planted defects are caught, including the old code. ASAN/UBSAN reported nothing on this unit (GCC with JIT).
+  * **Not changed:** `inline_copy_span_loop()` has the same alignment line, but the tested A8 image blits are right.
+  * **Origin:** upstream `master`, already fixed in `dev`. Added to report 4 in `docs/upstream-bug-reports.md`.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
 ### Task 1.2 proposed design

@@ -1071,9 +1071,8 @@ static void test_context_minus_spans() {
 }
 
 static void comp_op_draw_shapes(const BLContextCreateInfo& create_info, BLImage& dst, BLFormat format, uint32_t comp_op, uint32_t style, double alpha, const BLImage& pattern_image) {
-  // NOTE: The width must be a multiple of 4. Known bugs with other widths, which are not tested here: SSE and AVX pipelines
-  // skip fully covered spans of A8 images, and SSE pipelines draw the last pixels of a clipped span on PRGB32 images wrong
-  // (SRC_IN, SRC_OUT, SRC_ATOP, XOR).
+  // NOTE: The width must be a multiple of 4. Known bug with other widths, which is not tested here: SSE pipelines draw the
+  // last pixels of a clipped span on PRGB32 images wrong (SRC_IN, SRC_OUT, SRC_ATOP, XOR).
   comp_op_create_dst(dst, 152, 100, format);
 
   BLContext ctx;
@@ -1171,6 +1170,95 @@ static void test_context_comp_op_cpu_levels() {
     }
   }
 }
+
+// Draws to an A8 image that uses external `pixel_data`.
+static void a8_draw_shapes(const BLContextCreateInfo& create_info, uint8_t* pixel_data, int w, int h, intptr_t stride, uint32_t style, const BLImage& mask) {
+  BLImage dst;
+  EXPECT_SUCCESS(dst.create_from_data(w, h, BL_FORMAT_A8, pixel_data, stride));
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(style == 1 ? BL_COMP_OP_CLEAR : BL_COMP_OP_SRC_COPY));
+
+  if (style == 3) {
+    EXPECT_SUCCESS(ctx.blit_image(BLPointI(1, 2), mask, BLRectI(3, 1, w - 2, h - 4)));
+  }
+  else {
+    if (style == 2)
+      EXPECT_SUCCESS(ctx.set_fill_style(BLPattern(mask)));
+    else
+      EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0xFF000000u)));
+
+    // Both shapes are clipped by the image.
+    EXPECT_SUCCESS(ctx.fill_circle(w * 0.5, 20.2, w * 0.45));
+    EXPECT_SUCCESS(ctx.fill_triangle(0.0, 30.0, w, h, 0.0, h));
+  }
+
+  EXPECT_SUCCESS(ctx.end());
+}
+
+// Opaque fills of A8 images moved the destination pointer wrong if the address of a row was not a multiple of 4.
+static void test_context_a8_row_alignment() {
+  INFO("Testing A8 images with various widths and row alignments with various CPU features");
+
+  static constexpr int kHeight = 70;
+  static constexpr int kMaxWidth = 150;
+  static constexpr intptr_t kRefStride = 160;
+  static constexpr size_t kGuard = 1024;
+  static constexpr uint8_t kBackground = 0x40;
+
+  // Has a guard before and after the pixels, and space for the alignment and offset of the first pixel.
+  static uint8_t ref_buffer[kRefStride * kHeight + 16];
+  static uint8_t dst_buffer[kGuard * 2 + kMaxWidth * kHeight + 32];
+
+  uint8_t* ref_data = IntOps::align_up(&ref_buffer[0], 16);
+  uint8_t* dst_base = IntOps::align_up(&dst_buffer[kGuard], 16);
+
+  BLImage mask(200, 100, BL_FORMAT_A8);
+  BLImageData mask_data;
+  EXPECT_SUCCESS(mask.make_mutable(&mask_data));
+
+  for (int y = 0; y < mask.height(); y++) {
+    for (int x = 0; x < mask.width(); x++) {
+      static_cast<uint8_t*>(mask_data.pixel_data)[intptr_t(y) * mask_data.stride + x] = uint8_t(x * 3 + y * 5 + 1);
+    }
+  }
+
+  for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
+    for (uint32_t style = 0; style < 4; style++) {
+      for (int w : { 61, 62, 63, 64, kMaxWidth }) {
+        // All rows of the reference image are aligned to 16 bytes.
+        memset(ref_buffer, kBackground, sizeof(ref_buffer));
+        a8_draw_shapes(create_info, ref_data, w, kHeight, kRefStride, style, mask);
+
+        for (int offset = 0; offset < 4; offset++) {
+          uint8_t* dst_data = dst_base + offset;
+          size_t dst_size = size_t(w) * size_t(kHeight);
+
+          memset(dst_buffer, kBackground, sizeof(dst_buffer));
+          a8_draw_shapes(create_info, dst_data, w, kHeight, w, style, mask);
+
+          for (int y = 0; y < kHeight; y++) {
+            for (int x = 0; x < w; x++) {
+              EXPECT_EQ(dst_data[y * w + x], ref_data[intptr_t(y) * kRefStride + x])
+                .message("A8 pixel is wrong at [%d, %d] (cpu_features=0x%08X, style=%u, width=%d, offset=%d)",
+                  x, y, create_info.cpu_features, style, w, offset);
+            }
+          }
+
+          size_t first = size_t(dst_data - dst_buffer);
+          for (size_t i = 0; i < sizeof(dst_buffer); i++) {
+            if (i < first || i >= first + dst_size) {
+              EXPECT_EQ(dst_buffer[i], kBackground)
+                .message("Written outside of the A8 image (cpu_features=0x%08X, style=%u, width=%d, offset=%d)",
+                  create_info.cpu_features, style, w, offset);
+            }
+          }
+        }
+      }
+    }
+  });
+}
 #endif // !BL_BUILD_NO_JIT
 
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
@@ -1188,6 +1276,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_pin_light_opaque();
   test_context_minus_spans();
   test_context_comp_op_cpu_levels();
+  test_context_a8_row_alignment();
 #endif // !BL_BUILD_NO_JIT
 }
 

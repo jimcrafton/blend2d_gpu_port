@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B10, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B11, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -19,6 +19,7 @@ program is clean on our branch.
 | B8 | Wrong results of comparing gradients (two causes) | broken | fixed | 4 (optional) |
 | B9 | `PIN_LIGHT` crashes with AVX-512 | broken | **broken** | 7 (Blend2D), 8 (asmjit) |
 | B10 | `MINUS` skips the interior of shapes with AVX-512 | broken | **broken** | 9 |
+| B11 | Opaque fills of A8 images without AVX2 | broken | fixed | 4 (optional) |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
@@ -245,9 +246,9 @@ Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`; timings on Windows wit
 
 ---
 
-## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, part of B8, mask leak) - optional
+## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, part of B8, B11, mask leak) - optional
 
-**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, gradients, `create_from_data()`, mask leak)
+**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, gradients, `create_from_data()`, mask leak, A8 fills)
 
 The `dev` branch (f4ac0ed) doesn't have these bugs, so this is only relevant if there will be another 0.21.x release. All
 were found on `master` (58ca946).
@@ -406,7 +407,40 @@ int main() {
 
 **Fix:** compare `_d.fields()` instead of `_d.info`, and compare the values that the gradient type uses.
 
-Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
+### 6. Opaque fills of A8 images without AVX2 are drawn wrong and write outside the image
+
+Filling a circle or a path with an opaque solid color moves the destination pointer wrong if the CPU has no AVX2 and the
+address of a row is not a multiple of 4, for example because of the image width. The error adds up from row to row, so the
+shape slides sideways and can be drawn outside the image (up to 88 bytes in our tests).
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(150, 80, BL_FORMAT_A8);
+
+  BLContextCreateInfo info {};
+  info.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME | BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES;
+  info.cpu_features = BL_RUNTIME_CPU_FEATURE_X86_SSE4_1;
+
+  BLContext ctx(image, info);
+  ctx.clear_all();
+  ctx.fill_circle(75, 40, 34, BLRgba32(0xFF000000u));
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+  const uint8_t* row = static_cast<const uint8_t*>(data.pixel_data) + 40 * data.stride;
+  printf("center=%02X (expected FF)\n", row[75]); // Prints 00.
+}
+```
+
+**Fix:** as in `dev`: `inline_fill_span_loop()` must keep the two lowest bits of the address when it aligns `dst`
+(`pc->and_(dst, dst, -int(vec_size) | 0x3)`), and use unaligned stores after the main loop.
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`; the last bug with JIT enabled
+and without sanitizers.
 
 ---
 
