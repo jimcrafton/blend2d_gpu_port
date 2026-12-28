@@ -757,8 +757,9 @@ BoundLarge:
         uint32_t c3 = 0x00800080u;
 
         for (uint32_t j = count; j; j--) {
-          uint32_t p0 = MemOps::readU32a(sp + 0u);
-          uint32_t p1 = MemOps::readU32a(sp + 4u);
+          // Only the destination is aligned.
+          uint32_t p0 = MemOps::readU32u(sp + 0u);
+          uint32_t p1 = MemOps::readU32u(sp + 4u);
           uint32_t w0 = unsigned(wp[0]);
 
           c0 += ((p0     ) & 0x00FF00FFu) * w0;
@@ -835,7 +836,8 @@ UnboundLarge:
         int32_t c3 = 0x80;
 
         for (uint32_t j = count; j; j--) {
-          uint32_t p0 = MemOps::readU32a(sp);
+          // Only the destination is aligned.
+          uint32_t p0 = MemOps::readU32u(sp);
           uint32_t w0 = unsigned(wp[0]);
 
           c0 += ((p0      ) & 0xFF) * w0;

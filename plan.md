@@ -643,12 +643,18 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
     * **Large reductions:** weights are rounded to 1/256. The nearest filter returns a transparent image if it reduces 256x or more, and Lanczos is off by 26 of 255 on average at 64x (random noise).
   * **Left in F8:** NEON version of `f32simd_p.h`.
 
-* **Task B5 - Blend2D bug: scaling A8 images to a narrow width corrupts memory - WRITTEN 2026-12-27, waiting for the engineer's confirmation.**
+* **Task B5 - Blend2D bug: scaling A8 images to a narrow width corrupts memory - DONE 2026-12-27 (confirmed by the engineer).**
   * **Cause:** `bl_image_scale_vert_bytes()` first processes single pixels until the output is aligned. It didn't check that the row has that many pixels, so the remaining width wrapped around and the loop wrote far past the end of the image.
   * **Fix:** two lines in `core/imagescale.cpp` (one for each kind of filter) limit the count to the width. Wider images aren't affected. Upstream code, worth reporting there.
   * **Tests:** `image_scale` now scales A8 images of all widths from 1 to 20 to all widths from 1 to 20 with each filter and compares them with the alpha channel of PRGB32 images. It crashes if either line is undone. The ASAN overflows found during F8-G are gone. The hash of 6000 images scaled by the 8-bit scaler did not change.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). ThreadSanitizer, newui suites, rendering hashes and benchmarks not run.
-  * **Found, not fixed:** the same function reads 4 bytes at a time from addresses that may not be aligned (`MemOps::readU32a`). UBSAN reports it when the new test runs. It's harmless on x86, but formally undefined behavior; `readU32u` would be correct.
+  * **Found, fixed by B6:** the same function reads 4 bytes at a time from addresses that may not be aligned.
+
+* **Task B6 - Blend2D bug: unaligned reads when scaling A8 images - WRITTEN 2026-12-27, waiting for the engineer's confirmation.**
+  * **Cause:** `bl_image_scale_vert_bytes()` aligns the destination, but it also read the source with `MemOps::readU32a`, which requires alignment. Harmless on x86, but undefined behavior.
+  * **Fix:** three reads in `core/imagescale.cpp` use `readU32u`. Upstream code, worth reporting there.
+  * **Tests:** no new test, as only a sanitizer can see the difference on x86: UBSAN reported the reads when the `image_scale` unit ran, now it reports nothing. GCC generates identical machine code for the whole file, so speed doesn't change there. The hash of 6000 images scaled by the 8-bit scaler did not change (MSVC, GCC).
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). ThreadSanitizer, newui suites, rendering hashes and benchmarks not run.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
