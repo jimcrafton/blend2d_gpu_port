@@ -640,7 +640,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). Hashes of 8-bit and float rendering (GCC) and of 6000 images scaled by the 8-bit scaler (MSVC) did not change. ThreadSanitizer, newui suites and the 19 benchmark workloads not run.
   * **Bugs found in the existing 8-bit scaler, not fixed by this task:**
     * **Memory overrun with A8 images (fixed by B5):** `bl_image_scale_vert_bytes()` writes past the end of the image if the output is very narrow, because aligning the start of a row can take more pixels than the row has. ASAN reports a heap buffer overflow for widths 1, 2, 3 and 5 with the bilinear filter and for width 1 with Lanczos (widths up to 17 tried), and an MSVC test program crashed.
-    * **Large reductions:** weights are rounded to 1/256. The nearest filter returns a transparent image if it reduces 256x or more, and Lanczos is off by 26 of 255 on average at 64x (random noise).
+    * **Large reductions (fixed by B7):** weights are rounded to 1/256. The nearest filter returns a transparent image if it reduces 256x or more, and Lanczos is off by 26 of 255 on average at 64x (random noise).
   * **Left in F8:** NEON version of `f32simd_p.h`.
 
 * **Task B5 - Blend2D bug: scaling A8 images to a narrow width corrupts memory - DONE 2026-12-27 (confirmed by the engineer).**
@@ -650,11 +650,21 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). ThreadSanitizer, newui suites, rendering hashes and benchmarks not run.
   * **Found, fixed by B6:** the same function reads 4 bytes at a time from addresses that may not be aligned.
 
-* **Task B6 - Blend2D bug: unaligned reads when scaling A8 images - WRITTEN 2026-12-27, waiting for the engineer's confirmation.**
+* **Task B6 - Blend2D bug: unaligned reads when scaling A8 images - DONE 2026-12-27 (confirmed by the engineer).**
   * **Cause:** `bl_image_scale_vert_bytes()` aligns the destination, but it also read the source with `MemOps::readU32a`, which requires alignment. Harmless on x86, but undefined behavior.
   * **Fix:** three reads in `core/imagescale.cpp` use `readU32u`. Upstream code, worth reporting there.
   * **Tests:** no new test, as only a sanitizer can see the difference on x86: UBSAN reported the reads when the `image_scale` unit ran, now it reports nothing. GCC generates identical machine code for the whole file, so speed doesn't change there. The hash of 6000 images scaled by the 8-bit scaler did not change (MSVC, GCC).
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). ThreadSanitizer, newui suites, rendering hashes and benchmarks not run.
+
+* **Task B7 - Blend2D bug: large reductions of 8-bit images are wrong - WRITTEN 2026-12-27, waiting for the engineer's confirmation.**
+  * **Cause:** `image_scale_weights()` cut each weight down to a multiple of 1/256 and gave the rest to the strongest one. With many source pixels a single pixel dominated, and the nearest filter returned a transparent image from 256x.
+  * **Fix:** the running total is rounded instead of each weight, so errors don't accumulate and the sum is always 256. Only this function in `core/imagescale.cpp` changed. Upstream code, worth reporting there.
+  * **8-bit output changes at all sizes:** 9 to 48% of color values of a smooth image (512 to 768 and to 256 pixels), by at most 2 of 255. The mean error on random noise at 64x is 0.3 instead of 4.6 to 26. On the smooth image, nearest at 2x is slightly worse (0.42 instead of 0.34).
+  * **Remaining limit:** weights are still multiples of 1/256, so with more than 256 source pixels in one direction some are not used. Random noise reduced 400x in one direction only has a mean error of 1.1 to 1.5 and a maximum of 8 (before: 81 to 128 on average). Float images don't have this limit.
+  * **Rejected:** 14 or 22-bit weights (all pixel loops would have to change, enlarging takes up to 1.9x the time), and using the new rounding only for large reductions (two methods, visible switch between them).
+  * **Speed:** the same, except bicubic enlargement (960x540 to 1920x1080: 9.5 ms instead of 7.4), because small weights are no longer dropped.
+  * **Tests:** `image_scale` now compares 8-bit formats with float images (enlarging, reductions up to 600x), checks sharp edges, and constant colors from up to 3000 pixels to 1. It fails with the old code. 7 planted defects: 6 caught; the other one rounds the total down, which is a difference below the tolerance of the test. The hash of 6000 images scaled by the 8-bit scaler is now `b50316deda71ae4d` (was `6dfe335c124e21d2`). ASAN/UBSAN reported nothing.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (75 of 76 units). ThreadSanitizer, newui suites, rendering hashes and the 19 benchmark workloads not run. The benchmark application scales its sprites with this function, so its images differ slightly.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

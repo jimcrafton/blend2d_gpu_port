@@ -328,6 +328,8 @@ Time in ms of `BLImage::scale()` on one thread (it isn't threaded), PRGB128F / P
 
 * Float images take 1.5 to 2.1x the time of 8-bit images, except with Lanczos, where they are 1.6x faster (the 8-bit
   scaler has a slower path for negative weights).
+* The PRGB32 numbers were measured before B7, which changed how 8-bit weights are rounded. After it, bicubic enlargement
+  takes 9.5 ms instead of 7.4, and the reduction to 256x144 with Lanczos 8.9 instead of 9.7. The others are the same.
 
 ## 11. When to repeat it
 

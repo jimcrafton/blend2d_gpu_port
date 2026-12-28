@@ -141,13 +141,17 @@ static BLResult BL_CDECL image_scale_weights(ImageScaleContext::Data* d, uint32_
         wSum += w;
       }
 
-      int iStrongest = 0;
-      int32_t iSum = 0;
-      int32_t iMax = 0;
+      // Round the running total instead of rounding each weight. The sum of weights is then always `0x100` and rounding
+      // errors don't accumulate, which is important when the kernel has many weights that are close to or below one.
+      double wTotal = 0.0;
+      int32_t iTotal = 0;
 
-      double wScale = 65535 / wSum;
       for (j = wIndex; j < wCount; j++) {
-        int32_t w = int32_t(wData[j] * wScale) >> 8;
+        wTotal += wData[j];
+
+        int32_t iPrevious = iTotal;
+        iTotal = Math::round_to_int(wTotal / wSum * 256.0);
+        int32_t w = iTotal - iPrevious;
 
         // Remove zero weight from the beginning of the list.
         if (w == 0 && wIndex == j) {
@@ -157,18 +161,8 @@ static BLResult BL_CDECL image_scale_weights(ImageScaleContext::Data* d, uint32_
         }
 
         weight_list[j - wIndex] = w;
-        iSum += w;
         is_unbound |= w;
-
-        if (iMax < w) {
-          iMax = w;
-          iStrongest = j - wIndex;
-        }
       }
-
-      // Normalize the strongest weight so the sum matches `0x100`.
-      if (iSum != 0x100)
-        weight_list[iStrongest] += int32_t(0x100) - iSum;
 
       // `wCount` is now absolute size of weights in `weight_list`.
       wCount -= wIndex;

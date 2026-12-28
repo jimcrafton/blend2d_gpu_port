@@ -867,7 +867,182 @@ static void test_image_scale_a8() noexcept {
   }
 }
 
+static void test_image_scale_8bit_precision() noexcept {
+  INFO("Testing BLImage::scale() with 8-bit images against BL_FORMAT_PRGB128F images");
+
+  static constexpr BLFormat formats[] = { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 };
+  static constexpr BLSizeI sizes[][2] = {
+    { BLSizeI(  40,  50), BLSizeI( 61, 170) },
+    { BLSizeI(  64,  64), BLSizeI( 32,  32) },
+    { BLSizeI( 200, 300), BLSizeI( 31,  40) },
+    { BLSizeI(1000, 900), BLSizeI( 16,  13) },
+    { BLSizeI(2000, 300), BLSizeI(  5, 300) },
+    { BLSizeI( 300, 2000), BLSizeI( 300,  5) },
+    { BLSizeI(1200, 1500), BLSizeI( 2,   3) }
+  };
+
+  BLRandom rnd(0x9ABC);
+
+  for (BLFormat format : formats) {
+    for (const BLSizeI* size : sizes) {
+      // Weights are multiples of 1/256, so some pixels are not used at all if there are more than 256 of them. This is
+      // sampling, which has a standard error of about 1.8 with random pixels that are used by this test.
+      bool is_sampled = size[0].w > size[1].w * 256 || size[0].h > size[1].h * 256;
+      double max_error_limit = is_sampled ? 12.0 : 2.5;
+      double mean_error_limit = is_sampled ? 2.2 : 0.8;
+
+      BLImage src[2];
+      BLImageData sd[2];
+
+      EXPECT_SUCCESS(src[0].create(size[0].w, size[0].h, format));
+      EXPECT_SUCCESS(src[1].create(size[0].w, size[0].h, BL_FORMAT_PRGB128F));
+      EXPECT_SUCCESS(src[0].make_mutable(&sd[0]));
+      EXPECT_SUCCESS(src[1].make_mutable(&sd[1]));
+
+      // The range of values is limited, so Lanczos never exceeds the 8-bit range, which would be clamped by each pass.
+      for (int y = 0; y < size[0].h; y++) {
+        for (int x = 0; x < size[0].w; x++) {
+          uint32_t v = (rnd.next_uint32() & 0x007F7F7Fu) + 0x00404040u;
+          ScalePixel& p = scale_pixel_at(sd[1], x, y);
+
+          if (format == BL_FORMAT_A8)
+            *static_cast<uint8_t*>(image_pixel_ptr(sd[0], x, y)) = uint8_t(v & 0xFFu);
+          else
+            *static_cast<uint32_t*>(image_pixel_ptr(sd[0], x, y)) = v | 0xFF000000u;
+
+          for (uint32_t k = 0; k < 3; k++)
+            p.c[k] = float((v >> (k * 8u)) & 0xFFu);
+          p.c[3] = 1.0f;
+        }
+      }
+
+      for (BLImageScaleFilter filter : scale_filters) {
+        BLImage dst[2];
+        BLImageData dd[2];
+
+        for (uint32_t i = 0; i < 2; i++) {
+          EXPECT_SUCCESS(BLImage::scale(dst[i], src[i], size[1], filter));
+          EXPECT_SUCCESS(dst[i].get_data(&dd[i]));
+        }
+
+        double error_sum = 0.0;
+        uint32_t channel_count = format == BL_FORMAT_A8 ? 1u : 3u;
+
+        for (int y = 0; y < size[1].h; y++) {
+          for (int x = 0; x < size[1].w; x++) {
+            const uint8_t* p = static_cast<const uint8_t*>(image_pixel_ptr(dd[0], x, y));
+            uint32_t v = format == BL_FORMAT_A8 ? uint32_t(p[0]) : *reinterpret_cast<const uint32_t*>(p);
+
+            if (format != BL_FORMAT_A8)
+              EXPECT_EQ(v >> 24, 0xFFu);
+
+            for (uint32_t k = 0; k < channel_count; k++) {
+              double a = double((v >> (k * 8u)) & 0xFFu);
+              double b = double(scale_pixel_at(dd[1], x, y).c[k]);
+
+              error_sum += bl_abs(a - b);
+              EXPECT_LT(bl_abs(a - b), max_error_limit)
+                .message("[%d, %d] component %u is %g, expected %g (format=%u filter=%u %dx%d -> %dx%d)", x, y, k, a, b, unsigned(format), unsigned(filter), size[0].w, size[0].h, size[1].w, size[1].h);
+            }
+          }
+        }
+
+        double mean_error = error_sum / (double(size[1].w) * double(size[1].h) * double(channel_count));
+        EXPECT_LT(mean_error, mean_error_limit)
+          .message("Mean error is %g (format=%u filter=%u %dx%d -> %dx%d)", mean_error, unsigned(format), unsigned(filter), size[0].w, size[0].h, size[1].w, size[1].h);
+      }
+    }
+  }
+
+  INFO("Testing BLImage::scale() with 8-bit images that have sharp edges");
+  for (BLFormat format : formats) {
+    // Only one direction is scaled, because each pass clamps its output.
+    for (bool is_vertical : { false, true }) {
+      for (int dst_size : { 11, 57, 90 }) {
+        BLSizeI src_size = is_vertical ? BLSizeI(12, 30) : BLSizeI(30, 12);
+        BLImage src[2];
+        BLImageData sd[2];
+
+        EXPECT_SUCCESS(src[0].create(src_size.w, src_size.h, format));
+        EXPECT_SUCCESS(src[1].create(src_size.w, src_size.h, BL_FORMAT_PRGB128F));
+        EXPECT_SUCCESS(src[0].make_mutable(&sd[0]));
+        EXPECT_SUCCESS(src[1].make_mutable(&sd[1]));
+
+        for (int y = 0; y < src_size.h; y++) {
+          for (int x = 0; x < src_size.w; x++) {
+            uint32_t v = ((is_vertical ? y : x) / 5) & 1 ? 0xFFFFFFFFu : 0xFF000000u;
+            if (format == BL_FORMAT_A8)
+              *static_cast<uint8_t*>(image_pixel_ptr(sd[0], x, y)) = uint8_t(v & 0xFFu);
+            else
+              *static_cast<uint32_t*>(image_pixel_ptr(sd[0], x, y)) = v;
+
+            float c = float(v & 0xFFu);
+            scale_pixel_at(sd[1], x, y) = ScalePixel{{ c, c, c, 1.0f }};
+          }
+        }
+
+        for (BLImageScaleFilter filter : scale_filters) {
+          BLImage dst[2];
+          BLImageData dd[2];
+          BLSizeI size = is_vertical ? BLSizeI(src_size.w, dst_size) : BLSizeI(dst_size, src_size.h);
+
+          for (uint32_t i = 0; i < 2; i++) {
+            EXPECT_SUCCESS(BLImage::scale(dst[i], src[i], size, filter));
+            EXPECT_SUCCESS(dst[i].get_data(&dd[i]));
+          }
+
+          for (int y = 0; y < size.h; y++) {
+            for (int x = 0; x < size.w; x++) {
+              double a = double(*static_cast<const uint8_t*>(image_pixel_ptr(dd[0], x, y)));
+              double b = bl_clamp(double(scale_pixel_at(dd[1], x, y).c[0]), 0.0, 255.0);
+              EXPECT_LT(bl_abs(a - b), 2.5)
+                .message("[%d, %d] is %g, expected %g (format=%u filter=%u size=%d)", x, y, a, b, unsigned(format), unsigned(filter), dst_size);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  INFO("Testing BLImage::scale() with 8-bit images that have a constant color");
+  {
+    static constexpr int src_sizes[] = { 1, 3, 100, 255, 256, 257, 700, 3000 };
+    static constexpr int dst_sizes[] = { 1, 2, 9, 130 };
+
+    for (BLFormat format : formats) {
+      for (int src_size : src_sizes) {
+        BLImage src;
+        BLImageData sd;
+        EXPECT_SUCCESS(src.create(src_size, 1 + src_size / 2, format));
+        EXPECT_SUCCESS(src.make_mutable(&sd));
+
+        uint32_t color = format == BL_FORMAT_A8 ? 0xFFu : format == BL_FORMAT_XRGB32 ? 0xFFFF8001u : 0xC0C08001u;
+        size_t pixel_size = format == BL_FORMAT_A8 ? 1u : 4u;
+
+        for (int y = 0; y < sd.size.h; y++)
+          for (int x = 0; x < sd.size.w; x++)
+            memcpy(image_pixel_ptr(sd, x, y), &color, pixel_size);
+
+        for (BLImageScaleFilter filter : scale_filters) {
+          for (int dst_size : dst_sizes) {
+            BLImage dst;
+            BLImageData dd;
+            EXPECT_SUCCESS(BLImage::scale(dst, src, BLSizeI(dst_size, dst_size), filter));
+            EXPECT_SUCCESS(dst.get_data(&dd));
+
+            for (int y = 0; y < dst_size; y++)
+              for (int x = 0; x < dst_size; x++)
+                EXPECT_EQ(memcmp(image_pixel_ptr(dd, x, y), &color, pixel_size), 0)
+                  .message("Pixel [%d, %d] differs (format=%u filter=%u %d -> %d)", x, y, unsigned(format), unsigned(filter), src_size, dst_size);
+          }
+        }
+      }
+    }
+  }
+}
+
 UNIT(image_scale, BL_TEST_GROUP_IMAGE_CONTAINERS) {
+  test_image_scale_8bit_precision();
   test_image_scale_a8();
   test_image_scale_reference();
   test_image_scale_special_cases();
