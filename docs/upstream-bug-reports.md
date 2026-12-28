@@ -1,0 +1,347 @@
+# Upstream bug reports (B1 to B7)
+
+Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
+
+B1 to B7 are bugs in upstream Blend2D that we fixed on `float_backend`. Each one was reproduced with a small program on
+unmodified upstream code, and the same program is clean on our branch.
+
+| Bug | Subject | `master` 58ca946 (v0.21.3) | `dev` f4ac0ed (2026-12-26) | Report |
+|---|---|---|---|---|
+| B1 | Counter-clockwise polygons, box and rectangle arrays | broken | fixed | 4 (optional) |
+| B2 | Gradient stops lost | broken | fixed | 4 (optional) |
+| B3 | `BLGradient::reserve()` heap overflow | broken | **broken** | 1 |
+| B4 | `create_from_data()` with different access | broken | fixed | 4 (optional) |
+| B5 | Scaling A8 images to a narrow width | broken | **broken** | 2 |
+| B6 | Unaligned reads when scaling A8 images | broken | **broken** | 2 |
+| B7 | Large reductions of 8-bit images | broken | **broken** | 3 |
+
+**Before posting**
+
+* Reports 1 to 3 matter most, as upstream's next version still has these bugs. Report 4 is only useful if there will be
+  another 0.21.x release.
+* `dev` changes often: check that the bugs are still there.
+* Searches of the existing issues (open and closed) on 2026-12-27 found no report of any of these bugs.
+* The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
+
+The text below each line "Title" is meant to be pasted as it is.
+
+---
+
+## Report 1: gradient reserve (B3)
+
+**Title:** `BLGradient::reserve()` writes past the end of the new allocation if the gradient is shared
+
+If a gradient shares its data with another one, `bl_gradient_reserve(self, n)` always makes a copy. The copy has room for
+`n` stops, but all existing stops are copied, even if there are more than `n`. This corrupts the heap.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed).
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLGradient a;
+  for (int i = 0; i < 100; i++)
+    a.add_stop(i / 99.0, BLRgba32(0xFF000000u + unsigned(i)));
+
+  BLGradient b(a);
+  BLResult r = b.reserve(1);
+  printf("result=%u size=%zu capacity=%zu\n", unsigned(r), b.size(), b.capacity());
+}
+```
+
+AddressSanitizer on `master`:
+
+```
+ERROR: AddressSanitizer: heap-buffer-overflow
+WRITE of size 16
+    #0 copy_stops blend2d/core/gradient.cpp:126
+    #1 bl_gradient_reserve blend2d/core/gradient.cpp:573
+    #2 BLGradient::reserve(unsigned long) blend2d/core/gradient.h:606
+0 bytes after 208-byte region
+```
+
+On `dev` it is reported in `gradient_copy_stops()`, called by `gradient_alloc_copy_impl()` and `bl_gradient_reserve()`.
+
+**Suggested fix:** never allocate less than the current size. In `bl_gradient_reserve()`, before `impl_size` is calculated:
+
+```cpp
+n = bl_max(n, self_impl->size);              // master
+n = bl_max(n, ObjectLayer::get_size(self));  // dev
+```
+
+With this change the program prints `result=0 size=100 capacity=100` on both branches.
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
+
+---
+
+## Report 2: scaling A8 images (B5, B6)
+
+**Title:** `BLImage::scale()` writes out of bounds when scaling A8 images to a narrow width
+
+`bl_image_scale_vert_bytes()` first processes single pixels until the destination is aligned. It doesn't check that the
+row has that many pixels. If it has fewer, `x -= i` wraps around and the loop continues far past the end of the image.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed).
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage src(16, 16, BL_FORMAT_A8);
+  BLContext ctx(src);
+  ctx.fill_all(BLRgba32(0xFFFFFFFFu));
+  ctx.end();
+
+  BLImage dst;
+  BLResult r = BLImage::scale(dst, src, BLSizeI(1, 8), BL_IMAGE_SCALE_FILTER_BILINEAR);
+  printf("result=%u\n", unsigned(r));
+}
+```
+
+AddressSanitizer reports a heap-buffer-overflow in `bl_image_scale_vert_bytes()`: first a read on `master`
+(`imagescale.cpp:679`), first a write on `dev` (`image_scale.cpp:694`). In my tests with output widths up to 17, the
+bilinear filter failed for widths 1, 2, 3 and 5, and Lanczos for width 1.
+
+**Suggested fix:** limit the count in both places, for filters without and with negative weights:
+
+```cpp
+i = bl_min(8u - uint32_t((uintptr_t)dp & 0x7u), x);
+...
+i = bl_min(4u - uint32_t((uintptr_t)dp & 0x3u), x);
+```
+
+**A second problem in the same function:** only the destination is aligned, but the source is read with an aligned 32-bit
+load, three times (`readU32a` on `master`, `loada_u32` on `dev`). This is harmless on x86, but it is undefined behavior,
+and UndefinedBehaviorSanitizer reports it for ordinary sizes too:
+
+```
+runtime error: load of misaligned address 0x7a2d08be0089 for type 'const U32AlignedToN', which requires 4 byte alignment
+```
+
+`readU32u` / `loadu_u32` fixes it. With both changes the sanitizers report nothing for this program, or when a 37x37 A8
+image is scaled to all widths from 8 to 37 (bilinear and Lanczos), on both branches.
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
+
+---
+
+## Report 3: large reductions (B7)
+
+**Title:** `BLImage::scale()` gives wrong colors for large reductions, and a transparent image with the nearest filter
+
+`image_scale_weights()` cuts each weight down to a multiple of 1/256 and adds everything that is missing to the strongest
+weight. If many source pixels contribute to one output pixel, most of the weight is cut off, so a single source pixel
+dominates the result. If 256 or more pixels contribute equally (nearest filter), all weights become zero, and the result
+is transparent black.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+#include <initializer_list>
+
+static uint32_t scale_to_1x1(int n, uint32_t color_a, uint32_t color_b, BLImageScaleFilter filter) {
+  BLImage src(n, n, BL_FORMAT_PRGB32), dst;
+  BLImageData d;
+
+  src.make_mutable(&d);
+  for (int y = 0; y < n; y++)
+    for (int x = 0; x < n; x++)
+      reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d.pixel_data) + y * d.stride)[x] = (x < n / 2) ? color_a : color_b;
+
+  BLImage::scale(dst, src, BLSizeI(1, 1), filter);
+  dst.get_data(&d);
+  return *static_cast<const uint32_t*>(d.pixel_data);
+}
+
+int main() {
+  static const char* names[] = { "nearest", "bilinear", "bicubic", "lanczos" };
+  static const BLImageScaleFilter filters[] = {
+    BL_IMAGE_SCALE_FILTER_NEAREST, BL_IMAGE_SCALE_FILTER_BILINEAR, BL_IMAGE_SCALE_FILTER_BICUBIC, BL_IMAGE_SCALE_FILTER_LANCZOS
+  };
+
+  for (int n : { 64, 200, 256, 400 })
+    for (int f = 0; f < 4; f++)
+      printf("%dx%d to 1x1, %-8s  white: %08X  half white, half black: %08X\n", n, n, names[f],
+        scale_to_1x1(n, 0xFFFFFFFFu, 0xFFFFFFFFu, filters[f]),
+        scale_to_1x1(n, 0xFFFFFFFFu, 0xFF000000u, filters[f]));
+}
+```
+
+A white image should stay `FFFFFFFF`, and an image that is half white and half black should become about `FF808080`:
+
+| Source | Filter | White image | Half white, half black |
+|---|---|---|---|
+| 64x64 | nearest | `FFFFFFFF` | `FF9F9F9F` |
+| 64x64 | bilinear | `FFFFFFFF` | `FF8F8F8F` |
+| 64x64 | bicubic | `FFFFFFFF` | `FF8D8D8D` |
+| 64x64 | Lanczos | `FFFFFFFF` | `FF949494` |
+| 200x200 | nearest | `FFFFFFFF` | `FF9B9B9B` |
+| 200x200 | bilinear | `FFFFFFFF` | `FFB3B3B3` |
+| 200x200 | bicubic | `FFFFFFFF` | `FFCCCCCC` |
+| 200x200 | Lanczos | `FFFFFFFF` | `FFA7A7A7` |
+| 256x256 | nearest | **`00000000`** | **`00000000`** |
+| 256x256 | bilinear | `FFFFFFFF` | `FFDFDFDF` |
+| 256x256 | bicubic | `FFFFFFFF` | `FFCCCCCC` |
+| 256x256 | Lanczos | `FFFFFFFF` | `FFEAEAEA` |
+
+400x400 gives the same values as 256x256.
+
+**Suggested fix:** round the running total instead of each weight. The sum is then always 256 and rounding errors don't
+accumulate, so the strongest weight doesn't have to be corrected:
+
+```cpp
+double wTotal = 0.0;
+int32_t iTotal = 0;
+
+for (j = wIndex; j < wCount; j++) {
+  wTotal += wData[j];
+
+  int32_t iPrevious = iTotal;
+  iTotal = Math::round_to_int(wTotal / wSum * 256.0);
+  int32_t w = iTotal - iPrevious;
+
+  // Remove zero weight from the beginning of the list.
+  if (w == 0 && wIndex == j) {
+    wIndex++;
+    left++;
+    continue;
+  }
+
+  weight_list[j - wIndex] = w;
+  is_unbound |= w;
+}
+```
+
+`iStrongest`, `iSum`, `iMax`, `wScale` and the correction after the loop are no longer needed. With this change all
+"half white, half black" results above become `FF808080` and white stays white, on both branches.
+
+Things to consider:
+
+* The output changes a little at ordinary sizes too. For a smooth 512 pixel wide image scaled to 768 and to 256 pixels, 9
+  to 48% of the color values changed, by at most 2 of 255.
+* The mean error on random noise reduced 64x in both directions is 0.3 to 0.4 of 255. Before it was 4.6 (bilinear) to 26
+  (Lanczos).
+* Weights are still multiples of 1/256, so some pixels get no weight if more than 256 contribute in one direction. Noise
+  reduced 400x in one direction only has a mean error of 1.1 to 1.5 (before: 81 to 128). More precise weights would fix
+  this, but all pixel loops would have to change.
+* Bicubic enlargement from 960x540 to 1920x1080 took 9.5 ms instead of 7.4, because small weights are no longer dropped.
+  Other cases took about the same time.
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`; timings on Windows with MSVC.
+
+---
+
+## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4) - optional
+
+**Title:** Three bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, lost gradient stops, `create_from_data()`)
+
+The `dev` branch (f4ac0ed) doesn't have these bugs, so this is only relevant if there will be another 0.21.x release. All
+were found on `master` (58ca946).
+
+### 1. Counter-clockwise polygons, box arrays and rectangle arrays read out of bounds
+
+`bl_path_add_geometry()` reads arrays backwards if the direction is not clockwise. It starts at `src + n - 1`, but here `n`
+is the number of path commands (`count + 1` for polygons, `count * 5` for boxes and rectangles), not the number of items.
+Polygons get one garbage point and lose their first one:
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  // Only the first three points are passed to Blend2D.
+  BLPoint pts[5] = {{10, 10}, {90, 10}, {50, 80}, {-1, -1}, {-2, -2}};
+  BLPath path;
+  path.add_polygon(pts, 3, BL_GEOMETRY_DIRECTION_CCW);
+  for (size_t i = 0; i + 1 < path.size(); i++)
+    printf("(%g, %g)\n", path.vertex_data()[i].x, path.vertex_data()[i].y);
+}
+```
+
+Prints `(-1, -1) (50, 80) (90, 10)` instead of `(50, 80) (90, 10) (10, 10)`. AddressSanitizer reports a
+heap-buffer-overflow for `add_polygon()`, `add_box_array()` and `add_rect_array()`, both int and double.
+
+**Fix:** `src += array->size - 1` in these six places of `path.cpp`. Polylines are right, as `n` is the number of points.
+
+### 2. Gradient stops are lost
+
+* **Removing a stop from a shared gradient removes all of them.** `bl_gradient_remove_stops_by_index()` doesn't set the
+  size of the new copy. Fix: `new_impl->size = after_count;` before `replace_instance()`.
+* **The last stop is dropped if stops are not sorted.** The final loop in `copy_unsafe_stops()` ends at `n - 1`. Fix:
+  `i < n`.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLGradient a(BLLinearGradientValues(0, 0, 100, 0));
+  a.add_stop(0.0, BLRgba32(0xFFFF0000u));
+  a.add_stop(0.5, BLRgba32(0xFF00FF00u));
+  a.add_stop(1.0, BLRgba32(0xFF0000FFu));
+
+  BLGradient b(a);
+  b.remove_stop(1);
+  printf("%zu stops (expected 2)\n", b.size()); // Prints 0.
+
+  BLGradientStop stops[3] = {
+    BLGradientStop(1.0, BLRgba32(0xFF0000FFu)),
+    BLGradientStop(0.0, BLRgba32(0xFFFF0000u)),
+    BLGradientStop(0.5, BLRgba32(0xFF00FF00u))
+  };
+  BLGradient c(BLLinearGradientValues(0, 0, 100, 0));
+  c.assign_stops(stops, 3);
+  printf("%zu stops (expected 3)\n", c.size()); // Prints 2.
+}
+```
+
+### 3. `BLImage::create_from_data()` called again with different access
+
+If the image already uses external data that is not shared, its impl is reused. `init_ref_count_to_base()` updates the
+immutable flag, but not the reference count, which is 1 for mutable and 3 for immutable data. If the access changes:
+
+* The impl leaks (96 bytes) and the destroy function of the second buffer is never called.
+* Read-write, then read-only: the image is still writable, so drawing writes to the read-only buffer.
+* Read-only, then read-write: drawing goes to a copy and never reaches the buffer.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+static void BL_CDECL on_destroy(void* impl, void* external_data, void* user_data) noexcept {
+  printf("  destroyed: %s\n", static_cast<const char*>(user_data));
+}
+
+static void test(BLDataAccessFlags first, BLDataAccessFlags second) {
+  static uint32_t buf1[16], buf2[16];
+  buf2[0] = 0;
+  {
+    BLImage img;
+    img.create_from_data(4, 4, BL_FORMAT_PRGB32, buf1, 16, first, on_destroy, (void*)"first");
+    img.create_from_data(4, 4, BL_FORMAT_PRGB32, buf2, 16, second, on_destroy, (void*)"second");
+    BLContext ctx(img);
+    ctx.fill_all(BLRgba32(0xFFFFFFFFu));
+    ctx.end();
+  }
+  printf("  pixel in the second buffer: %08X\n", buf2[0]);
+}
+
+int main() {
+  printf("read-write, then read-only (the buffer must stay 00000000):\n");
+  test(BL_DATA_ACCESS_RW, BL_DATA_ACCESS_READ);
+  printf("read-only, then read-write (the buffer must become FFFFFFFF):\n");
+  test(BL_DATA_ACCESS_READ, BL_DATA_ACCESS_RW);
+}
+```
+
+Prints `FFFFFFFF` in the first case and `00000000` in the second. "destroyed: second" is never printed.
+
+**Fix:** `header->ref_count = header->base_ref_count_value();` at the end of `init_ref_count_to_base()`.
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
