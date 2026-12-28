@@ -669,6 +669,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
 * **Upstream bug reports for B1 to B7 - DRAFTED 2026-12-27, not sent.** See `docs/upstream-bug-reports.md`.
   * All seven were reproduced on unmodified upstream `master` (58ca946, v0.21.3, the version this branch is based on).
   * Upstream's `dev` branch (f4ac0ed, 2026-12-26, version 0.22.0) already fixes B1, B2 and B4. It still has B3, B5, B6 and B7; our fixes work there too (only the small test programs were run).
+  * Two older `fill_mask()` fixes are also covered: global alpha ignored with threads (`6b4f04a`, still broken in `dev`) and a leaked mask image with threads (fixed here in F3, already fixed in `dev`).
   * `dev` renames many files and changes the public API (for example `BLDataAccessFlags` is now `BLDataAccessMode`, `BLPath::size()` is gone), so moving this branch to it will be a large merge.
 
 ### Task 1.2 proposed design

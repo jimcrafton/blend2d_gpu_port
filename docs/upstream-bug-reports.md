@@ -1,9 +1,10 @@
-# Upstream bug reports (B1 to B7)
+# Upstream bug reports
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-B1 to B7 are bugs in upstream Blend2D that we fixed on `float_backend`. Each one was reproduced with a small program on
-unmodified upstream code, and the same program is clean on our branch.
+These are bugs in upstream Blend2D that we fixed on `float_backend`: B1 to B7, and two `fill_mask()` bugs that were fixed
+earlier (`6b4f04a` and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
+program is clean on our branch.
 
 | Bug | Subject | `master` 58ca946 (v0.21.3) | `dev` f4ac0ed (2026-12-26) | Report |
 |---|---|---|---|---|
@@ -14,10 +15,12 @@ unmodified upstream code, and the same program is clean on our branch.
 | B5 | Scaling A8 images to a narrow width | broken | **broken** | 2 |
 | B6 | Unaligned reads when scaling A8 images | broken | **broken** | 2 |
 | B7 | Large reductions of 8-bit images | broken | **broken** | 3 |
+| - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
+| - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1 to 3 matter most, as upstream's next version still has these bugs. Report 4 is only useful if there will be
+* Reports 1, 2, 3 and 5 matter most, as upstream's next version still has these bugs. Report 4 is only useful if there will be
   another 0.21.x release.
 * `dev` changes often: check that the bugs are still there.
 * Searches of the existing issues (open and closed) on 2026-12-27 found no report of any of these bugs.
@@ -237,9 +240,9 @@ Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`; timings on Windows wit
 
 ---
 
-## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4) - optional
+## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, mask leak) - optional
 
-**Title:** Three bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, lost gradient stops, `create_from_data()`)
+**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, lost gradient stops, `create_from_data()`, mask leak)
 
 The `dev` branch (f4ac0ed) doesn't have these bugs, so this is only relevant if there will be another 0.21.x release. All
 were found on `master` (58ca946).
@@ -343,5 +346,98 @@ int main() {
 Prints `FFFFFFFF` in the first case and `00000000` in the second. "destroyed: second" is never printed.
 
 **Fix:** `header->ref_count = header->base_ref_count_value();` at the end of `init_ref_count_to_base()`.
+
+### 4. `BLContext::fill_mask()` leaks the mask image if the context uses threads
+
+`fill_clipped_box_masked_a<kAsync>()` retains the mask image, but `kRetainsMaskImageData` is never set, so
+`release_batch_fetch_data()` doesn't release it. LeakSanitizer reports the mask of this program as leaked:
+
+```cpp
+#include <blend2d/blend2d.h>
+
+int main() {
+  BLImage mask(64, 64, BL_FORMAT_A8);
+  BLImage img(64, 64, BL_FORMAT_PRGB32);
+
+  BLContextCreateInfo info {};
+  info.thread_count = 2;
+
+  BLContext ctx(img, info);
+  ctx.fill_mask(BLPointI(0, 0), mask, BLRgba32(0xFFFFFFFFu));
+  ctx.end();
+}
+```
+
+**Fix:** after `retain_impl()`, set the flag and mark the command, as only marked commands are checked:
+
+```cpp
+command->add_flags(RenderCommandFlags::kRetainsMaskImageData);
+ctx_impl->worker_mgr().command_appender().mark_fetch_data();
+```
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
+
+---
+
+## Report 5: fill_mask and global alpha
+
+**Title:** `BLContext::fill_mask()` ignores global alpha if the context uses threads
+
+If a pixel aligned A8 mask is filled by a context with one or more threads, global alpha has no effect. Without threads
+the result is right.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+#include <string.h>
+
+static void test(uint32_t thread_count, double alpha) {
+  BLImage mask(64, 64, BL_FORMAT_A8);
+  BLImageData d;
+  mask.make_mutable(&d);
+  for (int y = 0; y < 64; y++)
+    memset(static_cast<uint8_t*>(d.pixel_data) + y * d.stride, 0x80, 64);
+
+  BLContextCreateInfo info {};
+  info.thread_count = thread_count;
+
+  BLImage img(64, 64, BL_FORMAT_PRGB32);
+  BLContext ctx(img, info);
+  ctx.clear_all();
+  ctx.set_global_alpha(alpha);
+  ctx.fill_mask(BLPointI(0, 0), mask, BLRgba32(0xFFFFFFFFu));
+  ctx.end();
+
+  img.get_data(&d);
+  printf("threads=%u alpha=%g: %08X\n", thread_count, alpha, *static_cast<const uint32_t*>(d.pixel_data));
+}
+
+int main() {
+  for (uint32_t thread_count = 0; thread_count <= 2; thread_count++) {
+    test(thread_count, 1.0);
+    test(thread_count, 0.5);
+  }
+}
+```
+
+| Threads | Alpha 1.0 | Alpha 0.5 | Expected with alpha 0.5 |
+|---|---|---|---|
+| 0 | `80808080` | `40404040` | `40404040` |
+| 1 | `80808080` | **`80808080`** | `40404040` |
+| 2 | `80808080` | **`80808080`** | `40404040` |
+
+**Cause:** the asynchronous `fillBoxMaskA()` (`rendercommandprocasync_p.h`, on `dev` `render_command_proc_async_p.h`)
+chooses the two mask commands the wrong way round. `kVMaskA8WithGA` means that the mask is already multiplied with global
+alpha, so it's only right if alpha is 255. The synchronous version does this correctly.
+
+**Suggested fix:**
+
+```cpp
+command.alpha() >= 255 ? Pipeline::MaskCommandType::kVMaskA8WithGA : Pipeline::MaskCommandType::kVMaskA8WithoutGA
+```
+
+With this change the results with and without threads are the same on both branches.
 
 Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
