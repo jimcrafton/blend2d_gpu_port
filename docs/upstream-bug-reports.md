@@ -2,8 +2,8 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed on `float_backend`: B1 to B7, and two `fill_mask()` bugs that were fixed
-earlier (`6b4f04a` and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
+These are bugs in upstream Blend2D that we fixed: B1 to B8, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
 | Bug | Subject | `master` 58ca946 (v0.21.3) | `dev` f4ac0ed (2026-12-26) | Report |
@@ -15,12 +15,14 @@ program is clean on our branch.
 | B5 | Scaling A8 images to a narrow width | broken | **broken** | 2 |
 | B6 | Unaligned reads when scaling A8 images | broken | **broken** | 2 |
 | B7 | Large reductions of 8-bit images | broken | **broken** | 3 |
+| B8 | `replace_stop()` removes the stop although it fails | broken | **broken** | 6 |
+| B8 | Wrong results of comparing gradients (two causes) | broken | fixed | 4 (optional) |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3 and 5 matter most, as upstream's next version still has these bugs. Report 4 is only useful if there will be
+* Reports 1, 2, 3, 5 and 6 matter most, as upstream's next version still has these bugs. Report 4 is only useful if there will be
   another 0.21.x release.
 * `dev` changes often: check that the bugs are still there.
 * Searches of the existing issues (open and closed) on 2026-12-27 found no report of any of these bugs.
@@ -240,9 +242,9 @@ Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`; timings on Windows wit
 
 ---
 
-## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, mask leak) - optional
+## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, part of B8, mask leak) - optional
 
-**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, lost gradient stops, `create_from_data()`, mask leak)
+**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, gradients, `create_from_data()`, mask leak)
 
 The `dev` branch (f4ac0ed) doesn't have these bugs, so this is only relevant if there will be another 0.21.x release. All
 were found on `master` (58ca946).
@@ -375,6 +377,32 @@ command->add_flags(RenderCommandFlags::kRetainsMaskImageData);
 ctx_impl->worker_mgr().command_appender().mark_fetch_data();
 ```
 
+### 5. Comparing gradients gives wrong results
+
+* **Different gradients are equal.** `bl_gradient_equals()` compares stops and the matrix, but not the values (points, radii,
+  angle).
+* **An empty gradient is not equal to a default constructed one**, because the whole `info` is compared, which includes flags
+  that depend on how the impl was allocated.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLGradient a(BLLinearGradientValues(0, 0, 100, 0));
+  BLGradient b(BLLinearGradientValues(0, 0, 200, 0));
+  printf("different points: %d (expected 0)\n", a == b); // Prints 1.
+
+  BLGradient c;
+  BLGradient d;
+  d.add_stop(0.5, BLRgba32(0xFFFFFFFFu));
+  d.reset_stops();
+  printf("both empty: %d (expected 1)\n", c == d); // Prints 0.
+}
+```
+
+**Fix:** compare `_d.fields()` instead of `_d.info`, and compare the values that the gradient type uses.
+
 Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
 
 ---
@@ -439,5 +467,43 @@ command.alpha() >= 255 ? Pipeline::MaskCommandType::kVMaskA8WithGA : Pipeline::M
 ```
 
 With this change the results with and without threads are the same on both branches.
+
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
+
+---
+
+## Report 6: gradient replace_stop (B8)
+
+**Title:** `BLGradient::replace_stop()` removes the stop if it fails because of an invalid offset
+
+If the offset is outside of 0 to 1 or NaN, `replace_stop()` returns `BL_ERROR_INVALID_VALUE`, but the stop is already gone.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLGradient g(BLLinearGradientValues(0, 0, 100, 0));
+  g.add_stop(0.0, BLRgba32(0xFFFF0000u));
+  g.add_stop(1.0, BLRgba32(0xFF0000FFu));
+
+  BLResult r = g.replace_stop(0, 2.0, BLRgba32(0xFFFFFFFFu));
+  printf("failed=%d stops=%zu (expected 2)\n", r != BL_SUCCESS, g.size()); // Prints failed=1 stops=1.
+}
+```
+
+**Cause:** if the offset changes, `bl_gradient_replace_stop_rgba64()` removes the stop and then calls
+`bl_gradient_add_stop_rgba64()`, which is the first function that checks the offset.
+
+**Suggested fix:** check it at the start of `bl_gradient_replace_stop_rgba64()`, next to the check of the index:
+
+```cpp
+if (BL_UNLIKELY(!(offset >= 0.0 && offset <= 1.0)))
+  return bl_make_error(BL_ERROR_INVALID_VALUE);
+```
+
+With this change the gradient keeps both stops on both branches.
 
 Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.

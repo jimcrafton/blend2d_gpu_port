@@ -566,7 +566,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Fix:** two lines in `core/gradient.cpp`. Upstream code (Blend2D 0.21.2), so consider reporting it there.
   * **Tests:** new units `gradient_assign_stops` (all arrays of up to 5 stops at 4 offsets) and `gradient_remove_stops` (all ranges, shared and not shared). Each fix is caught when reverted; ASAN/UBSAN reported nothing.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (69 of 70 units). ThreadSanitizer and newui suites not run.
-  * **Found, not fixed:** `bl_gradient_equals()` ignores the values of the gradient (points, radii, angle), so two different gradients can compare equal.
+  * **Found (fixed by B8):** `bl_gradient_equals()` ignores the values of the gradient (points, radii, angle), so two different gradients can compare equal.
 
 * **Task F8-B - HDR gradient stops - DONE 2026-12-26 (confirmed by the engineer).**
   * **API:** `bl_gradient_add_stop_rgba()`, `bl_gradient_replace_stop_rgba()`, `bl_gradient_get_stop_rgba()`; in C++ `add_stop()` and `replace_stop()` accept `BLRgba`, and `stop_rgba_at(i)` reads any stop as `BLRgba`. RGB is not clamped, alpha is clamped to 0..1, NaN / infinity / a bad offset return `BL_ERROR_INVALID_VALUE` and leave the gradient unchanged.
@@ -577,7 +577,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Tests:** new unit `gradient_float_stops` (2000 random sequences of 40 edits compared with a simple model, on gradients that are shared and not shared, plus invalid input, getters and equality). `bl_test_context_float` (538637 checks with JIT, 537701 without) uses float stops in the precision, coverage, operator and thread (0, 1, 2, 4, 8) tests. All 13 deliberate defects were caught. ASAN/UBSAN and ThreadSanitizer reported nothing.
   * **Gradients without float stops are bit-identical to before:** 8-bit (GCC no-JIT) and float (MSVC and GCC) hashes did not change. On D3D12 a gradient with HDR stops matches its clamped version in 18 of 18 scenes (scratch program, not in the repo).
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (70 of 71 units). newui suites and benchmarks not run.
-  * **Found, not fixed (upstream code):**
+  * **Found (upstream code; the first is fixed by B3, the others by B8):**
     * `reserve(n)` on a gradient that is shared writes past the end of the new memory block if `n` is less than the number of stops (heap corruption, confirmed by AddressSanitizer). Fixed by B3.
     * `replace_stop()` with a 32-bit or 64-bit color and an invalid offset returns an error, but the stop is already removed.
     * A default constructed gradient is not equal to a gradient whose stops were all removed.
@@ -678,6 +678,15 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Rendering hashes (GCC, no JIT):** 8-bit and float unchanged.
   * **19 benchmark workloads, F7-B build against the current one (5 default runs, 3 with tolerance 0.01, 3 with 8 threads):** float takes 0.66x to 0.67x of the time on average; no consistent slowdown of 8-bit or D3D12; differences between contexts unchanged.
   * **Not run:** newui on the D3D12 context (its GPU branch is not on this machine), any NVIDIA GPU since the float work started.
+  * The engineer merged `float_backend` into `master` afterwards.
+
+* **Bug fix B8 - comparing gradients and replace_stop() - WRITTEN 2026-12-27 on `master`, waiting for the engineer's confirmation.** All in `core/gradient.cpp`; rendering is not affected.
+  * **Different gradients were equal:** `bl_gradient_equals()` ignored points, radii and angles, which also affected `BLVar`. It now compares the values that the gradient type uses. The others must be ignored, because a deep copy doesn't preserve them.
+  * **`replace_stop()` lost a stop:** with an invalid offset it returned an error, but the stop was already removed. The offset is now checked first.
+  * **An empty gradient was not equal to a default constructed one:** the comparison included flags that depend on how the data was allocated. Now it only compares the type, extend mode and transform type.
+  * **Origin:** upstream code; drafts are in `docs/upstream-bug-reports.md`. Upstream's `dev` branch already fixes the comparison, but not `replace_stop()`.
+  * **Tests:** new units `gradient_equality` and `gradient_replace_stop_failure`; `gradient_float_stops` now also compares values and empty gradients. 10 planted defects: 9 caught by the units, the other one (null pointer passed to `memcmp`) only by UBSAN. ASAN/UBSAN reported nothing on all gradient units.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and benchmarks not run.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

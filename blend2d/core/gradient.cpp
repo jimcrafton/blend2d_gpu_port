@@ -559,7 +559,8 @@ static BLResult add_stop(BLGradientCore* self, double offset, const BLRgba64& rg
 
 // Replaces a stop, `color` is null if the color is described by `rgba64`.
 static BLResult replace_stop(BLGradientCore* self, size_t index, double offset, const BLRgba64& rgba64, const BLRgba* color) noexcept {
-  if (BL_UNLIKELY(index >= get_size(self)))
+  // The offset must be checked before the stop is removed, otherwise the stop would be lost on failure.
+  if (BL_UNLIKELY(index >= get_size(self) || !(offset >= 0.0 && offset <= 1.0)))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
   // After this nothing has to be allocated, because adding a stop after another one was removed fits the capacity.
@@ -1085,7 +1086,7 @@ BL_API_IMPL BLResult bl_gradient_replace_stop_rgba(BLGradientCore* self, size_t 
   using namespace bl::GradientInternal;
   BL_ASSERT(self->_d.is_gradient());
 
-  if (BL_UNLIKELY(!(offset >= 0.0 && offset <= 1.0) || !bl::Math::is_finite(rgba->r, rgba->g, rgba->b, rgba->a)))
+  if (BL_UNLIKELY(!bl::Math::is_finite(rgba->r, rgba->g, rgba->b, rgba->a)))
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
   BLRgba color = normalize_color(*rgba);
@@ -1178,15 +1179,28 @@ BL_API_IMPL bool bl_gradient_equals(const BLGradientCore* a, const BLGradientCor
   const BLGradientPrivateImpl* a_impl = get_impl(a);
   const BLGradientPrivateImpl* b_impl = get_impl(b);
 
-  if (a->_d.info != b->_d.info)
+  // Only compare fields (type, extend mode, and transform type), because flags depend on how the impl was allocated.
+  if (a->_d.fields() != b->_d.fields())
     return false;
 
   if (a_impl == b_impl)
     return true;
 
+  // Values that are not used by the gradient type are ignored, because they are not preserved by a deep copy.
+  size_t value_count = value_count_table[get_gradient_type(a)];
+  if (memcmp(a_impl->values, b_impl->values, value_count * sizeof(double)) != 0)
+    return false;
+
   size_t size = a_impl->size;
   unsigned eq = unsigned(a_impl->transform == b_impl->transform) & unsigned(size == b_impl->size);
-  if (!eq || memcmp(a_impl->stops, b_impl->stops, size * sizeof(BLGradientStop)) != 0)
+  if (!eq)
+    return false;
+
+  // Stops of a default constructed gradient are null.
+  if (!size)
+    return true;
+
+  if (memcmp(a_impl->stops, b_impl->stops, size * sizeof(BLGradientStop)) != 0)
     return false;
 
   // Floating point colors are only used if there is a stop that needs them, so if only one gradient uses them the
