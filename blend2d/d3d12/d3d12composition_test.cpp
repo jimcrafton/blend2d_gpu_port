@@ -276,10 +276,6 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
       return op == BL_COMP_OP_COLOR_DODGE ? 16u : op == BL_COMP_OP_COLOR_BURN ? 4u : 0u;
     };
 
-    // Upstream bug: the CPU's MINUS leaves the fully covered interior of an antialiased solid fill unchanged (its edges,
-    // and rect fills, are composited). Those pixels are skipped; the interiors are compared by the exact table test.
-    uint32_t minus_skipped = 0;
-
     BLImage pattern_image;
     EXPECT_SUCCESS(blend_fill_image(pattern_image, 64, 64, BL_FORMAT_PRGB32, [](uint32_t x, uint32_t y) { return blend_random_pixel(x, y, 7u, false); }));
 
@@ -294,9 +290,7 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
 
     for (BLFormat target : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32 }) {
       const bool opaque_dst = target == BL_FORMAT_XRGB32;
-      // MINUS draws one shape per scene, so a pixel the CPU skipped is not drawn over by a later shape.
-      for (uint32_t op = kBlendFirst; op <= kBlendLast; op++)
-      for (uint32_t shapes = op == BL_COMP_OP_MINUS ? 1u : 0x3Fu; shapes <= 0x3Fu; shapes = op == BL_COMP_OP_MINUS ? shapes << 1 : 0x40u) {
+      for (uint32_t op = kBlendFirst; op <= kBlendLast; op++) {
         BLImage cpu, gpu;
         auto dst_fn = [opaque_dst](uint32_t x, uint32_t y) { return blend_dest_pixel(x + 40u, y + 40u, opaque_dst); };
         EXPECT_SUCCESS(blend_fill_image(cpu, 200, 120, target, dst_fn));
@@ -313,13 +307,13 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
               star.line_to(50 + 42 * cos(a), 60 + 42 * sin(a));
           }
           star.close();
-          if (r == BL_SUCCESS && (shapes & 0x01u)) r = ctx.fill_path(star, BLRgba32(0xC0E08030u));
-          if (r == BL_SUCCESS && (shapes & 0x02u)) r = ctx.fill_circle(140, 40, 33.3, BLRgba32(0xFF3060A0u));
-          if (r == BL_SUCCESS && (shapes & 0x04u)) r = ctx.fill_round_rect(BLRoundRect(105.5, 70.25, 80, 40, 9), linear);
-          if (r == BL_SUCCESS && (shapes & 0x08u)) r = ctx.fill_ellipse(60, 95, 45, 18, radial);
+          if (r == BL_SUCCESS) r = ctx.fill_path(star, BLRgba32(0xC0E08030u));
+          if (r == BL_SUCCESS) r = ctx.fill_circle(140, 40, 33.3, BLRgba32(0xFF3060A0u));
+          if (r == BL_SUCCESS) r = ctx.fill_round_rect(BLRoundRect(105.5, 70.25, 80, 40, 9), linear);
+          if (r == BL_SUCCESS) r = ctx.fill_ellipse(60, 95, 45, 18, radial);
           if (r == BL_SUCCESS) r = ctx.set_global_alpha(0.6);
-          if (r == BL_SUCCESS && (shapes & 0x10u)) r = ctx.fill_circle(100, 60, 25.5, BLPattern(pattern_image));
-          if (r == BL_SUCCESS && (shapes & 0x20u)) r = ctx.stroke_circle(100, 60, 50, BLRgba32(0xA0FFFFFFu));
+          if (r == BL_SUCCESS) r = ctx.fill_circle(100, 60, 25.5, BLPattern(pattern_image));
+          if (r == BL_SUCCESS) r = ctx.stroke_circle(100, 60, 50, BLRgba32(0xA0FFFFFFu));
           return r;
         });
         EXPECT_TRUE(ok);
@@ -332,10 +326,6 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
         uint32_t worst = 0, bad = 0, bx = 0, by = 0;
         for (uint32_t y = 0; y < 120; y++) {
           for (uint32_t x = 0; x < 200; x++) {
-            if (op == BL_COMP_OP_MINUS && blend_pixel_at(dc, x, y) == dst_fn(x, y) && blend_pixel_at(dg, x, y) != dst_fn(x, y)) {
-              minus_skipped++;
-              continue;
-            }
             const uint32_t d = blend_pixel_diff(blend_pixel_at(dg, x, y), blend_pixel_at(dc, x, y), opaque_dst);
             if (d > limit && !bad++) {
               bx = x;
@@ -345,14 +335,13 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
           }
         }
         const uint32_t allowed = aa_singular_pixels(op);
-        INFO("  %-12s %s target, shapes %02X: max diff %u, %u pixels above %u (allowed %u)%s", blend_op_name(op), opaque_dst ? "XRGB32" : "PRGB32",
-             shapes, worst, bad, limit, allowed, bad > allowed ? ", FAILED" : "");
+        INFO("  %-12s %s target: max diff %u, %u pixels above %u (allowed %u)%s", blend_op_name(op), opaque_dst ? "XRGB32" : "PRGB32",
+             worst, bad, limit, allowed, bad > allowed ? ", FAILED" : "");
         if (bad)
           INFO("    first at (%u,%u): gpu %08X cpu %08X", bx, by, blend_pixel_at(dg, bx, by), blend_pixel_at(dc, bx, by));
         EXPECT_LE(bad, allowed);
       }
     }
-    INFO("  MINUS: %u interior pixels skipped (left unchanged by the CPU)", minus_skipped);
   }
 
   INFO("Blend modes merged with every other operator in one group match one draw per group");

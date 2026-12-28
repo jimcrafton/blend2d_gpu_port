@@ -4242,15 +4242,11 @@ void CompOpPart::v_mask_proc_rgba32_vec(Pixel& out, PixelCount n, PixelFlags fla
         pc->v_add_i16(dv, dv, sv);
         pc->v_mul_u16(dv, dv, vm);
 
-        pc->vZeroAlphaW(vm, vm);
-        pc->v_inv255_u16(vm, vm);
+        // NOTE: `vm` can be immutable, and it can hold the coverage of more pixels than `n`, so don't change it.
+        pc->vZeroAlphaW(xv, vm);
+        pc->v_inv255_u16(xv, xv);
 
-        pc->v_mul_u16(yv, yv, vm);
-
-        if (bl_test_flag(coverage_flags, PixelCoverageFlags::kImmutable)) {
-          pc->v_inv255_u16(vm[0], vm[0]);
-          pc->v_swizzle_u32x4(vm[0], vm[0], swizzle(2, 2, 0, 0));
-        }
+        pc->v_mul_u16(yv, yv, xv);
 
         pc->v_add_i16(dv, dv, yv);
         pc->v_div255_u16(dv);

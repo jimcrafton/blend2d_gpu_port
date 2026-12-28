@@ -180,6 +180,8 @@ grep confirms nothing is left.
 2. MINUS leaves the fully covered interior of an antialiased solid fill unchanged; its edges, and rect fills, are
    composited. The antialiasing test draws MINUS one shape per scene and skips those pixels. The exact table covers
    the interior.
+   (Fixed by B10 on 2026-12-28. It only happened with AVX-512; the test now draws all shapes in one scene and compares
+   every pixel.)
 
 **Suites.**
 

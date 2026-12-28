@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B9, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B10, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -18,16 +18,17 @@ program is clean on our branch.
 | B8 | `replace_stop()` removes the stop although it fails | broken | **broken** | 6 |
 | B8 | Wrong results of comparing gradients (two causes) | broken | fixed | 4 (optional) |
 | B9 | `PIN_LIGHT` crashes with AVX-512 | broken | **broken** | 7 (Blend2D), 8 (asmjit) |
+| B10 | `MINUS` skips the interior of shapes with AVX-512 | broken | **broken** | 9 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6 and 7 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
-* Searches of the existing issues (open and closed) on 2026-12-27 found no report of any of these bugs.
+* Searches of the existing issues (open and closed) on 2026-12-27 (for report 9 on 2026-12-28) found no report of any of these bugs.
 * The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
 
 The text below each line "Title" is meant to be pasted as it is.
@@ -594,3 +595,52 @@ int main() {
 Tested on c5e044a. Blend2D runs into this with `BL_COMP_OP_PIN_LIGHT`.
 
 Environment: Linux x86-64, GCC 15.2, AMD Zen 5 CPU.
+
+---
+
+## Report 9: MINUS with AVX-512 (B10)
+
+**Title:** `BL_COMP_OP_MINUS` doesn't draw the interior of circles and paths on AVX-512
+
+If the CPU supports AVX-512, filling a circle or a path with `MINUS` only draws its edges and a few pixels next to them.
+The interior stays unchanged. This affects solid colors and gradients, on `PRGB32` and `XRGB32` images. Rectangles are fine,
+and so are CPUs without AVX-512.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(64, 64, BL_FORMAT_PRGB32);
+  BLContext ctx(image);
+  ctx.fill_all(BLRgba32(0xFFC0C0C0u));
+
+  ctx.set_comp_op(BL_COMP_OP_MINUS);
+  ctx.fill_circle(32, 32, 30, BLRgba32(0xFF204060u));
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+  const uint32_t* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + 32 * data.stride);
+  printf("%08X (expected FFA08060)\n", row[32]); // Prints FFC0C0C0.
+}
+```
+
+**Cause:** the `MINUS` variant with mask and destination alpha changes `vm`, even if the coverage is immutable, and
+restores it with 256-bit instructions. `FillAnalyticPart` keeps the coverage of 8 pixels in a 512-bit register, and the
+restore clears its upper half. The pixels that follow then look like they are not covered, so they are skipped.
+
+**Suggested fix:** don't change `vm`. In `compoppart.cpp` (on `dev` `comp_op_part.cpp`), use `xv`, which is free at that
+point, and remove the code that restores `vm[0]`:
+
+```cpp
+pc->vZeroAlphaW(xv, vm);
+pc->v_inv255_u16(xv, xv);
+pc->v_mul_u16(yv, yv, xv);
+```
+
+With this change the program prints the expected color on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.

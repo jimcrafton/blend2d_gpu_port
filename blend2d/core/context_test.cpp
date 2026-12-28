@@ -853,6 +853,35 @@ static void test_context_prgb128f_refused() {
 }
 
 #if !defined(BL_BUILD_NO_JIT)
+// Calls `fn` with the default runtime first, and then with an isolated JIT runtime for each supported CPU feature level.
+template<typename Fn>
+static void for_each_jit_cpu_level(Fn&& fn) {
+  BLContextCreateInfo create_info {};
+  fn(create_info);
+
+#if defined(BL_JIT_ARCH_X86)
+  static constexpr uint32_t x86_features[] = {
+    BL_RUNTIME_CPU_FEATURE_X86_SSE2,
+    BL_RUNTIME_CPU_FEATURE_X86_SSSE3,
+    BL_RUNTIME_CPU_FEATURE_X86_SSE4_1,
+    BL_RUNTIME_CPU_FEATURE_X86_AVX,
+    BL_RUNTIME_CPU_FEATURE_X86_AVX2,
+    BL_RUNTIME_CPU_FEATURE_X86_AVX512
+  };
+
+  BLRuntimeSystemInfo system_info {};
+  EXPECT_SUCCESS(BLRuntime::query_system_info(&system_info));
+
+  create_info.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME | BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES;
+  for (uint32_t feature : x86_features) {
+    if (system_info.cpu_features & feature) {
+      create_info.cpu_features = feature;
+      fn(create_info);
+    }
+  }
+#endif // BL_JIT_ARCH_X86
+}
+
 static BL_INLINE uint32_t pin_light_component(uint32_t d, uint32_t s) noexcept {
   return s * 2u <= 255u ? bl_min(d, s * 2u) : bl_max(d, s * 2u - 255u);
 }
@@ -932,38 +961,215 @@ static void test_context_pin_light_opaque() {
 
   static constexpr int span_widths[] = { 259, 7, 1 };
 
-  auto test_all = [](const BLContextCreateInfo& create_info) {
+  for_each_jit_cpu_level([](const BLContextCreateInfo& create_info) {
     for (uint32_t style = 0; style < 4; style++) {
       for (int span_width : span_widths) {
         test_context_pin_light_opaque_with(create_info, style, span_width);
       }
     }
-  };
+  });
+}
 
-  BLContextCreateInfo create_info {};
-  test_all(create_info);
+// Returns a premultiplied pixel that depends on the position, `min_alpha` of 255 makes all pixels opaque.
+static BL_INLINE uint32_t comp_op_dst_pixel(int x, int y, uint32_t min_alpha) noexcept {
+  uint32_t h = (uint32_t(x) * 2654435761u) ^ (uint32_t(y) * 2246822519u);
+  h ^= h >> 15;
 
-#if defined(BL_JIT_ARCH_X86)
-  static constexpr uint32_t x86_features[] = {
-    BL_RUNTIME_CPU_FEATURE_X86_SSE2,
-    BL_RUNTIME_CPU_FEATURE_X86_SSSE3,
-    BL_RUNTIME_CPU_FEATURE_X86_SSE4_1,
-    BL_RUNTIME_CPU_FEATURE_X86_AVX,
-    BL_RUNTIME_CPU_FEATURE_X86_AVX2,
-    BL_RUNTIME_CPU_FEATURE_X86_AVX512
-  };
+  uint32_t a = (h >> 24) | min_alpha;
+  uint32_t r = ((h >> 16) & 0xFFu) * a / 255u;
+  uint32_t g = ((h >>  8) & 0xFFu) * a / 255u;
+  uint32_t b = ((h      ) & 0xFFu) * a / 255u;
+  return BLRgba32(r, g, b, a).value;
+}
 
-  BLRuntimeSystemInfo system_info {};
-  EXPECT_SUCCESS(BLRuntime::query_system_info(&system_info));
+static void comp_op_create_dst(BLImage& dst, int w, int h, BLFormat format) noexcept {
+  BLImageData data;
+  EXPECT_SUCCESS(dst.create(w, h, format));
+  EXPECT_SUCCESS(dst.make_mutable(&data));
 
-  create_info.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME | BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES;
-  for (uint32_t feature : x86_features) {
-    if (system_info.cpu_features & feature) {
-      create_info.cpu_features = feature;
-      test_all(create_info);
+  for (int y = 0; y < h; y++) {
+    uint8_t* line = static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+    for (int x = 0; x < w; x++) {
+      if (format == BL_FORMAT_A8)
+        line[x] = uint8_t(comp_op_dst_pixel(x, y, 0u) >> 24);
+      else
+        reinterpret_cast<uint32_t*>(line)[x] = comp_op_dst_pixel(x, y, format == BL_FORMAT_XRGB32 ? 0xFFu : 0x40u);
     }
   }
-#endif // BL_JIT_ARCH_X86
+}
+
+// Fills a triangle with MINUS, which has a fully covered span of a different width in each row, and checks these spans.
+static void test_context_minus_spans_with(const BLContextCreateInfo& create_info, BLFormat format, BLRgba32 color, bool use_gradient) {
+  static constexpr int kSize = 80;
+  static constexpr int kLeft = 3;
+
+  BLImage dst;
+  comp_op_create_dst(dst, kSize, kSize, format);
+
+  BLPath path;
+  EXPECT_SUCCESS(path.move_to(kLeft, 0));
+  EXPECT_SUCCESS(path.line_to(kSize, kSize - kLeft));
+  EXPECT_SUCCESS(path.line_to(kLeft, kSize - kLeft));
+  EXPECT_SUCCESS(path.close());
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_MINUS));
+
+  if (use_gradient) {
+    BLGradient gradient(BLLinearGradientValues(0.0, 0.0, kSize, 0.0));
+    EXPECT_SUCCESS(gradient.add_stop(0.0, color));
+    EXPECT_SUCCESS(gradient.add_stop(1.0, color));
+    EXPECT_SUCCESS(ctx.fill_path(path, gradient));
+  }
+  else {
+    EXPECT_SUCCESS(ctx.fill_path(path, color));
+  }
+  EXPECT_SUCCESS(ctx.end());
+
+  BLImageData data;
+  EXPECT_SUCCESS(dst.get_data(&data));
+
+  uint32_t sa = color.a();
+  uint32_t check_mask = format == BL_FORMAT_XRGB32 ? 0x00FFFFFFu : 0xFFFFFFFFu;
+
+  // Dca' = Clamp(Dca - Sca) + Sca.(1 - Da)
+  auto component = [](uint32_t d, uint32_t s, uint32_t da) noexcept {
+    return (d > s ? d - s : 0u) + (s * (255u - da) + 127u) / 255u;
+  };
+
+  for (int y = 0; y < kSize - kLeft; y++) {
+    const uint32_t* line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+
+    for (int x = kLeft; x < kLeft + y; x++) {
+      BLRgba32 d(comp_op_dst_pixel(x, y, format == BL_FORMAT_XRGB32 ? 0xFFu : 0x40u));
+      BLRgba32 expected(
+        component(d.r(), (color.r() * sa + 127u) / 255u, d.a()),
+        component(d.g(), (color.g() * sa + 127u) / 255u, d.a()),
+        component(d.b(), (color.b() * sa + 127u) / 255u, d.a()),
+        d.a() + (sa * (255u - d.a()) + 127u) / 255u);
+
+      EXPECT_EQ(line[x] & check_mask, expected.value & check_mask)
+        .message("MINUS is wrong at [%d, %d] (cpu_features=0x%08X, format=%u, color=0x%08X, gradient=%d)",
+          x, y, create_info.cpu_features, uint32_t(format), color.value, int(use_gradient));
+    }
+  }
+}
+
+// MINUS changed the coverage of the pixels that follow, so AVX-512 pipelines skipped the interior of antialiased shapes.
+static void test_context_minus_spans() {
+  INFO("Testing MINUS with fully covered spans of antialiased shapes with various CPU features");
+
+  for_each_jit_cpu_level([](const BLContextCreateInfo& create_info) {
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32 }) {
+      for (uint32_t color : { 0xFF305020u, 0x80804020u }) {
+        test_context_minus_spans_with(create_info, format, BLRgba32(color), false);
+        test_context_minus_spans_with(create_info, format, BLRgba32(color), true);
+      }
+    }
+  });
+}
+
+static void comp_op_draw_shapes(const BLContextCreateInfo& create_info, BLImage& dst, BLFormat format, uint32_t comp_op, uint32_t style, double alpha, const BLImage& pattern_image) {
+  // NOTE: The width must be a multiple of 4. Known bugs with other widths, which are not tested here: SSE and AVX pipelines
+  // skip fully covered spans of A8 images, and SSE pipelines draw the last pixels of a clipped span on PRGB32 images wrong
+  // (SRC_IN, SRC_OUT, SRC_ATOP, XOR).
+  comp_op_create_dst(dst, 152, 100, format);
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(BLCompOp(comp_op)));
+  EXPECT_SUCCESS(ctx.set_global_alpha(alpha));
+
+  BLGradient gradient;
+  switch (style) {
+    case 0: EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0xFF305020u))); break;
+    case 1: EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0x80804020u))); break;
+    case 2: EXPECT_SUCCESS(gradient.create(BLLinearGradientValues(0.0, 0.0, 150.0, 40.0))); break;
+    case 3: EXPECT_SUCCESS(gradient.create(BLRadialGradientValues(75.0, 50.0, 65.0, 45.0, 85.0))); break;
+    case 4: EXPECT_SUCCESS(ctx.set_fill_style(BLPattern(pattern_image))); break;
+  }
+
+  if (style == 2 || style == 3) {
+    EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFF305020u)));
+    EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0x80C0F010u)));
+    EXPECT_SUCCESS(ctx.set_fill_style(gradient));
+  }
+
+  // The last circle is clipped by the image.
+  EXPECT_SUCCESS(ctx.fill_circle(20.3, 22.7, 7.4));
+  EXPECT_SUCCESS(ctx.fill_circle(62.1, 31.6, 24.2));
+  EXPECT_SUCCESS(ctx.fill_circle(135.8, 40.4, 33.9));
+
+  BLPath path;
+  EXPECT_SUCCESS(path.move_to(4.2, 58.1));
+  EXPECT_SUCCESS(path.line_to(110.7, 70.3));
+  EXPECT_SUCCESS(path.line_to(9.8, 97.6));
+  EXPECT_SUCCESS(path.line_to(60.5, 50.9));
+  EXPECT_SUCCESS(path.line_to(81.4, 95.2));
+  EXPECT_SUCCESS(path.close());
+  EXPECT_SUCCESS(ctx.fill_path(path));
+
+  EXPECT_SUCCESS(ctx.end());
+}
+
+static void test_context_comp_op_cpu_levels() {
+  INFO("Testing antialiased shapes with all composition operators, each CPU feature level against the default one");
+
+  // Components are not rounded in the same way at all levels (measured: up to 6 with radial gradients, otherwise 1).
+  static constexpr uint32_t kMaxDiff = 1;
+  static constexpr uint32_t kMaxDiffRadial = 8;
+
+  BLImage pattern_image(64, 64, BL_FORMAT_PRGB32);
+  {
+    BLContext ctx(pattern_image);
+    EXPECT_SUCCESS(ctx.clear_all());
+    EXPECT_SUCCESS(ctx.fill_all(BLRgba32(0x80A040E0u)));
+    EXPECT_SUCCESS(ctx.fill_circle(32, 32, 20, BLRgba32(0xFF20C080u)));
+    EXPECT_SUCCESS(ctx.end());
+  }
+
+  for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+    for (uint32_t comp_op = 0; comp_op <= BL_COMP_OP_MAX_VALUE; comp_op++) {
+      for (uint32_t style = 0; style < 5; style++) {
+        for (double alpha : { 1.0, 0.6 }) {
+          BLImage reference;
+          BLImageData ref_data {};
+
+          for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
+            if (reference.is_empty()) {
+              comp_op_draw_shapes(create_info, reference, format, comp_op, style, alpha, pattern_image);
+              EXPECT_SUCCESS(reference.get_data(&ref_data));
+              return;
+            }
+
+            BLImage dst;
+            BLImageData dst_data;
+            comp_op_draw_shapes(create_info, dst, format, comp_op, style, alpha, pattern_image);
+            EXPECT_SUCCESS(dst.get_data(&dst_data));
+
+            int bpp = format == BL_FORMAT_A8 ? 1 : 4;
+            uint32_t max_diff = 0;
+
+            for (int y = 0; y < dst.height(); y++) {
+              const uint8_t* a = static_cast<const uint8_t*>(ref_data.pixel_data) + intptr_t(y) * ref_data.stride;
+              const uint8_t* b = static_cast<const uint8_t*>(dst_data.pixel_data) + intptr_t(y) * dst_data.stride;
+
+              for (int i = 0; i < dst.width() * bpp; i++) {
+                // The unused byte of XRGB32 is ignored.
+                if (format != BL_FORMAT_XRGB32 || (i & 3) != 3)
+                  max_diff = bl_max(max_diff, uint32_t(bl_abs(int(a[i]) - int(b[i]))));
+              }
+            }
+
+            EXPECT_LE(max_diff, style == 3 ? kMaxDiffRadial : kMaxDiff)
+              .message("Different result (cpu_features=0x%08X, format=%u, comp_op=%u, style=%u, alpha=%g, max_diff=%u)",
+                create_info.cpu_features, uint32_t(format), comp_op, style, alpha, max_diff);
+          });
+        }
+      }
+    }
+  }
 }
 #endif // !BL_BUILD_NO_JIT
 
@@ -980,6 +1186,8 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_prgb128f_refused();
 #if !defined(BL_BUILD_NO_JIT)
   test_context_pin_light_opaque();
+  test_context_minus_spans();
+  test_context_comp_op_cpu_levels();
 #endif // !BL_BUILD_NO_JIT
 }
 
