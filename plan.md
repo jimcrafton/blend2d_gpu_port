@@ -672,6 +672,13 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * Two older `fill_mask()` fixes are also covered: global alpha ignored with threads (`6b4f04a`, still broken in `dev`) and a leaked mask image with threads (fixed here in F3, already fixed in `dev`).
   * `dev` renames many files and changes the public API (for example `BLDataAccessFlags` is now `BLDataAccessMode`, `BLPath::size()` is gone), so moving this branch to it will be a large merge.
 
+* **Checks of `float_backend` before merging into `master` - RUN 2026-12-27 (code as of 69870f5, no code changed).**
+  * **newui:** its `newui_tests` (branch `macport`, 871b2c9) built in scratch copies with newui's own Blend2D 0.21.2 and with this branch (D3D12 OFF). This branch: 1796 of 1796 pass in 3 runs. Own Blend2D: one clipboard test failed in 2 of 3 runs, a different one each time. Needs `/permissive` in newui, because upstream 0.21.3 requires C++20.
+  * **ThreadSanitizer (GCC, no JIT):** no warnings in the float and mt context tests and the units `context`, `analytic_rasterizer`, `image`, `image_scale`.
+  * **Rendering hashes (GCC, no JIT):** 8-bit and float unchanged.
+  * **19 benchmark workloads, F7-B build against the current one (5 default runs, 3 with tolerance 0.01, 3 with 8 threads):** float takes 0.66x to 0.67x of the time on average; no consistent slowdown of 8-bit or D3D12; differences between contexts unchanged.
+  * **Not run:** newui on the D3D12 context (its GPU branch is not on this machine), any NVIDIA GPU since the float work started.
+
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
 * New dir `blend2d/d3d12/`:
