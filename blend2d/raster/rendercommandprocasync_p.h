@@ -174,10 +174,11 @@ static BL_INLINE CommandStatus fill_box_u(ProcData& proc_data, const RenderComma
 
   if (y0 < y1) {
     CommandProcSync::fill_box_u(
-      *proc_data.work_data(), *command.pipe_dispatch_data(), command.alpha(), BLBoxI(box_u.x0, y0, box_u.x1, y1), command.get_pipe_fetch_data());
+      *proc_data.work_data(), *command.pipe_dispatch_data(), command.alpha(), BLBoxI(box_u.x0, y0, box_u.x1, y1),
+      command.has_flag(RenderCommandFlags::kExactBox), command.get_pipe_fetch_data());
   }
 
-  return CommandStatus(box_u.y1 <= int(proc_data.bandFixedY1()));
+  return CommandStatus(box_u.y1<= int(proc_data.bandFixedY1()));
 }
 
 static CommandStatus fillBoxMaskA(ProcData& proc_data, const RenderCommand& command) noexcept {

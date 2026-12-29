@@ -52,6 +52,9 @@ enum class RenderCommandFlags : uint8_t {
   //! No flags specified.
   kNoFlags = 0x00u,
 
+  //! The mask of a kFillBoxU command must not start before the box (the source has no pixels outside of it).
+  kExactBox = 0x01u,
+
   //! The command holds `_source.solid_data` (the operation is solid, but the data doesn't fit into the command).
   kHasSolidDataPtr = 0x08u,
 
@@ -196,9 +199,12 @@ struct RenderCommand {
     _type = RenderCommandType::kFillBoxA;
   }
 
-  BL_INLINE void init_fill_box_u(const BLBoxI& box_u) noexcept {
+  BL_INLINE void init_fill_box_u(const BLBoxI& box_u, bool exact_box) noexcept {
     _payload.box.box_i = box_u;
     _type = RenderCommandType::kFillBoxU;
+
+    if (exact_box)
+      add_flags(RenderCommandFlags::kExactBox);
   }
 
   //! Initializes FillAnalytic command.

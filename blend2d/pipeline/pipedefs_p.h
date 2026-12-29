@@ -671,10 +671,15 @@ struct FillData {
       Math::trunc_to_int(y0 * T(256)),
       Math::trunc_to_int(x1 * T(256)),
       Math::trunc_to_int(y1 * T(256)),
+      false,
       mask_data);
   }
 
-  bool init_box_u_8bpc_24x8(uint32_t alpha, int x0, int y0, int x1, int y1, BoxUToMaskData& mask_data) noexcept {
+  //! Initializes a mask that covers a box having 24.8 fixed-point coordinates.
+  //!
+  //! The mask can start up to 3 pixels before the box to make its width a multiple of 4, `exact_box` prevents that. It's
+  //! required by fetchers that can only fetch the pixels within the box (\ref FetchType::kPatternAlignedBlit).
+  bool init_box_u_8bpc_24x8(uint32_t alpha, int x0, int y0, int x1, int y1, bool exact_box, BoxUToMaskData& mask_data) noexcept {
     // The rendering engine should never pass out-of-range alpha.
     BL_ASSERT(alpha <= 255);
 
@@ -785,7 +790,7 @@ struct FillData {
     mask_ptr += 4;
     uint32_t wAlign = IntOps::align_up_diff(w, 4);
 
-    if (wAlign > ax0)
+    if (wAlign > ax0 || exact_box)
       wAlign = 0;
 
     ax0 -= wAlign;

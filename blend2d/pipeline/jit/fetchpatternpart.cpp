@@ -261,7 +261,9 @@ void FetchSimplePatternPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) no
   if (is_aligned_blit()) {
     // This is a special-case designed only for rectangular blits that never
     // go out of image bounds (this implies that no extend mode is applied).
-    BL_ASSERT(is_rect_fill());
+    //
+    // The fill type can also be a mask, but then it must cover exactly the
+    // blitted area, see `RenderCommandFlags::kExactBox`.
 
     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     f->stride       = pc->new_gpz("f.stride");       // Mem.
@@ -731,9 +733,7 @@ void FetchSimplePatternPart::start_at_x(const Gp& x) noexcept {
     // Blit AA
     // -------
 
-    // TODO: [JIT] OPTIMIZATION: Relax this constraint.
-    // Rectangular blits only.
-    BL_ASSERT(is_rect_fill());
+    // Nothing to do, each row starts at the first pixel of the blitted area.
   }
   else if (extend_x() == ExtendMode::kPad) {
     // Horizontal Pad

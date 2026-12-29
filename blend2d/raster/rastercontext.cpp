@@ -2810,47 +2810,48 @@ BL_INLINE BLResult fill_clipped_box_a<kAsync>(BLRasterContextImpl* ctx_impl, Dis
   return enqueue_command(ctx_impl, command, qy0, ds.fetch_data, [&](RenderCommand*) noexcept {});
 }
 
+// NOTE: `exact_box` must be true if the source has no pixels outside of the box, see `RenderCommandFlags::kExactBox`.
 template<RenderingMode kRM>
-static BL_INLINE BLResult fill_clipped_box_u(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept;
+static BL_INLINE BLResult fill_clipped_box_u(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u, bool exact_box = false) noexcept;
 
 template<>
-BL_INLINE BLResult fill_clipped_box_u<kSync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept {
+BL_INLINE BLResult fill_clipped_box_u<kSync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u, bool exact_box) noexcept {
   Pipeline::DispatchData dispatch_data;
   di.add_fill_type(Pipeline::FillType::kMask);
   BL_PROPAGATE(ensure_fetch_and_dispatch_data(ctx_impl, di.signature, ds.fetch_data, &dispatch_data));
 
-  return CommandProcSync::fill_box_u(ctx_impl->sync_work_data, dispatch_data, di.alpha, box_u, ds.fetch_data->get_pipeline_data());
+  return CommandProcSync::fill_box_u(ctx_impl->sync_work_data, dispatch_data, di.alpha, box_u, exact_box, ds.fetch_data->get_pipeline_data());
 }
 
 template<>
-BL_INLINE BLResult fill_clipped_box_u<kAsync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept {
+BL_INLINE BLResult fill_clipped_box_u<kAsync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u, bool exact_box) noexcept {
   RenderCommand* command = ctx_impl->worker_mgr->current_command();
 
   di.add_fill_type(Pipeline::FillType::kMask);
   BL_PROPAGATE(ensure_fetch_and_dispatch_data(ctx_impl, di.signature, ds.fetch_data, command->pipe_dispatch_data()));
 
   command->init_command(di.alpha);
-  command->init_fill_box_u(box_u);
+  command->init_fill_box_u(box_u, exact_box);
 
   uint8_t qy0 = uint8_t((box_u.y0) >> ctx_impl->command_quantization_shift_fp());
   return enqueue_command(ctx_impl, command, qy0, ds.fetch_data, [&](RenderCommand*) noexcept {});
 }
 
 template<RenderingMode kRM>
-static BL_INLINE BLResult fill_clipped_box_f(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept;
+static BL_INLINE BLResult fill_clipped_box_f(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u, bool exact_box = false) noexcept;
 
 template<>
-BL_INLINE BLResult fill_clipped_box_f<kSync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept {
+BL_INLINE BLResult fill_clipped_box_f<kSync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u, bool exact_box) noexcept {
   const RenderTargetInfo& rti = ctx_impl->render_target_info;
 
   if (is_fixed_box_aligned(box_u, rti.fpMaskI))
     return fill_clipped_box_a<kSync>(ctx_impl, di, ds, BLBoxI(box_u.x0 >> rti.fpShiftI, box_u.y0 >> rti.fpShiftI, box_u.x1 >> rti.fpShiftI, box_u.y1 >> rti.fpShiftI));
   else
-    return fill_clipped_box_u<kSync>(ctx_impl, di, ds, box_u);
+    return fill_clipped_box_u<kSync>(ctx_impl, di, ds, box_u, exact_box);
 }
 
 template<>
-BL_INLINE BLResult fill_clipped_box_f<kAsync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u) noexcept {
+BL_INLINE BLResult fill_clipped_box_f<kAsync>(BLRasterContextImpl* ctx_impl, DispatchInfo di, DispatchStyle ds, const BLBoxI& box_u, bool exact_box) noexcept {
   RenderCommand* command = ctx_impl->worker_mgr->current_command();
   command->init_command(di.alpha);
 
@@ -2864,7 +2865,7 @@ BL_INLINE BLResult fill_clipped_box_f<kAsync>(BLRasterContextImpl* ctx_impl, Dis
   }
   else {
     di.add_fill_type(Pipeline::FillType::kMask);
-    command->init_fill_box_u(box_u);
+    command->init_fill_box_u(box_u, exact_box);
   }
 
   BL_PROPAGATE(ensure_fetch_and_dispatch_data(ctx_impl, di.signature, ds.fetch_data, command->pipe_dispatch_data()));
@@ -4216,7 +4217,7 @@ static BLResult BL_CDECL blit_image_d_impl(BLContextImpl* base_impl, const BLPoi
       }
 
       prepare_non_solid_fetch(ctx_impl, di, ds, fetch_data.ptr());
-      return finalize_explicit_op<kRM>(ctx_impl, fetch_data.ptr(), fill_clipped_box_f<kRM>(ctx_impl, di, ds, BLBoxI(ix0, iy0, ix1, iy1)));
+      return finalize_explicit_op<kRM>(ctx_impl, fetch_data.ptr(), fill_clipped_box_f<kRM>(ctx_impl, di, ds, BLBoxI(ix0, iy0, ix1, iy1), is_aligned));
     }
 
     BLMatrix2D ft(ctx_impl->final_transform());

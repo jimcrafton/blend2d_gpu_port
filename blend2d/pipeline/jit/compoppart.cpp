@@ -2081,6 +2081,9 @@ void CompOpPart::v_mask_proc_a8_gp(Pixel& out, PixelFlags flags, const Gp& msk, 
 // =======================================================
 
 void CompOpPart::v_mask_proc_a8_vec(Pixel& out, PixelCount n, PixelFlags flags, const VecArray& vm_, PixelCoverageFlags coverage_flags, PixelPredicate& predicate) noexcept {
+  // Only used on AArch64.
+  bl_unused(coverage_flags);
+
   VecWidth vw = pc->vec_width_of(DataWidth::k16, n);
   size_t full_n = pc->vec_count_of(DataWidth::k16, n);
 
@@ -2128,12 +2131,10 @@ void CompOpPart::v_mask_proc_a8_vec(Pixel& out, PixelCount n, PixelFlags flags, 
       src_fetch(s, n, PixelFlags::kUA, predicate);
       dst_fetch(d, n, PixelFlags::kUA, predicate);
 
+      // NOTE: The mask must not be inverted in place, `vm` can be a part of a wider register that would be cleared.
       pc->v_mul_u16(sa, sa, vm);
-      pc->v_inv255_u16(vm, vm);
-      pc->v_mul_u16(da, da, vm);
-
-      if (bl_test_flag(coverage_flags, PixelCoverageFlags::kImmutable))
-        pc->v_inv255_u16(vm, vm);
+      pc->v_inv255_u16(xv, vm);
+      pc->v_mul_u16(da, da, xv);
 
       pc->v_add_i16(da, da, sa);
       pc->v_div255_u16(da);
@@ -2264,13 +2265,11 @@ void CompOpPart::v_mask_proc_a8_vec(Pixel& out, PixelCount n, PixelFlags flags, 
       pc->v_mul_u16(sa, sa, vm);
       pc->v_div255_u16(sa);
 
+      // NOTE: The mask must not be inverted in place, `vm` can be a part of a wider register that would be cleared.
       pc->v_inv255_u16(xv, da);
-      pc->v_inv255_u16(vm, vm);
+      pc->v_inv255_u16(yv, vm);
       pc->v_mul_u16(sa, sa, xv);
-      pc->v_mul_u16(da, da, vm);
-
-      if (bl_test_flag(coverage_flags, PixelCoverageFlags::kImmutable))
-        pc->v_inv255_u16(vm, vm);
+      pc->v_mul_u16(da, da, yv);
 
       pc->v_add_i16(da, da, sa);
       pc->v_div255_u16(da);

@@ -36,6 +36,10 @@ program is clean on our branch.
 * We also fixed issue #267 (B13, crash with nearly horizontal edges at some image widths), which `dev` already fixes. The
   issue only mentions images and patterns. We also saw crashes with gradients on `PRGB32` (SSE and AVX), and wrong pixels
   with solid colors and gradients on `A8` (AVX2). This could be added there as a comment.
+* We also fixed issues #274 (four `blit_image()` bugs) and #284 (B14), which `dev` already fixes. Issue #274 only mentions
+  `SRC_COPY` for the two `A8` bugs. The one with global alpha (AVX2, AVX-512) also affects `SRC_OUT` and `DST_ATOP`, the one
+  that uses blue instead of alpha (AVX-512 with VBMI) also affects `DST_ATOP` and `PLUS`. This could be added there as a
+  comment.
 
 The text below each line "Title" is meant to be pasted as it is.
 

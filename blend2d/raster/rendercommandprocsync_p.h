@@ -44,12 +44,12 @@ static BL_INLINE BLResult fill_box_a(WorkData& work_data, const Pipeline::Dispat
   return BL_SUCCESS;
 }
 
-static BL_INLINE BLResult fill_box_u(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const BLBoxI& box_u, const void* fetch_data) noexcept {
+static BL_INLINE BLResult fill_box_u(WorkData& work_data, const Pipeline::DispatchData& dispatch_data, uint32_t alpha, const BLBoxI& box_u, bool exact_box, const void* fetch_data) noexcept {
   Pipeline::FillData fill_data;
   Pipeline::BoxUToMaskData boxUToMaskData;
 
   if (work_data.is_8bpc()) {
-    if (!fill_data.init_box_u_8bpc_24x8(alpha, box_u.x0, box_u.y0, box_u.x1, box_u.y1, boxUToMaskData))
+    if (!fill_data.init_box_u_8bpc_24x8(alpha, box_u.x0, box_u.y0, box_u.x1, box_u.y1, exact_box, boxUToMaskData))
       return BL_SUCCESS;
   }
   else {

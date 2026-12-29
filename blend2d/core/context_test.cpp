@@ -852,6 +852,58 @@ static void test_context_prgb128f_refused() {
 #endif
 }
 
+// Returns a premultiplied pixel that depends on the position, `min_alpha` of 255 makes all pixels opaque.
+static BL_INLINE uint32_t comp_op_dst_pixel(int x, int y, uint32_t min_alpha) noexcept {
+  uint32_t h = (uint32_t(x) * 2654435761u) ^ (uint32_t(y) * 2246822519u);
+  h ^= h >> 15;
+
+  uint32_t a = (h >> 24) | min_alpha;
+  uint32_t r = ((h >> 16) & 0xFFu) * a / 255u;
+  uint32_t g = ((h >>  8) & 0xFFu) * a / 255u;
+  uint32_t b = ((h      ) & 0xFFu) * a / 255u;
+  return BLRgba32(r, g, b, a).value;
+}
+
+static void comp_op_create_dst(BLImage& dst, int w, int h, BLFormat format) noexcept {
+  BLImageData data;
+  EXPECT_SUCCESS(dst.create(w, h, format));
+  EXPECT_SUCCESS(dst.make_mutable(&data));
+
+  for (int y = 0; y < h; y++) {
+    uint8_t* line = static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
+    for (int x = 0; x < w; x++) {
+      if (format == BL_FORMAT_A8)
+        line[x] = uint8_t(comp_op_dst_pixel(x, y, 0u) >> 24);
+      else
+        reinterpret_cast<uint32_t*>(line)[x] = comp_op_dst_pixel(x, y, format == BL_FORMAT_XRGB32 ? 0xFFu : 0x40u);
+    }
+  }
+}
+
+// Returns the maximum difference of components of two 8-bit images that have the same size and format.
+static int max_pixel_diff(const BLImage& a, const BLImage& b) noexcept {
+  BLImageData a_data;
+  BLImageData b_data;
+  EXPECT_SUCCESS(a.get_data(&a_data));
+  EXPECT_SUCCESS(b.get_data(&b_data));
+
+  int max_diff = 0;
+  int row_size = a_data.size.w * (a_data.format == BL_FORMAT_A8 ? 1 : 4);
+
+  for (int y = 0; y < a_data.size.h; y++) {
+    const uint8_t* a_line = static_cast<const uint8_t*>(a_data.pixel_data) + intptr_t(y) * a_data.stride;
+    const uint8_t* b_line = static_cast<const uint8_t*>(b_data.pixel_data) + intptr_t(y) * b_data.stride;
+
+    for (int i = 0; i < row_size; i++) {
+      // The unused byte of XRGB32 is ignored.
+      if (a_data.format != BL_FORMAT_XRGB32 || (i & 3) != 3)
+        max_diff = bl_max(max_diff, bl_abs(int(a_line[i]) - int(b_line[i])));
+    }
+  }
+
+  return max_diff;
+}
+
 #if !defined(BL_BUILD_NO_JIT)
 // Calls `fn` with the default runtime first, and then with an isolated JIT runtime for each supported CPU feature level.
 template<typename Fn>
@@ -968,34 +1020,6 @@ static void test_context_pin_light_opaque() {
       }
     }
   });
-}
-
-// Returns a premultiplied pixel that depends on the position, `min_alpha` of 255 makes all pixels opaque.
-static BL_INLINE uint32_t comp_op_dst_pixel(int x, int y, uint32_t min_alpha) noexcept {
-  uint32_t h = (uint32_t(x) * 2654435761u) ^ (uint32_t(y) * 2246822519u);
-  h ^= h >> 15;
-
-  uint32_t a = (h >> 24) | min_alpha;
-  uint32_t r = ((h >> 16) & 0xFFu) * a / 255u;
-  uint32_t g = ((h >>  8) & 0xFFu) * a / 255u;
-  uint32_t b = ((h      ) & 0xFFu) * a / 255u;
-  return BLRgba32(r, g, b, a).value;
-}
-
-static void comp_op_create_dst(BLImage& dst, int w, int h, BLFormat format) noexcept {
-  BLImageData data;
-  EXPECT_SUCCESS(dst.create(w, h, format));
-  EXPECT_SUCCESS(dst.make_mutable(&data));
-
-  for (int y = 0; y < h; y++) {
-    uint8_t* line = static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride;
-    for (int x = 0; x < w; x++) {
-      if (format == BL_FORMAT_A8)
-        line[x] = uint8_t(comp_op_dst_pixel(x, y, 0u) >> 24);
-      else
-        reinterpret_cast<uint32_t*>(line)[x] = comp_op_dst_pixel(x, y, format == BL_FORMAT_XRGB32 ? 0xFFu : 0x40u);
-    }
-  }
 }
 
 // Fills a triangle with MINUS, which has a fully covered span of a different width in each row, and checks these spans.
@@ -1379,7 +1403,190 @@ static void test_context_flat_edges() {
     }
   });
 }
+
+// Blits an image of each width up to 70 pixels at integer coordinates.
+static void test_context_blit_cpu_levels() {
+  INFO("Testing image blits with all composition operators, each CPU feature level against the default one");
+
+  static constexpr int kMaxWidth = 70;
+  static constexpr int kRows = 3;
+  static constexpr int kDstWidth = kMaxWidth + 8;
+  static constexpr int kDstHeight = kMaxWidth * kRows;
+
+  for (BLFormat src_format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+    BLImage src;
+    comp_op_create_dst(src, kMaxWidth + 5, kDstHeight + 5, src_format);
+
+    for (BLFormat dst_format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+      for (uint32_t comp_op = 0; comp_op <= BL_COMP_OP_MAX_VALUE; comp_op++) {
+        for (double alpha : { 1.0, 0.6 }) {
+          BLImage reference;
+
+          for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
+            BLImage dst;
+            comp_op_create_dst(dst, kDstWidth, kDstHeight, dst_format);
+
+            BLContext ctx;
+            EXPECT_SUCCESS(ctx.begin(dst, create_info));
+            EXPECT_SUCCESS(ctx.set_comp_op(BLCompOp(comp_op)));
+            EXPECT_SUCCESS(ctx.set_global_alpha(alpha));
+
+            for (int w = 1; w <= kMaxWidth; w++) {
+              int y = (w - 1) * kRows;
+              EXPECT_SUCCESS(ctx.blit_image(BLPointI(w & 7, y), src, BLRectI(5, y + 5, w, kRows)));
+            }
+            EXPECT_SUCCESS(ctx.end());
+
+            if (reference.is_empty()) {
+              reference = dst;
+              return;
+            }
+
+            int max_diff = max_pixel_diff(reference, dst);
+            EXPECT_LE(max_diff, 1)
+              .message("Different result (cpu_features=0x%08X, dst_format=%u, src_format=%u, comp_op=%u, alpha=%g, max_diff=%d)",
+                create_info.cpu_features, uint32_t(dst_format), uint32_t(src_format), comp_op, alpha, max_diff);
+          });
+        }
+      }
+    }
+  }
+}
 #endif // !BL_BUILD_NO_JIT
+
+// Creates an image that has `margin` columns before the pixels that are used by the test.
+//
+// The image uses a separate allocation of the exact size. Pipelines written in C++ can read pixels before the image without
+// changing the output, only AddressSanitizer finds that, and only if there is no margin.
+static void create_clipped_blit_src(BLImage& src, int w, int h, int margin, BLFormat format) noexcept {
+  int full_width = w + margin;
+  int bpp = format == BL_FORMAT_PRGB128F ? 16 : format == BL_FORMAT_A8 ? 1 : 4;
+  intptr_t stride = intptr_t(full_width) * bpp;
+
+  uint8_t* pixel_data = static_cast<uint8_t*>(malloc(size_t(stride) * size_t(h)));
+  EXPECT_NOT_NULL(pixel_data);
+
+  for (int y = 0; y < h; y++) {
+    uint8_t* line = pixel_data + intptr_t(y) * stride;
+    for (int x = 0; x < full_width; x++) {
+      uint32_t pixel = comp_op_dst_pixel(x, y, format == BL_FORMAT_XRGB32 ? 0xFFu : 0u);
+
+      if (format == BL_FORMAT_PRGB128F) {
+        BLRgba32 c(pixel);
+        float* components = reinterpret_cast<float*>(line) + x * 4;
+
+        components[0] = float(c.r()) / 255.0f;
+        components[1] = float(c.g()) / 255.0f;
+        components[2] = float(c.b()) / 255.0f;
+        components[3] = float(c.a()) / 255.0f;
+      }
+      else if (format == BL_FORMAT_A8) {
+        line[x] = uint8_t(pixel >> 24);
+      }
+      else {
+        reinterpret_cast<uint32_t*>(line)[x] = pixel;
+      }
+    }
+  }
+
+  EXPECT_SUCCESS(src.create_from_data(full_width, h, format, pixel_data, stride, BL_DATA_ACCESS_READ,
+    [](void*, void* external_data, void*) noexcept { free(external_data); }, nullptr));
+}
+
+// Blits images at integer coordinates that are clipped by boxes with fractional coordinates. The result must be the same
+// as if the same area is filled with a pattern, which doesn't use the fetcher designed for aligned blits.
+//
+// NOTE: The clip box is only fractional if functions that accept floating point coordinates are used, functions that accept
+// integers round it to whole pixels.
+static void test_context_blit_fractional_clip_with(const BLContextCreateInfo& create_info, const BLImage* src_images, int count, int margin, BLFormat src_format) {
+  static constexpr int kCellHeight = 6;
+  bool is_reference = src_format != BL_FORMAT_PRGB128F && (create_info.flags & BL_CONTEXT_CREATE_FLAG_DISABLE_JIT) != 0;
+
+  for (BLFormat dst_format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+    for (BLCompOp comp_op : { BL_COMP_OP_SRC_OVER, BL_COMP_OP_SRC_COPY, BL_COMP_OP_XOR, BL_COMP_OP_PLUS }) {
+      // The reference pipeline only supports SRC_OVER and SRC_COPY.
+      if (is_reference && comp_op != BL_COMP_OP_SRC_OVER && comp_op != BL_COMP_OP_SRC_COPY)
+        continue;
+
+      for (double alpha : { 1.0, 0.6 }) {
+        BLImage images[2];
+
+        for (uint32_t i = 0; i < 2; i++) {
+          comp_op_create_dst(images[i], count + 16, count * kCellHeight, dst_format);
+
+          BLContext ctx;
+          EXPECT_SUCCESS(ctx.begin(images[i], create_info));
+          EXPECT_SUCCESS(ctx.set_comp_op(comp_op));
+          EXPECT_SUCCESS(ctx.set_global_alpha(alpha));
+
+          for (int n = 0; n < count; n++) {
+            const BLImage& src = src_images[n];
+
+            int w = src.width() - margin;
+            int h = src.height();
+            int x = 8 + (n & 3);
+            int y = n * kCellHeight;
+
+            // Every third image is also clipped by more than one pixel from the left.
+            int skip = (n % 3) == 2 ? 2 : 0;
+            int clip_h = 1 + (n / 4) % h;
+
+            BLRectI area(margin, 0, w, h);
+            EXPECT_SUCCESS(ctx.save());
+            EXPECT_SUCCESS(ctx.clip_to_rect(BLRect(x + skip + 0.3, y + 0.3, w - skip - 0.6, clip_h - 0.6)));
+
+            if (i == 0) {
+              BLPattern pattern(src, area, BL_EXTEND_MODE_PAD, BLMatrix2D::make_translation(x, y));
+              EXPECT_SUCCESS(ctx.fill_rect(BLRect(x, y, w, h), pattern));
+            }
+            else {
+              EXPECT_SUCCESS(ctx.blit_image(BLPoint(x, y), src, area));
+            }
+            EXPECT_SUCCESS(ctx.restore());
+          }
+          EXPECT_SUCCESS(ctx.end());
+        }
+
+        int max_diff = max_pixel_diff(images[0], images[1]);
+        EXPECT_LE(max_diff, 1)
+          .message("Clipped blit is wrong (flags=0x%08X, cpu_features=0x%08X, thread_count=%u, dst_format=%u, src_format=%u, margin=%d, comp_op=%u, alpha=%g, max_diff=%d)",
+            create_info.flags, create_info.cpu_features, create_info.thread_count, uint32_t(dst_format), uint32_t(src_format), margin, uint32_t(comp_op), alpha, max_diff);
+      }
+    }
+  }
+}
+
+static void test_context_blit_fractional_clip() {
+  INFO("Testing image blits clipped by a box with fractional coordinates");
+
+  static constexpr int kCount = 40;
+
+  for (BLFormat src_format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8, BL_FORMAT_PRGB128F }) {
+    for (int margin : { 0, 4 }) {
+      BLImage src_images[kCount];
+      for (int n = 0; n < kCount; n++) {
+        create_clipped_blit_src(src_images[n], n + 1, 5, margin, src_format);
+      }
+
+      for (uint32_t thread_count : { 0u, 2u }) {
+        auto run = [&](BLContextCreateInfo create_info) {
+          create_info.thread_count = thread_count;
+          test_context_blit_fractional_clip_with(create_info, src_images, kCount, margin, src_format);
+        };
+
+        BLContextCreateInfo no_jit_info {};
+        no_jit_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+        run(no_jit_info);
+
+#if !defined(BL_BUILD_NO_JIT)
+        // Floating point pipelines don't use JIT.
+        if (src_format != BL_FORMAT_PRGB128F)
+          for_each_jit_cpu_level(run);
+#endif // !BL_BUILD_NO_JIT
+      }
+    }
+  }
+}
 
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
@@ -1392,12 +1599,14 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_style_release();
   test_context_stroke_options_threads();
   test_context_prgb128f_refused();
+  test_context_blit_fractional_clip();
 #if !defined(BL_BUILD_NO_JIT)
   test_context_pin_light_opaque();
   test_context_minus_spans();
   test_context_comp_op_cpu_levels();
   test_context_a8_row_alignment();
   test_context_flat_edges();
+  test_context_blit_cpu_levels();
 #endif // !BL_BUILD_NO_JIT
 }
 
