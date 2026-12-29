@@ -1782,6 +1782,183 @@ static void test_context_radial_gradient_transform() {
 #endif // !BL_BUILD_NO_JIT
 }
 
+// The unused byte of XRGB32 pixels can have any value. Draws the same scene to several bands of a single image, the bands
+// only differ in the unused byte of the destination and source pixels, so they must have the same content.
+//
+// NOTE: The scene only uses coordinates and transformations that are exact, so moving it by whole pixels has no effect.
+static void test_context_xrgb32_unused_byte_with(const BLContextCreateInfo& create_info, BLFormat dst_format, BLCompOp comp_op) {
+  static constexpr int kSrcW = 67;
+  static constexpr int kSrcH = 9;
+  static constexpr int kCellW = kSrcW + 3;
+  static constexpr int kCellH = kSrcH + 1;
+  static constexpr int kStyleCount = 15;
+  static constexpr int kShapeCount = 4;
+  static constexpr int kBandH = kStyleCount * kCellH;
+  static constexpr int kWidth = kShapeCount * kCellW;
+
+  // Unused bytes of the destination and source, the first band is the reference.
+  static constexpr uint32_t bands[][2] = { { 0xFF, 0xFF }, { 0xFF, 0x00 }, { 0xFF, 0x80 }, { 0x00, 0xFF }, { 0x80, 0xFF } };
+
+  // Only XRGB32 has the unused byte.
+  int band_count = dst_format == BL_FORMAT_XRGB32 ? 5 : 3;
+
+  BLImage dst;
+  BLImageData dst_data;
+  comp_op_create_dst(dst, kWidth, kBandH * band_count, dst_format);
+  EXPECT_SUCCESS(dst.make_mutable(&dst_data));
+
+  auto dst_line = [&](int y) noexcept { return static_cast<uint8_t*>(dst_data.pixel_data) + intptr_t(y) * dst_data.stride; };
+  size_t bpp = dst_format == BL_FORMAT_A8 ? 1 : 4;
+
+  for (int y = kBandH; y < kBandH * band_count; y++) {
+    memcpy(dst_line(y), dst_line(y % kBandH), size_t(kWidth) * bpp);
+  }
+
+  if (dst_format == BL_FORMAT_XRGB32) {
+    for (int y = 0; y < kBandH * band_count; y++) {
+      uint32_t* line = reinterpret_cast<uint32_t*>(dst_line(y));
+      for (int x = 0; x < kWidth; x++) {
+        line[x] = (line[x] & 0x00FFFFFFu) | (bands[y / kBandH][0] << 24);
+      }
+    }
+  }
+
+  BLImage mask;
+  comp_op_create_dst(mask, kSrcW, kSrcH, BL_FORMAT_A8);
+
+  BLGradient gradient(BLLinearGradientValues(0, 0, kSrcW, 0));
+  EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0x20FF8020u)));
+  EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xE02040FFu)));
+
+  BLPath path;
+  EXPECT_SUCCESS(path.move_to(kSrcW, 0.25));
+  EXPECT_SUCCESS(path.line_to(kSrcW * 0.5, kSrcH));
+  EXPECT_SUCCESS(path.line_to(0.5, 4.5));
+  EXPECT_SUCCESS(path.close());
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(comp_op));
+
+  for (int band = 0; band < band_count; band++) {
+    BLImage src;
+    BLImageData src_data;
+    EXPECT_SUCCESS(src.create(kSrcW, kSrcH, BL_FORMAT_XRGB32));
+    EXPECT_SUCCESS(src.make_mutable(&src_data));
+
+    for (int y = 0; y < kSrcH; y++) {
+      uint32_t* line = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(src_data.pixel_data) + intptr_t(y) * src_data.stride);
+      for (int x = 0; x < kSrcW; x++) {
+        line[x] = (comp_op_dst_pixel(x + 100, y + 100, 0xFFu) & 0x00FFFFFFu) | (bands[band][1] << 24);
+      }
+    }
+
+    // Images with a negative stride use a different nearest-neighbor fetcher.
+    BLImage bottom_up;
+    EXPECT_SUCCESS(bottom_up.create_from_data(kSrcW, kSrcH, BL_FORMAT_XRGB32,
+      static_cast<uint8_t*>(src_data.pixel_data) + intptr_t(kSrcH - 1) * src_data.stride, -src_data.stride));
+
+    for (int style = 0; style < kStyleCount; style++) {
+      for (int shape = 0; shape < kShapeCount; shape++) {
+        EXPECT_SUCCESS(ctx.save());
+        EXPECT_SUCCESS(ctx.translate(shape * kCellW, band * kBandH + style * kCellH));
+
+        if (shape == 1)
+          EXPECT_SUCCESS(ctx.set_global_alpha(0.6));
+
+        BLPattern pattern(style == 14 ? bottom_up : src, BL_EXTEND_MODE_PAD);
+        switch (style) {
+          case  4: EXPECT_SUCCESS(pattern.translate(0.25, 0.0)); break;
+          case  5: EXPECT_SUCCESS(pattern.translate(0.0, 0.25)); break;
+          case  6: EXPECT_SUCCESS(pattern.translate(20.25, 3.5)); break;
+          case  7: EXPECT_SUCCESS(pattern.translate(13.0, 2.0)); break;
+          case  8: EXPECT_SUCCESS(pattern.translate(13.0, 2.0)); break;
+          case  9: EXPECT_SUCCESS(pattern.translate(20.25, 3.5)); break;
+          case 10: EXPECT_SUCCESS(pattern.set_transform(BLMatrix2D(0.5, 0.5, -0.5, 0.5, 8.25, 0.5))); break;
+          case 11: EXPECT_SUCCESS(pattern.set_transform(BLMatrix2D(0.5, 0.5, -0.5, 0.5, 8.25, 0.5))); break;
+          case 12: EXPECT_SUCCESS(pattern.set_transform(BLMatrix2D(2.0, 0.0, 0.0, 2.0, 0.0, 0.0))); break;
+          case 13: EXPECT_SUCCESS(pattern.set_transform(BLMatrix2D(0.5, 0.5, -0.5, 0.5, 8.25, 0.5))); break;
+          case 14: EXPECT_SUCCESS(pattern.set_transform(BLMatrix2D(0.5, 0.5, -0.5, 0.5, 8.25, 0.5))); break;
+        }
+
+        if (style == 7 || style == 9 || style == 11)
+          EXPECT_SUCCESS(pattern.set_extend_mode(BL_EXTEND_MODE_REPEAT));
+
+        if (style == 8 || style == 13)
+          EXPECT_SUCCESS(pattern.set_extend_mode(BL_EXTEND_MODE_REFLECT));
+
+        if (style >= 12)
+          EXPECT_SUCCESS(ctx.set_pattern_quality(BL_PATTERN_QUALITY_NEAREST));
+
+        if (style == 0)
+          EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0xFF40A0E0u)));
+        else if (style == 1)
+          EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0x9040A0E0u)));
+        else if (style == 2)
+          EXPECT_SUCCESS(ctx.set_fill_style(gradient));
+        else
+          EXPECT_SUCCESS(ctx.set_fill_style(pattern));
+
+        if (shape == 2)
+          EXPECT_SUCCESS(ctx.fill_path(path));
+        else if (shape == 3)
+          EXPECT_SUCCESS(ctx.fill_mask(BLPointI(0, 0), mask));
+        else if (style == 3)
+          EXPECT_SUCCESS(ctx.blit_image(BLPointI(0, 0), src));
+        else
+          EXPECT_SUCCESS(ctx.fill_rect(BLRectI(0, 0, kSrcW, kSrcH)));
+
+        EXPECT_SUCCESS(ctx.restore());
+      }
+    }
+  }
+
+  EXPECT_SUCCESS(ctx.end());
+  EXPECT_SUCCESS(dst.make_mutable(&dst_data));
+
+  for (int y = kBandH; y < kBandH * band_count; y++) {
+    const uint8_t* a_line = dst_line(y % kBandH);
+    const uint8_t* b_line = dst_line(y);
+
+    for (int i = 0; i < kWidth * int(bpp); i++) {
+      if (dst_format == BL_FORMAT_XRGB32 && (i & 3) == 3)
+        continue;
+
+      int band = y / kBandH;
+      int x = i / int(bpp);
+      EXPECT_EQ(b_line[i], a_line[i])
+        .message("Unused byte of XRGB32 changes the result (flags=0x%08X, cpu_features=0x%08X, dst_format=%u, comp_op=%u, dst_byte=0x%02X, src_byte=0x%02X, style=%d, shape=%d, x=%d)",
+          create_info.flags, create_info.cpu_features, uint32_t(dst_format), uint32_t(comp_op), bands[band][0], bands[band][1], (y % kBandH) / kCellH, x / kCellW, x % kCellW);
+    }
+  }
+}
+
+static void test_context_xrgb32_unused_byte() {
+  INFO("Testing whether the unused byte of XRGB32 is ignored");
+
+  auto run = [](const BLContextCreateInfo& create_info) {
+    bool is_reference = (create_info.flags & BL_CONTEXT_CREATE_FLAG_DISABLE_JIT) != 0;
+
+    for (BLFormat dst_format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32, BL_FORMAT_A8 }) {
+      for (uint32_t comp_op = 0; comp_op <= BL_COMP_OP_MAX_VALUE; comp_op++) {
+        // The reference pipeline only supports SRC_OVER and SRC_COPY.
+        if (is_reference && comp_op != BL_COMP_OP_SRC_OVER && comp_op != BL_COMP_OP_SRC_COPY)
+          continue;
+
+        test_context_xrgb32_unused_byte_with(create_info, dst_format, BLCompOp(comp_op));
+      }
+    }
+  };
+
+  BLContextCreateInfo no_jit_info {};
+  no_jit_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+  run(no_jit_info);
+
+#if !defined(BL_BUILD_NO_JIT)
+  for_each_jit_cpu_level(run);
+#endif // !BL_BUILD_NO_JIT
+}
+
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
   BLContext ctx(img);
@@ -1795,6 +1972,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_prgb128f_refused();
   test_context_blit_fractional_clip();
   test_context_radial_gradient_transform();
+  test_context_xrgb32_unused_byte();
 #if !defined(BL_BUILD_NO_JIT)
   test_context_pin_light_opaque();
   test_context_minus_spans();

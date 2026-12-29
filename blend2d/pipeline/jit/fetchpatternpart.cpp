@@ -17,6 +17,19 @@ namespace bl::Pipeline::JIT {
 
 #define REL_PATTERN(FIELD) BL_OFFSET_OF(FetchData::Pattern, FIELD)
 
+// bl::Pipeline::JIT::FetchPatternPart - Helpers
+// =============================================
+
+// Satisfies RGBA32 pixels that were not loaded by `FetchUtils::fetch_pixel()` or `FetchUtils::fetch_pixels()`, which
+// already set the alpha channel of XRGB32 pixels. The unused byte of XRGB32 can have any value, so it must not be used
+// as alpha.
+static BL_NOINLINE void satisfy_pattern_pixels(PipeCompiler* pc, Pixel& p, PixelFlags flags, FormatExt format) noexcept {
+  if (format == FormatExt::kXRGB32) {
+    FetchUtils::fill_alpha_channel(pc, p);
+  }
+  FetchUtils::satisfy_pixels(pc, p, flags);
+}
+
 // bl::Pipeline::JIT::FetchPadRoRContext
 // =====================================
 
@@ -1070,7 +1083,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
           pc->v_srli_u16(pix0, pix0, 8);
 
           p.uc.init(pix0);
-          FetchUtils::satisfy_pixels(pc, p, flags);
+          satisfy_pattern_pixels(pc, p, flags, format());
         }
       }
       else if (is_pattern_fx()) {
@@ -1101,7 +1114,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
           pc->v_srli_u16(pix0, pix0, 8);
 
           p.uc.init(pix0);
-          FetchUtils::satisfy_pixels(pc, p, flags);
+          satisfy_pattern_pixels(pc, p, flags, format());
         }
       }
       else if (is_pattern_fx_fy()) {
@@ -1138,7 +1151,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
           pc->v_srli_u16(pix0, pix0, 8);
 
           p.uc.init(pix0);
-          FetchUtils::satisfy_pixels(pc, p, flags);
+          satisfy_pattern_pixels(pc, p, flags, format());
         }
       }
       break;
@@ -1172,7 +1185,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
           pCtx.end();
           fCtx.end();
 
-          FetchUtils::satisfy_pixels(pc, p, flags);
+          satisfy_pattern_pixels(pc, p, flags, format());
         }
 
         // Horizontal Pad | RoR - Fy
@@ -1249,7 +1262,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
             pc->v_srli_u16(pix0.uc, pix0.uc, 8);
 
             p.uc.init(pix0.uc[0], pix0.uc[1]);
-            FetchUtils::satisfy_pixels(pc, p, flags);
+            satisfy_pattern_pixels(pc, p, flags, format());
           }
         }
 
@@ -1322,7 +1335,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
             pc->v_srli_u16(pix0, pix0, 8);
 
             p.uc.init(pix0, pix1);
-            FetchUtils::satisfy_pixels(pc, p, flags);
+            satisfy_pattern_pixels(pc, p, flags, format());
           }
         }
 
@@ -1450,7 +1463,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
             pc->v_srli_u16(pix1, pix1, 8);
 
             p.uc.init(pix0, pix1);
-            FetchUtils::satisfy_pixels(pc, p, flags);
+            satisfy_pattern_pixels(pc, p, flags, format());
           }
         }
       }
@@ -1656,7 +1669,7 @@ void FetchSimplePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
           fCtx.end();
         }
 
-        FetchUtils::satisfy_pixels(pc, p, flags);
+        satisfy_pattern_pixels(pc, p, flags, format());
       }
       break;
     }
@@ -2083,7 +2096,7 @@ void FetchAffinePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
 
             p.uc.init(pc->new_vec128("pix0"));
             FetchUtils::filter_bilinear_argb32_1x(pc, p.uc[0], f->srctop, f->stride, v_idx, v_weights);
-            FetchUtils::satisfy_pixels(pc, p, flags);
+            satisfy_pattern_pixels(pc, p, flags, format());
           }
           break;
         }
@@ -2180,7 +2193,7 @@ void FetchAffinePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
           fCtx.fetch_pixel(mem_ptr(texPtr1, texOff1, _idx_shift));
           fCtx.end();
 
-          FetchUtils::satisfy_pixels(pc, p, flags);
+          satisfy_pattern_pixels(pc, p, flags, format());
           break;
         }
 
@@ -2235,7 +2248,7 @@ void FetchAffinePatternPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
             }
           });
 
-          FetchUtils::satisfy_pixels(pc, p, flags);
+          satisfy_pattern_pixels(pc, p, flags, format());
           break;
         }
 

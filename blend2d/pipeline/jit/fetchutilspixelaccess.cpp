@@ -2899,6 +2899,10 @@ void fetch_pixel(PipeCompiler* pc, Pixel& p, PixelFlags flags, PixelFetchInfo f_
         case FormatExt::kXRGB32: {
           pc->new_vec128_array(p.pc, 1, p.name(), "pc");
           pc->v_loada32(p.pc[0], s_mem);
+
+          if (f_info.format() == FormatExt::kXRGB32) {
+            fill_alpha_channel(pc, p);
+          }
           break;
         }
 

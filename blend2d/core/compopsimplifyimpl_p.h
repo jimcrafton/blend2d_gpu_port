@@ -459,10 +459,9 @@ struct CompOpSimplifyInfoImpl {
     return d == Fmt::kPRGB32 && s == Fmt::kZERO32 ? dst_copy(d, s) :
            d == Fmt::kPRGB32 && s == Fmt::kFRGB32 ? minus(Fmt::kPRGB32, Fmt::kPRGB32) :
 
-           d == Fmt::kXRGB32 && s == Fmt::kPRGB32 ? minus(Fmt::kPRGB32, Fmt::kPRGB32) :
            d == Fmt::kXRGB32 && s == Fmt::kZERO32 ? dst_copy(d, s) :
-           d == Fmt::kXRGB32 && s == Fmt::kFRGB32 ? minus(Fmt::kPRGB32, Fmt::kPRGB32) :
-           d == Fmt::kXRGB32 && s == Fmt::kXRGB32 ? minus(Fmt::kPRGB32, Fmt::kPRGB32) :
+           d == Fmt::kXRGB32 && s == Fmt::kFRGB32 ? minus(Fmt::kXRGB32, Fmt::kPRGB32) :
+           d == Fmt::kXRGB32 && s == Fmt::kXRGB32 ? minus(Fmt::kXRGB32, Fmt::kPRGB32) :
 
            d == Fmt::kA8 ? src_over(d, s) :
 

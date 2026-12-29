@@ -428,6 +428,52 @@ UNIT(d3d12_composition, BL_TEST_GROUP_RENDERING_CONTEXT) {
     }
   }
 
+  INFO("XRGB32 sources: the unused byte is ignored by every operator");
+  {
+    BLImage src[2];
+    for (uint32_t i = 0; i < 2; i++) {
+      const uint32_t unused = i == 0 ? 0xFF000000u : 0u;
+      EXPECT_SUCCESS(blend_fill_image(src[i], 64, 64, BL_FORMAT_XRGB32, [unused](uint32_t x, uint32_t y) { return (blend_source_pixel(x + 50u, y + 50u, true) & 0x00FFFFFFu) | unused; }));
+    }
+
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_XRGB32 }) {
+      const bool opaque = format == BL_FORMAT_XRGB32;
+      for (uint32_t op = 0; op <= BL_COMP_OP_MAX_VALUE; op++) {
+        // One column per kind of pattern: aligned, fractional, reflected, rotated.
+        BLImage images[2];
+        for (uint32_t i = 0; i < 2; i++) {
+          EXPECT_SUCCESS(blend_fill_image(images[i], 256, 64, format, [opaque](uint32_t x, uint32_t y) { return blend_dest_pixel(x, y, opaque); }));
+          BLContext ctx;
+          EXPECT_SUCCESS(blend_begin_d3d12(ctx, images[i]));
+          EXPECT_SUCCESS(ctx.set_comp_op(BLCompOp(op)));
+          for (uint32_t kind = 0; kind < 4; kind++) {
+            BLPattern pattern(src[i], kind == 2 ? BL_EXTEND_MODE_REFLECT : BL_EXTEND_MODE_PAD);
+            EXPECT_SUCCESS(pattern.translate(double(kind) * 64.0, 0.0));
+            if (kind == 1)
+              EXPECT_SUCCESS(pattern.translate(0.4, 0.3));
+            if (kind == 3)
+              EXPECT_SUCCESS(pattern.rotate(0.3));
+            EXPECT_SUCCESS(ctx.fill_rect(BLRectI(int(kind) * 64 + 2, 2, 60, 60), pattern));
+          }
+          EXPECT_SUCCESS(ctx.end());
+        }
+
+        BLImageData d0, d1;
+        EXPECT_SUCCESS(images[0].get_data(&d0));
+        EXPECT_SUCCESS(images[1].get_data(&d1));
+        uint32_t worst = 0;
+        for (uint32_t y = 0; y < 64; y++)
+          for (uint32_t x = 0; x < 256; x++) {
+            const uint32_t d = blend_pixel_diff(blend_pixel_at(d0, x, y), blend_pixel_at(d1, x, y), opaque);
+            worst = d > worst ? d : worst;
+          }
+        if (worst)
+          INFO("  op %u, target format %u: unused byte 00 vs FF max diff %u", op, uint32_t(format), worst);
+        EXPECT_EQ(worst, 0u);
+      }
+    }
+  }
+
   INFO("Resolved operators: a transparent source makes MULTIPLY a no-op and MODULATE a clear");
   {
     BLImage cpu, gpu;

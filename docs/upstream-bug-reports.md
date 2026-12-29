@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -23,16 +23,17 @@ program is clean on our branch.
 | B12 | `SRC_IN` and `SRC_OUT` at the right edge with SSE | broken | **broken** | 10 |
 | B15 | `MINUS` with solid colors gets the wrong alpha | broken | **broken** | 11 |
 | B16 | Rotated and skewed radial gradients are shifted | broken | **broken** | 12 |
+| B18 | The unused byte of XRGB32 is used as alpha | broken | **broken** | 13 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 to 12 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 13 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
-* Searches of the existing issues (open and closed) on 2026-12-27 and 2026-12-28 found no report of these bugs, except B11
+* Searches of the existing issues (open and closed) from 2026-12-27 to 2026-12-29 found no report of these bugs, except B11
   (issue #277). The searches can miss issues with other words: look through the titles of the newest issues before posting.
 * The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
 * We also fixed issue #267 (B13, crash with nearly horizontal edges at some image widths), which `dev` already fixes. The
@@ -831,5 +832,109 @@ BLPoint tp = BLPoint(inv.m20 + (xx + yx) * 0.5, inv.m21 + (xy + yy) * 0.5) - fp;
 ```
 
 With this change the program prints 240 four times on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 13: the unused byte of XRGB32 is used as alpha (B18)
+
+**Title:** JIT uses the unused byte of XRGB32 pixels as alpha
+
+The unused byte of `BL_FORMAT_XRGB32` pixels should be ignored, but the JIT pipelines use it as alpha in some cases. This is
+not visible if the byte is 255, but images from other sources often have 0 there:
+
+* **XRGB32 patterns:** nearly all composition operators are affected, including `SRC_OVER` and `SRC_COPY`. An opaque image
+  becomes transparent on a `PRGB32` target.
+* **XRGB32 targets:** `COLOR_BURN`, `COLOR_DODGE`, `DIFFERENCE`, `HARD_LIGHT`, `LINEAR_LIGHT`, `SOFT_LIGHT` and `MINUS` give
+  wrong colors.
+
+It happens at all CPU feature levels from SSE2 to AVX-512, and not without JIT.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+#include <initializer_list>
+
+static void fill(BLImage& image, uint32_t pixel) {
+  BLImageData data;
+  image.make_mutable(&data);
+  for (int i = 0; i < 4; i++)
+    static_cast<uint32_t*>(data.pixel_data)[i] = pixel;
+}
+
+static void print(const char* name, const BLImage& image, uint32_t mask) {
+  BLImageData data;
+  image.get_data(&data);
+  printf("%s: %08X\n", name, static_cast<const uint32_t*>(data.pixel_data)[0] & mask);
+}
+
+int main() {
+  // The most significant byte of XRGB32 pixels is not used, so its value must have no effect.
+  for (uint32_t unused : { 0xFF000000u, 0x00000000u }) {
+    BLImage src(4, 1, BL_FORMAT_XRGB32);
+    fill(src, unused | 0x204060u);
+
+    // XRGB32 as a source.
+    BLImage a(4, 1, BL_FORMAT_PRGB32);
+    BLContext ctx(a);
+    ctx.clear_all();
+    ctx.fill_all(BLPattern(src, BL_EXTEND_MODE_REFLECT));
+    ctx.end();
+    print("SRC_OVER", a, 0xFFFFFFFFu);
+
+    // XRGB32 as a destination.
+    BLImage b(4, 1, BL_FORMAT_XRGB32);
+    fill(b, unused | 0x8090A0u);
+    ctx.begin(b);
+    ctx.set_comp_op(BL_COMP_OP_MINUS);
+    ctx.fill_all(BLRgba32(0x80402010u));
+    ctx.end();
+    print("MINUS", b, 0x00FFFFFFu);
+  }
+}
+```
+
+The results should be the same for both values of the byte:
+
+| Unused byte | `SRC_OVER` | `MINUS` |
+|---|---|---|
+| FF | `FF204060` | `00608098` |
+| 00 | `00204060` (wrong) | `008090A0` (wrong) |
+
+**Causes and suggested fix** (file names of `master`):
+
+1. `fetch_pixel()` in `fetchutilspixelaccess.cpp` doesn't set the alpha channel when it loads a single XRGB32 pixel.
+   `fetch_pixels()` does it for more pixels. Add this after `pc->v_loada32(p.pc[0], s_mem);` in the case
+   "RGBA32 <- PRGB32 | XRGB32":
+
+   ```cpp
+   if (f_info.format() == FormatExt::kXRGB32) {
+     fill_alpha_channel(pc, p);
+   }
+   ```
+
+2. The simple and affine pattern parts in `fetchpatternpart.cpp` don't set it if they load RGBA32 pixels without
+   `fetch_pixel()` or `fetch_pixels()`. Add this before each `FetchUtils::satisfy_pixels(pc, p, flags);`, except those
+   directly after `fetch_pixel()` or `x_assign_unpacked_alpha_values()` (11 places):
+
+   ```cpp
+   if (format() == FormatExt::kXRGB32) {
+     FetchUtils::fill_alpha_channel(pc, p);
+   }
+   ```
+
+3. `minus()` in `compopsimplifyimpl_p.h` replaces an XRGB32 destination with PRGB32, so the destination alpha is used.
+   `compoppart.cpp` already has the code for destinations without alpha. Remove the line for XRGB32 and PRGB32, and keep
+   XRGB32 in the other two:
+
+   ```cpp
+   d == Fmt::kXRGB32 && s == Fmt::kFRGB32 ? minus(Fmt::kXRGB32, Fmt::kPRGB32) :
+   d == Fmt::kXRGB32 && s == Fmt::kXRGB32 ? minus(Fmt::kXRGB32, Fmt::kPRGB32) :
+   ```
+
+With these changes the program prints the values of the first row twice on both branches.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
