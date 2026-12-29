@@ -1275,6 +1275,110 @@ static void test_context_a8_row_alignment() {
     }
   });
 }
+
+// Draws shapes that have a nearly horizontal edge, which crosses the right edge of the image.
+static void draw_flat_edges(const BLContextCreateInfo& create_info, BLImage& dst, int w, int h, BLFormat format, uint32_t style, const BLImage& src) {
+  EXPECT_SUCCESS(dst.create(w, h, format));
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.clear_all());
+
+  if (style == 0) {
+    EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0xFF3060A0u)));
+  }
+  else if (style == 1) {
+    BLGradient gradient(BLLinearGradientValues(0, 0, 700, 0));
+    EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFFFF0000u)));
+    EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFF0000FFu)));
+    EXPECT_SUCCESS(ctx.set_fill_style(gradient));
+  }
+  else {
+    EXPECT_SUCCESS(ctx.set_fill_style(BLPattern(src)));
+  }
+
+  // The image from the upstream issue #267.
+  EXPECT_SUCCESS(ctx.save());
+  EXPECT_SUCCESS(ctx.clip_to_rect(BLRectI(0, 0, w, 10)));
+  EXPECT_SUCCESS(ctx.apply_transform(
+    BLMatrix2D(1.1372183005498808, 0.0012802436069027732, 0.0044605010442717481, 1.1372183005498808, -288.41887602788347, 2.3954065681413779)));
+  if (style == 2)
+    EXPECT_SUCCESS(ctx.blit_image(BLRect(0, 0, 2592, 3312), src, BLRectI(0, 0, src.width(), src.height())));
+  else
+    EXPECT_SUCCESS(ctx.fill_rect(BLRect(0, 0, 2592, 3312)));
+  EXPECT_SUCCESS(ctx.restore());
+
+  // Shapes that end `gap` pixels before the last BitWord, which starts at x=256, followed by a flat edge.
+  double y = 16.0;
+  for (double gap : { 4.0, 8.0, 20.0, 60.0 }) {
+    for (double slope : { 0.001, 0.002, 0.0035 }) {
+      BLPath path;
+      EXPECT_SUCCESS(path.add_rect(20.5, y, 256.0 - gap - 22.0, 8.0));
+      EXPECT_SUCCESS(path.move_to(256.5, y + 2.1));
+      EXPECT_SUCCESS(path.line_to(1056.5, y + 2.1 + 800.0 * slope));
+      EXPECT_SUCCESS(path.line_to(1056.5, y + 7.0));
+      EXPECT_SUCCESS(path.line_to(256.5, y + 7.0));
+      EXPECT_SUCCESS(path.close());
+      EXPECT_SUCCESS(ctx.fill_path(path));
+      y += 12.0;
+    }
+  }
+
+  EXPECT_SUCCESS(ctx.end());
+}
+
+// Crashed or drew wrong pixels if all bits of the last BitWord were set, which needs a width modulo 256 of 252 to 255.
+static void test_context_flat_edges() {
+  INFO("Testing nearly horizontal edges that cross the right edge of the image with various CPU features");
+
+  static constexpr int kHeight = 160;
+
+  BLImage src(16, 16, BL_FORMAT_PRGB32);
+  BLImageData src_data;
+  EXPECT_SUCCESS(src.make_mutable(&src_data));
+
+  for (int y = 0; y < 16; y++) {
+    uint32_t* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(src_data.pixel_data) + intptr_t(y) * src_data.stride);
+    for (int x = 0; x < 16; x++) {
+      row[x] = 0xFF000040u | (uint32_t(x) << 20) | (uint32_t(y) << 12);
+    }
+  }
+
+  for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
+    for (BLFormat format : { BL_FORMAT_PRGB32, BL_FORMAT_A8 }) {
+      for (uint32_t style = 0; style < 3; style++) {
+        for (int w : { 508, 509, 510, 511 }) {
+          // The right edge of the wider image is in the next BitWord.
+          BLImage dst;
+          BLImage reference;
+          draw_flat_edges(create_info, dst, w, kHeight, format, style, src);
+          draw_flat_edges(create_info, reference, w + 8, kHeight, format, style, src);
+
+          BLImageData dst_data;
+          BLImageData ref_data;
+          EXPECT_SUCCESS(dst.get_data(&dst_data));
+          EXPECT_SUCCESS(reference.get_data(&ref_data));
+
+          int row_size = w * (format == BL_FORMAT_A8 ? 1 : 4);
+          int max_diff = 0;
+
+          for (int y = 0; y < kHeight; y++) {
+            const uint8_t* a = static_cast<const uint8_t*>(dst_data.pixel_data) + intptr_t(y) * dst_data.stride;
+            const uint8_t* b = static_cast<const uint8_t*>(ref_data.pixel_data) + intptr_t(y) * ref_data.stride;
+            for (int i = 0; i < row_size; i++) {
+              max_diff = bl_max(max_diff, bl_abs(int(a[i]) - int(b[i])));
+            }
+          }
+
+          // Edges are clipped at a different position, so their coverage can be rounded differently.
+          EXPECT_LE(max_diff, 2)
+            .message("Flat edge is wrong (cpu_features=0x%08X, format=%u, style=%u, width=%d, max_diff=%d)",
+              create_info.cpu_features, uint32_t(format), style, w, max_diff);
+        }
+      }
+    }
+  });
+}
 #endif // !BL_BUILD_NO_JIT
 
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
@@ -1293,6 +1397,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_minus_spans();
   test_context_comp_op_cpu_levels();
   test_context_a8_row_alignment();
+  test_context_flat_edges();
 #endif // !BL_BUILD_NO_JIT
 }
 

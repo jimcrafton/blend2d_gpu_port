@@ -33,6 +33,9 @@ program is clean on our branch.
 * Searches of the existing issues (open and closed) on 2026-12-27 and 2026-12-28 found no report of these bugs, except B11
   (issue #277). The searches can miss issues with other words: look through the titles of the newest issues before posting.
 * The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
+* We also fixed issue #267 (B13, crash with nearly horizontal edges at some image widths), which `dev` already fixes. The
+  issue only mentions images and patterns. We also saw crashes with gradients on `PRGB32` (SSE and AVX), and wrong pixels
+  with solid colors and gradients on `A8` (AVX2). This could be added there as a comment.
 
 The text below each line "Title" is meant to be pasted as it is.
 

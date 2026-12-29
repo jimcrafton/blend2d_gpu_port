@@ -742,8 +742,11 @@ void FillAnalyticPart::compile(const PipeFunction& fn) noexcept {
   pc->add(x_off, x_off, pixels_per_bit_word);                    //   x_off += pixels_per_bit_word;
   pc->add(bit_ptr, bit_ptr, bw_size);                            //   bit_ptr += bw_size;
   pc->j(L_BitScan_Match, xor_nz(bit_word, -1));                  //   if ((bit_word ^= -1) != 0) goto L_BitScan_Match;
-  pc->j(L_BitScan_End, cmp_eq(bit_ptr, bit_ptr_end));            //   if (bit_ptr == bit_ptr_end) goto L_BitScan_End;
-  pc->j(L_BitScan_Iter);                                         //   goto L_BitScan_Iter;
+  pc->j(L_BitScan_Iter, cmp_ne(bit_ptr, bit_ptr_end));           //   if (bit_ptr != bit_ptr_end) goto L_BitScan_Iter;
+
+  // The loop can also be entered from BitGap, where `i` is the length of the previous span.
+  pc->mov(i, bw_size_in_bits);                                   //   i = bw_size_in_bits;
+  pc->j(L_BitScan_End);                                          //   goto L_BitScan_End;
 
   pc->bind(L_BitScan_Match);                                     // L_BitScan_Match:
   count_zeros(i.clone_as(bit_word), bit_word);                   //   i = ctz(bit_word) or clz(bit_word);

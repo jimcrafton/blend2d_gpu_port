@@ -718,13 +718,21 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Origin:** upstream `master`, already fixed in `dev`, and already reported upstream as issue #277, so there is no draft.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
-* **Bug fix B12 - SRC_IN and SRC_OUT at the right edge with SSE - WRITTEN 2026-12-28, waiting for the engineer's confirmation.**
+* **Bug fix B12 - SRC_IN and SRC_OUT at the right edge with SSE - DONE 2026-12-28 (confirmed by the engineer).**
   * **Bug:** in pipelines without AVX, the last 1 or 2 pixels of a row were wrong if a circle or path crossed the right edge of a PRGB32 image and the width modulo 4 was 2 or 3 (SRC_IN, SRC_OUT; also SRC_ATOP and XOR with an opaque color). These pixels are drawn one by one from a stored group of source pixels, and unpacking the first one overwrote the group.
   * **Fix:** `src_fetch()` in `pipeline/jit/compoppart.cpp` always unpacks to a new register in partial mode. Rejected: changing the shared `_x_unpack_pixel()` (extra register and copy in all SSE pipelines).
   * **Speed (GCC, scratch copy, gradient circles clipped by the right edge):** unchanged within measurement noise.
   * **Tests:** the all-operators test in the unit `context` now draws widths 149 to 152 and compares all of them with the image of width 152, which also finds errors that all CPU levels share. One case is left out because of the open MINUS bug with global alpha. 3 planted defects are caught, including the old code; a fourth one had no effect, because no operator uses that code. ASAN/UBSAN reported nothing on this unit (GCC with JIT).
   * **Origin:** upstream code, still in `dev`. The draft is report 10 in `docs/upstream-bug-reports.md`; the suggested fix was checked on both upstream branches.
-  * **Found, not fixed (known upstream issues that our code also has):** #267 crashes the JIT with an image drawn through a slightly sheared transform (width modulo 256 is 252 to 255). Reproduced on our code; `dev` already fixes it. #274 describes four `blit_image()` bugs (fractional clip box, A8 targets); not checked on our code yet.
+  * **Found, not fixed (known upstream issues that our code also has):** #267 crashes the JIT with an image drawn through a slightly sheared transform (width modulo 256 is 252 to 255). Reproduced on our code; `dev` already fixes it. (Fixed by B13.) #274 describes four `blit_image()` bugs (fractional clip box, A8 targets); not checked on our code yet.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
+
+* **Bug fix B13 - crash with nearly horizontal edges at some image widths (upstream #267) - WRITTEN 2026-12-28, waiting for the engineer's confirmation.**
+  * **Bug:** if the image width modulo 256 was 252 to 255 and a nearly horizontal edge crossed the right edge of the image, the JIT used the length of the previous span for the last one. Images and patterns crashed at all CPU levels, gradients on PRGB32 with SSE and AVX. A8 images got wrong pixels with AVX2 (up to 255 levels, rarely a crash). Other cases were off by up to 3 levels. Clip rectangles inside a larger image did not trigger it.
+  * **Fix:** `FillAnalyticPart` in `pipeline/jit/fillpart.cpp` sets the length before it leaves the BitScan loop, as in `dev`. Rejected: loops that accept a length of zero (still wrong pixels, slower fills).
+  * **Not changed:** the reference pipeline has no reset either, but its rows have spare space, so all bits of its last BitWord are never set. The float pipelines use a different loop.
+  * **Checked in a scratch copy:** 1500 random shapes per combination (5 CPU levels, PRGB32 and A8, with and without clipping and threads): no crashes or wrong pixels. Speed not measured.
+  * **Tests:** new test in the unit `context`: widths 508 to 511, PRGB32 and A8, solid, gradient and image, 6 CPU feature levels, compared with an image that is 8 pixels wider. All planted defects are caught (old code, old code with solid colors only, two wrong lengths). ASAN/UBSAN reported nothing on this unit (GCC with JIT).
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
 ### Task 1.2 proposed design
