@@ -1685,6 +1685,91 @@ static void test_context_blit_fractional_clip() {
   }
 }
 
+// Compares transformed radial gradients with the exact gradient at the center of each pixel. REPEAT is not tested as its
+// colors are not continuous.
+static void test_context_radial_gradient_transform_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id) {
+  static constexpr int kSize = 100;
+
+  BLMatrix2D inv;
+  EXPECT_SUCCESS(BLMatrix2D::invert(inv, transform));
+
+  for (BLExtendMode extend_mode : { BL_EXTEND_MODE_PAD, BL_EXTEND_MODE_REFLECT }) {
+    for (double r : { 12.0, 40.0 }) {
+      for (BLPoint focal : { BLPoint(0.0, 0.0), BLPoint(r * 0.3, r * -0.2) }) {
+        BLGradient gradient(BLRadialGradientValues(0.0, 0.0, focal.x, focal.y, r), extend_mode);
+        EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu)));
+        EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFF000000u)));
+        EXPECT_SUCCESS(gradient.set_transform(transform));
+
+        BLImage dst;
+        BLImageData data;
+        EXPECT_SUCCESS(dst.create(kSize, kSize, BL_FORMAT_PRGB32));
+
+        BLContext ctx;
+        EXPECT_SUCCESS(ctx.begin(dst, create_info));
+        EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
+        EXPECT_SUCCESS(ctx.fill_all(gradient));
+        EXPECT_SUCCESS(ctx.end());
+        EXPECT_SUCCESS(dst.get_data(&data));
+
+        double a = r * r - focal.x * focal.x - focal.y * focal.y;
+        double max_diff = 0.0;
+
+        for (int y = 0; y < kSize; y++) {
+          const uint32_t* line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+          for (int x = 0; x < kSize; x++) {
+            BLPoint q = inv.map_point(double(x) + 0.5, double(y) + 0.5) - focal;
+            double b = -(q.x * focal.x + q.y * focal.y);
+            double t = (Math::sqrt(b * b + a * (q.x * q.x + q.y * q.y)) - b) / a;
+
+            if (extend_mode == BL_EXTEND_MODE_PAD)
+              t = bl_min(t, 1.0);
+            else
+              t = 1.0 - bl_abs(t - 2.0 * Math::floor(t * 0.5) - 1.0);
+
+            max_diff = bl_max(max_diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * (1.0 - t)));
+          }
+        }
+
+        // The gradient uses a table, and intermediate results are rounded.
+        EXPECT_LE(max_diff, 2.0)
+          .message("Radial gradient is wrong (flags=0x%08X, cpu_features=0x%08X, transform=%u, extend_mode=%u, r=%g, focal=[%g, %g], max_diff=%g)",
+            create_info.flags, create_info.cpu_features, transform_id, uint32_t(extend_mode), r, focal.x, focal.y, max_diff);
+      }
+    }
+  }
+}
+
+static void test_context_radial_gradient_transform() {
+  INFO("Testing radial gradients with various transformations");
+
+  auto run = [](const BLContextCreateInfo& create_info) {
+    for (uint32_t transform_id = 0; transform_id < 7; transform_id++) {
+      BLMatrix2D m = BLMatrix2D::make_translation(50.3, 49.6);
+
+      switch (transform_id) {
+        case 0: break;
+        case 1: EXPECT_SUCCESS(m.scale(1.5, 0.7)); break;
+        case 2: EXPECT_SUCCESS(m.rotate(Math::kPI / 6.0)); break;
+        case 3: EXPECT_SUCCESS(m.rotate(Math::kPI / 2.0)); break;
+        case 4: EXPECT_SUCCESS(m.skew(0.5, 0.0)); break;
+        case 5: EXPECT_SUCCESS(m.skew(0.0, 0.5)); break;
+        case 6: EXPECT_SUCCESS(m.rotate(-0.8)); EXPECT_SUCCESS(m.scale(2.0, 0.5)); break;
+      }
+
+      test_context_radial_gradient_transform_with(create_info, m, transform_id);
+    }
+  };
+
+  BLContextCreateInfo no_jit_info {};
+  no_jit_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+  run(no_jit_info);
+
+#if !defined(BL_BUILD_NO_JIT)
+  for_each_jit_cpu_level(run);
+#endif // !BL_BUILD_NO_JIT
+}
+
 UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
   BLContext ctx(img);
@@ -1697,6 +1782,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_stroke_options_threads();
   test_context_prgb128f_refused();
   test_context_blit_fractional_clip();
+  test_context_radial_gradient_transform();
 #if !defined(BL_BUILD_NO_JIT)
   test_context_pin_light_opaque();
   test_context_minus_spans();

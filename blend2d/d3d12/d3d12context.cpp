@@ -472,8 +472,8 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
     double a = Math::square(dr) - sq_dx_plus_dy;
     double inv2a = (double(lut_size) * 0.5) / a;
 
-    // Pixel (0, 0) relative to the focal point, computed like the CPU (which adds (m00 + m01) / 2 to x).
-    BLPoint tp = BLPoint(inv.m20 + (inv.m00 + inv.m01) * 0.5, inv.m21 + (inv.m10 + inv.m11) * 0.5) - fp;
+    // The center of pixel (0, 0) relative to the focal point.
+    BLPoint tp = BLPoint(inv.m20 + (inv.m00 + inv.m10) * 0.5, inv.m21 + (inv.m01 + inv.m11) * 0.5) - fp;
 
     g.g[0] = float(tp.x);
     g.g[1] = float(tp.y);

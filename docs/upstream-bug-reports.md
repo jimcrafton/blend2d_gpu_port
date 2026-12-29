@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -22,12 +22,13 @@ program is clean on our branch.
 | B11 | Opaque fills of A8 images without AVX2 | broken | fixed | none, already reported as #277 |
 | B12 | `SRC_IN` and `SRC_OUT` at the right edge with SSE | broken | **broken** | 10 |
 | B15 | `MINUS` with solid colors gets the wrong alpha | broken | **broken** | 11 |
+| B16 | Rotated and skewed radial gradients are shifted | broken | **broken** | 12 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7, 9, 10 and 11 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 12 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
@@ -774,5 +775,59 @@ pc->vFillAlpha255W(o.vm, o.vm);
 ```
 
 With this change the program prints the expected colors on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 12: rotated and skewed radial gradients are shifted (B16)
+
+**Title:** Radial gradients are shifted by up to 1.4 pixels if they are rotated or skewed
+
+If a radial gradient is rotated or skewed, it is not drawn at the right position. A rotation by an angle shifts it by
+`sqrt(2) * |sin(angle)|` pixels. This is best visible with small gradients and hard color stops. It happens with and without
+JIT. Gradients that are only translated or scaled are correct, and so are linear and conic gradients.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(64, 64, BL_FORMAT_PRGB32);
+  BLContext ctx(image);
+
+  // The gradient has the same color in all directions, so its rotation must have no effect.
+  BLGradient gradient(BLRadialGradientValues(0, 0, 0, 0, 12));
+  gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu));
+  gradient.add_stop(1.0, BLRgba32(0xFF000000u));
+
+  ctx.translate(32, 32);
+  ctx.rotate(1.5707963267948966);
+  ctx.fill_all(gradient);
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+
+  // Prints 210 222 222 240, these are the 4 pixels around the center.
+  for (int y = 31; y < 33; y++)
+    for (int x = 31; x < 33; x++)
+      printf("%u ", static_cast<const uint8_t*>(data.pixel_data)[y * data.stride + x * 4]);
+  printf("(expected 4 equal values)\n");
+}
+```
+
+**Cause:** `init_radial_gradient()` in `pipedefs.cpp` (on `dev` `pipe_defs.cpp`) adds half a pixel in both directions, but
+uses the wrong elements of the inverted matrix: `xy` and `yx` are swapped.
+
+**Suggested fix:**
+
+```cpp
+BLPoint tp = BLPoint(inv.m20 + (xx + yx) * 0.5, inv.m21 + (xy + yy) * 0.5) - fp;
+```
+
+With this change the program prints 240 four times on both branches.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.

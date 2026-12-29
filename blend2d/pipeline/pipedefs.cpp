@@ -623,7 +623,9 @@ static BL_INLINE Signature init_radial_gradient(FetchData::Gradient& fetch_data,
   double xy = inv.m01;
   double yx = inv.m10;
   double yy = inv.m11;
-  BLPoint tp = BLPoint(inv.m20 + (xx + xy) * 0.5, inv.m21 + (yx + yy) * 0.5) - fp;
+
+  // The center of pixel [0, 0] relative to the focal point.
+  BLPoint tp = BLPoint(inv.m20 + (xx + yx) * 0.5, inv.m21 + (xy + yy) * 0.5) - fp;
 
   fetch_data.radial.tx = tp.x;
   fetch_data.radial.ty = tp.y;
