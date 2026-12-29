@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B11, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -19,17 +19,19 @@ program is clean on our branch.
 | B8 | Wrong results of comparing gradients (two causes) | broken | fixed | 4 (optional) |
 | B9 | `PIN_LIGHT` crashes with AVX-512 | broken | **broken** | 7 (Blend2D), 8 (asmjit) |
 | B10 | `MINUS` skips the interior of shapes with AVX-512 | broken | **broken** | 9 |
-| B11 | Opaque fills of A8 images without AVX2 | broken | fixed | 4 (optional) |
+| B11 | Opaque fills of A8 images without AVX2 | broken | fixed | none, already reported as #277 |
+| B12 | `SRC_IN` and `SRC_OUT` at the right edge with SSE | broken | **broken** | 10 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7, 9 and 10 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
-* Searches of the existing issues (open and closed) on 2026-12-27 (for report 9 on 2026-12-28) found no report of any of these bugs.
+* Searches of the existing issues (open and closed) on 2026-12-27 and 2026-12-28 found no report of these bugs, except B11
+  (issue #277). The searches can miss issues with other words: look through the titles of the newest issues before posting.
 * The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
 
 The text below each line "Title" is meant to be pasted as it is.
@@ -246,9 +248,9 @@ Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`; timings on Windows wit
 
 ---
 
-## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, part of B8, B11, mask leak) - optional
+## Report 4: bugs in v0.21.3 that `dev` already fixes (B1, B2, B4, part of B8, mask leak) - optional
 
-**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, gradients, `create_from_data()`, mask leak, A8 fills)
+**Title:** Bugs in v0.21.3 that are already fixed in `dev` (CCW polygons, gradients, `create_from_data()`, mask leak)
 
 The `dev` branch (f4ac0ed) doesn't have these bugs, so this is only relevant if there will be another 0.21.x release. All
 were found on `master` (58ca946).
@@ -407,40 +409,7 @@ int main() {
 
 **Fix:** compare `_d.fields()` instead of `_d.info`, and compare the values that the gradient type uses.
 
-### 6. Opaque fills of A8 images without AVX2 are drawn wrong and write outside the image
-
-Filling a circle or a path with an opaque solid color moves the destination pointer wrong if the CPU has no AVX2 and the
-address of a row is not a multiple of 4, for example because of the image width. The error adds up from row to row, so the
-shape slides sideways and can be drawn outside the image (up to 88 bytes in our tests).
-
-```cpp
-#include <blend2d/blend2d.h>
-#include <stdio.h>
-
-int main() {
-  BLImage image(150, 80, BL_FORMAT_A8);
-
-  BLContextCreateInfo info {};
-  info.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME | BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES;
-  info.cpu_features = BL_RUNTIME_CPU_FEATURE_X86_SSE4_1;
-
-  BLContext ctx(image, info);
-  ctx.clear_all();
-  ctx.fill_circle(75, 40, 34, BLRgba32(0xFF000000u));
-  ctx.end();
-
-  BLImageData data;
-  image.get_data(&data);
-  const uint8_t* row = static_cast<const uint8_t*>(data.pixel_data) + 40 * data.stride;
-  printf("center=%02X (expected FF)\n", row[75]); // Prints 00.
-}
-```
-
-**Fix:** as in `dev`: `inline_fill_span_loop()` must keep the two lowest bits of the address when it aligns `dst`
-(`pc->and_(dst, dst, -int(vec_size) | 0x3)`), and use unaligned stores after the main loop.
-
-Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`; the last bug with JIT enabled
-and without sanitizers.
+Environment: Linux x86-64, GCC 15.2, `BLEND2D_NO_JIT=ON`, `-fsanitize=address,undefined`.
 
 ---
 
@@ -676,5 +645,68 @@ pc->v_mul_u16(yv, yv, xv);
 ```
 
 With this change the program prints the expected color on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 10: SRC_IN and SRC_OUT at the right edge with SSE (B12)
+
+**Title:** `SRC_IN` and `SRC_OUT` draw wrong pixels at the right edge of `PRGB32` images without AVX
+
+If a circle or path crosses the right edge of a `PRGB32` image and the image width modulo 4 is 2 or 3, the last one or two
+pixels of each row get wrong colors. This needs a JIT pipeline without AVX. `SRC_ATOP` and `XOR` are affected as well if the
+source is opaque. It happens with solid colors, gradients and patterns.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(63, 64, BL_FORMAT_PRGB32);
+
+  BLContextCreateInfo info {};
+  info.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_JIT_RUNTIME | BL_CONTEXT_CREATE_FLAG_OVERRIDE_CPU_FEATURES;
+  info.cpu_features = BL_RUNTIME_CPU_FEATURE_X86_SSE4_1;
+
+  BLContext ctx(image, info);
+  ctx.fill_all(BLRgba32(0xFF808080u));
+
+  ctx.set_comp_op(BL_COMP_OP_SRC_IN);
+  ctx.fill_circle(50, 32, 30, BLRgba32(0xFF305020u));
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+  const uint32_t* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + 32 * data.stride);
+
+  // Prints FF305020 00FF0030 000000FF.
+  printf("%08X %08X %08X (expected FF305020 three times)\n", row[60], row[61], row[62]);
+}
+```
+
+**Cause:** the last pixels of a row are drawn one by one from `_partial_pixel`. For an immutable unpacked pixel,
+`CompOpPart::src_fetch()` returns the packed register of `_partial_pixel`, and `satisfy_pixels()` then unpacks it. Without
+AVX this is done in place, so `_partial_pixel` is destroyed for the pixels that follow.
+
+**Suggested fix:** in the partial mode of `CompOpPart::src_fetch()`, always unpack to a new register:
+
+```cpp
+if (bl_test_flag(flags, PixelFlags::kUC)) {
+  pc->new_vec128_array(p.uc, 1, "uc");
+  pc->v_cvt_u8_lo_to_u16(p.uc[0], _partial_pixel.pc[0]);
+}
+else if (!bl_test_flag(flags, PixelFlags::kImmutable)) {
+  pc->new_vec128_array(p.pc, 1, "pc");
+  pc->v_mov(p.pc[0], _partial_pixel.pc[0]);
+}
+else {
+  p.pc.init(_partial_pixel.pc[0]);
+}
+```
+
+With this change the program prints the expected colors on both branches.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.

@@ -1070,10 +1070,8 @@ static void test_context_minus_spans() {
   });
 }
 
-static void comp_op_draw_shapes(const BLContextCreateInfo& create_info, BLImage& dst, BLFormat format, uint32_t comp_op, uint32_t style, double alpha, const BLImage& pattern_image) {
-  // NOTE: The width must be a multiple of 4. Known bug with other widths, which is not tested here: SSE pipelines draw the
-  // last pixels of a clipped span on PRGB32 images wrong (SRC_IN, SRC_OUT, SRC_ATOP, XOR).
-  comp_op_create_dst(dst, 152, 100, format);
+static void comp_op_draw_shapes(const BLContextCreateInfo& create_info, BLImage& dst, int w, BLFormat format, uint32_t comp_op, uint32_t style, double alpha, const BLImage& pattern_image) {
+  comp_op_create_dst(dst, w, 100, format);
 
   BLContext ctx;
   EXPECT_SUCCESS(ctx.begin(dst, create_info));
@@ -1112,8 +1110,8 @@ static void comp_op_draw_shapes(const BLContextCreateInfo& create_info, BLImage&
   EXPECT_SUCCESS(ctx.end());
 }
 
-static void test_context_comp_op_cpu_levels() {
-  INFO("Testing antialiased shapes with all composition operators, each CPU feature level against the default one");
+static void test_context_comp_op_cpu_levels_with(int w) {
+  static constexpr int kRefWidth = 152;
 
   // Components are not rounded in the same way at all levels (measured: up to 6 with radial gradients, otherwise 1).
   static constexpr uint32_t kMaxDiff = 1;
@@ -1135,16 +1133,24 @@ static void test_context_comp_op_cpu_levels() {
           BLImage reference;
           BLImageData ref_data {};
 
+          // The shapes don't depend on the width, so narrower images must have the same pixels.
+          //
+          // NOTE: Known bug that is not tested here: MINUS ignores global alpha when it calculates the alpha of solid colors
+          // on PRGB32 images, but not in the last pixels of a row.
+          bool ignores_alpha = comp_op == BL_COMP_OP_MINUS && format == BL_FORMAT_PRGB32 && style < 2 && alpha < 1.0;
+          int ref_width = ignores_alpha ? w : kRefWidth;
+
           for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
             if (reference.is_empty()) {
-              comp_op_draw_shapes(create_info, reference, format, comp_op, style, alpha, pattern_image);
+              comp_op_draw_shapes(create_info, reference, ref_width, format, comp_op, style, alpha, pattern_image);
               EXPECT_SUCCESS(reference.get_data(&ref_data));
-              return;
+              if (w == ref_width)
+                return;
             }
 
             BLImage dst;
             BLImageData dst_data;
-            comp_op_draw_shapes(create_info, dst, format, comp_op, style, alpha, pattern_image);
+            comp_op_draw_shapes(create_info, dst, w, format, comp_op, style, alpha, pattern_image);
             EXPECT_SUCCESS(dst.get_data(&dst_data));
 
             int bpp = format == BL_FORMAT_A8 ? 1 : 4;
@@ -1162,12 +1168,22 @@ static void test_context_comp_op_cpu_levels() {
             }
 
             EXPECT_LE(max_diff, style == 3 ? kMaxDiffRadial : kMaxDiff)
-              .message("Different result (cpu_features=0x%08X, format=%u, comp_op=%u, style=%u, alpha=%g, max_diff=%u)",
-                create_info.cpu_features, uint32_t(format), comp_op, style, alpha, max_diff);
+              .message("Different result (cpu_features=0x%08X, width=%d, format=%u, comp_op=%u, style=%u, alpha=%g, max_diff=%u)",
+                create_info.cpu_features, w, uint32_t(format), comp_op, style, alpha, max_diff);
           });
         }
       }
     }
+  }
+}
+
+static void test_context_comp_op_cpu_levels() {
+  INFO("Testing antialiased shapes with all composition operators, each CPU feature level against the default one");
+
+  // The last pixels of a row are drawn one by one if the width is not a multiple of 4. SSE pipelines used wrong source
+  // pixels there (SRC_IN and SRC_OUT).
+  for (int w = 149; w <= 152; w++) {
+    test_context_comp_op_cpu_levels_with(w);
   }
 }
 
