@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -21,12 +21,13 @@ program is clean on our branch.
 | B10 | `MINUS` skips the interior of shapes with AVX-512 | broken | **broken** | 9 |
 | B11 | Opaque fills of A8 images without AVX2 | broken | fixed | none, already reported as #277 |
 | B12 | `SRC_IN` and `SRC_OUT` at the right edge with SSE | broken | **broken** | 10 |
+| B15 | `MINUS` with solid colors gets the wrong alpha | broken | **broken** | 11 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7, 9 and 10 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7, 9, 10 and 11 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
@@ -712,6 +713,64 @@ else if (!bl_test_flag(flags, PixelFlags::kImmutable)) {
 else {
   p.pc.init(_partial_pixel.pc[0]);
 }
+```
+
+With this change the program prints the expected colors on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 11: MINUS with solid colors gets the wrong alpha (B15)
+
+**Title:** `BL_COMP_OP_MINUS` ignores global alpha and coverage in the alpha channel of solid colors
+
+If a solid color is drawn with `MINUS` to a `PRGB32` image, the alpha channel is calculated without the mask
+(global alpha and coverage): `Da' = Da + Sa.(1 - Da)` instead of `Da' = Da + Sa.m.(1 - Da)`. This happens with global or fill alpha
+below 1, and also at full alpha in rows that are partly covered, such as the top or bottom row of a rectangle with
+fractional coordinates. The color channels are correct, and so are gradients and patterns. All x86 CPU feature levels are
+affected.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(16, 16, BL_FORMAT_PRGB32);
+
+  BLContext ctx(image);
+  ctx.clear_all();
+  ctx.set_comp_op(BL_COMP_OP_MINUS);
+
+  ctx.set_global_alpha(0.2);
+  ctx.fill_rect(BLRect(0, 0, 16, 8), BLRgba32(0xFFFFFFFFu));
+
+  ctx.set_global_alpha(1.0);
+  ctx.fill_rect(BLRect(0, 8, 16, 0.5), BLRgba32(0xFFFFFFFFu));
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+  const uint8_t* pixels = static_cast<const uint8_t*>(data.pixel_data);
+
+  // Prints FF333333 FF7F7F7F.
+  printf("%08X (expected 33333333)\n", *reinterpret_cast<const uint32_t*>(pixels));
+  printf("%08X (expected 7F7F7F7F)\n", *reinterpret_cast<const uint32_t*>(pixels + 8 * data.stride));
+}
+```
+
+**Cause:** the solid `MINUS` path for constant masks sets the alpha channel of `vm` to 255 and of `vn` to 0. The path for
+variable masks and the comments in `compopsimplifyimpl_p.h` use the formula with `m`.
+
+**Suggested fix:** remove these three lines from the `MINUS` part of the constant mask initialization in `compoppart.cpp`
+(on `dev` `comp_op_part.cpp`):
+
+```cpp
+pc->vZeroAlphaW(o.vm, o.vm);
+pc->vZeroAlphaW(o.vn, o.vn);
+pc->vFillAlpha255W(o.vm, o.vm);
 ```
 
 With this change the program prints the expected colors on both branches.

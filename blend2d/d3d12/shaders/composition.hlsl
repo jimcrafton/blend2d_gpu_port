@@ -117,7 +117,7 @@ uint bl_composite_masked(uint op, uint s, uint d, uint m, bool opaque_dst)
 // may rewrite it and tells which variant the CPU runs:
 //
 //   * USE_SA / USE_DA: the source / destination has an alpha channel (the CPU's `has_sa()` / `has_da()`);
-//   * SOLID: the source is a solid color, the CPU then has precomputed paths for constant coverage (MINUS, SCREEN);
+//   * SOLID: the source is a solid color, the CPU then has a precomputed path for constant coverage (SCREEN);
 //   * the solid id: the source is replaced by a constant (transparent, opaque black, opaque white).
 //
 // How coverage reaches the CPU decides the variant too. Runs of fully covered pixels are composited with a constant
@@ -289,16 +289,10 @@ uint bl_blend_masked(uint op, uint flags, uint s_px, uint d_px, uint m, bool ful
       }
       else if (use_da) {
         // Dca' = (Clamp(Dca - Sca) + Sca.(1 - Da)).m + Dca.(1 - m)
-        // Da'  = Da + Sa.m.(1 - Da), the CPU's solid fill of a constant mask: Da' = Da + Sa.(1 - Da)
+        // Da'  = Da + Sa.m.(1 - Da)
         uint4 t = bl_div16(bl_mul16(s, bl_inv16(bl_alpha16(d))));
-        if (solid_c_mask) {
-          t = bl_add16(bl_subs16(d, bl_zero_alpha16(s)), t);
-          r = bl_div16(bl_add16(bl_mul16(t, uint4(m, m, m, 255u)), bl_mul16(d, uint4(255u - m, 255u - m, 255u - m, 0u))));
-        }
-        else {
-          t = bl_add16(bl_zero_alpha16(bl_subs16(d, s)), t);
-          r = bl_div16(bl_add16(bl_mul16(t, vm), bl_mul16(d, bl_inv16(bl_zero_alpha16(vm)))));
-        }
+        t = bl_add16(bl_zero_alpha16(bl_subs16(d, s)), t);
+        r = bl_div16(bl_add16(bl_mul16(t, vm), bl_mul16(d, bl_inv16(bl_zero_alpha16(vm)))));
       }
       else {
         // Dca' = Clamp(Dca - Sca).m + Dca.(1 - m)

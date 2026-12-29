@@ -2772,8 +2772,8 @@ void CompOpPart::c_mask_init_rgba32(const Vec& vm) noexcept {
         // Xa  = 0
         // Yca = Sca
         // Ya  = Sa
-        // M   = m       <Alpha channel is set to 256>
-        // N   = 1 - m   <Alpha channel is set to 0  >
+        // M   = m
+        // N   = 1 - m
         if (use_da) {
           src_part()->as<FetchSolidPart>()->init_solid_flags(PixelFlags::kUC);
 
@@ -2786,9 +2786,6 @@ void CompOpPart::c_mask_init_rgba32(const Vec& vm) noexcept {
           pc->v_mov(o.uy, s.uc[0]);
 
           pc->v_inv255_u16(o.vn, o.vm);
-          pc->vZeroAlphaW(o.vm, o.vm);
-          pc->vZeroAlphaW(o.vn, o.vn);
-          pc->vFillAlpha255W(o.vm, o.vm);
         }
         else {
           src_part()->as<FetchSolidPart>()->init_solid_flags(PixelFlags::kUC);
@@ -3382,7 +3379,7 @@ void CompOpPart::c_mask_proc_rgba32_vec(Pixel& out, PixelCount n, PixelFlags fla
       else {
         if (use_da) {
           // Dca' = (Clamp(Dca - Xca) + Yca.(1 - Da)).m + Dca.(1 - m)
-          // Da'  = Da + Ya.(1 - Da)
+          // Da'  = Da + Ya.m.(1 - Da)
           dst_fetch(d, n, PixelFlags::kUC, predicate);
           VecArray& dv = d.uc;
 

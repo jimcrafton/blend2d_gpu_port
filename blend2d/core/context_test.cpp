@@ -1094,6 +1094,109 @@ static void test_context_minus_spans() {
   });
 }
 
+// Draws a solid color with MINUS and a constant mask to an image that has all alpha values, one per row.
+//
+// The mask is either `alpha`, or a coverage of a half if `half_rows` is true (then `alpha` must be 1).
+static void test_context_minus_solid_alpha_with(const BLContextCreateInfo& create_info, BLRgba32 color, double alpha, bool use_path, bool half_rows) {
+  static constexpr int kWidth = 37;
+  static constexpr int kHeight = 256;
+
+  auto dst_pixel = [](int x, int y) noexcept {
+    uint32_t a = uint32_t(y);
+    uint32_t r = a * uint32_t(x) / uint32_t(kWidth - 1);
+    return BLRgba32(r, a - r, a / 2u, a);
+  };
+
+  BLImage dst;
+  BLImageData data;
+  EXPECT_SUCCESS(dst.create(kWidth, kHeight, BL_FORMAT_PRGB32));
+  EXPECT_SUCCESS(dst.make_mutable(&data));
+
+  for (int y = 0; y < kHeight; y++) {
+    uint32_t* line = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+    for (int x = 0; x < kWidth; x++) {
+      line[x] = dst_pixel(x, y).value;
+    }
+  }
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_MINUS));
+  EXPECT_SUCCESS(ctx.set_fill_style(color));
+
+  // Global alpha and fill alpha must have the same effect.
+  EXPECT_SUCCESS(use_path ? ctx.set_fill_alpha(alpha) : ctx.set_global_alpha(alpha));
+
+  int step = half_rows ? 1 : kHeight;
+  double h = half_rows ? 0.5 : double(kHeight);
+
+  for (int y = 0; y < kHeight; y += step) {
+    if (use_path) {
+      // The left and right edges are outside of the image.
+      BLPath path;
+      EXPECT_SUCCESS(path.move_to(-10.0, y));
+      EXPECT_SUCCESS(path.line_to(kWidth + 10.0, y));
+      EXPECT_SUCCESS(path.line_to(kWidth + 20.0, y + h));
+      EXPECT_SUCCESS(path.line_to(-20.0, y + h));
+      EXPECT_SUCCESS(path.close());
+      EXPECT_SUCCESS(ctx.fill_path(path));
+    }
+    else {
+      EXPECT_SUCCESS(ctx.fill_rect(0.0, y, kWidth, h));
+    }
+  }
+  EXPECT_SUCCESS(ctx.end());
+  EXPECT_SUCCESS(dst.get_data(&data));
+
+  double m = half_rows ? 0.5 : alpha;
+  double sa = double(color.a());
+
+  // Dca' = (Clamp(Dca - Sca) + Sca.(1 - Da)).m + Dca.(1 - m)
+  // Da'  = Da + Sa.m.(1 - Da)
+  double max_diff = 0.0;
+  for (int y = 0; y < kHeight; y++) {
+    const uint32_t* line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+    double inv_da = 1.0 - double(y) / 255.0;
+
+    auto update = [&](uint32_t result, uint32_t d, uint32_t s) noexcept {
+      double sca = double(s) * sa / 255.0;
+      double expected = (bl_max(double(d) - sca, 0.0) + sca * inv_da) * m + double(d) * (1.0 - m);
+      max_diff = bl_max(max_diff, bl_abs(double(result) - expected));
+    };
+
+    for (int x = 0; x < kWidth; x++) {
+      BLRgba32 p(line[x]);
+      BLRgba32 d = dst_pixel(x, y);
+
+      update(p.r(), d.r(), color.r());
+      update(p.g(), d.g(), color.g());
+      update(p.b(), d.b(), color.b());
+      max_diff = bl_max(max_diff, bl_abs(double(p.a()) - (double(y) + sa * m * inv_da)));
+    }
+  }
+
+  // Intermediate results are rounded.
+  EXPECT_LE(max_diff, 2.0)
+    .message("MINUS is wrong (cpu_features=0x%08X, color=0x%08X, alpha=%g, path=%d, half_rows=%d, max_diff=%g)",
+      create_info.cpu_features, color.value, alpha, int(use_path), int(half_rows), max_diff);
+}
+
+// The mask was ignored by the alpha channel of solid colors.
+static void test_context_minus_solid_alpha() {
+  INFO("Testing MINUS with solid colors that are not fully covered with various CPU features");
+
+  for_each_jit_cpu_level([](const BLContextCreateInfo& create_info) {
+    for (uint32_t color : { 0xFFB45A14u, 0x80804020u, 0x01FFFFFFu }) {
+      for (bool use_path : { false, true }) {
+        for (double alpha : { 1.0 / 255.0, 0.3, 0.6, 254.0 / 255.0, 1.0 }) {
+          test_context_minus_solid_alpha_with(create_info, BLRgba32(color), alpha, use_path, false);
+        }
+        test_context_minus_solid_alpha_with(create_info, BLRgba32(color), 1.0, use_path, true);
+      }
+    }
+  });
+}
+
 static void comp_op_draw_shapes(const BLContextCreateInfo& create_info, BLImage& dst, int w, BLFormat format, uint32_t comp_op, uint32_t style, double alpha, const BLImage& pattern_image) {
   comp_op_create_dst(dst, w, 100, format);
 
@@ -1158,17 +1261,11 @@ static void test_context_comp_op_cpu_levels_with(int w) {
           BLImageData ref_data {};
 
           // The shapes don't depend on the width, so narrower images must have the same pixels.
-          //
-          // NOTE: Known bug that is not tested here: MINUS ignores global alpha when it calculates the alpha of solid colors
-          // on PRGB32 images, but not in the last pixels of a row.
-          bool ignores_alpha = comp_op == BL_COMP_OP_MINUS && format == BL_FORMAT_PRGB32 && style < 2 && alpha < 1.0;
-          int ref_width = ignores_alpha ? w : kRefWidth;
-
           for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
             if (reference.is_empty()) {
-              comp_op_draw_shapes(create_info, reference, ref_width, format, comp_op, style, alpha, pattern_image);
+              comp_op_draw_shapes(create_info, reference, kRefWidth, format, comp_op, style, alpha, pattern_image);
               EXPECT_SUCCESS(reference.get_data(&ref_data));
-              if (w == ref_width)
+              if (w == kRefWidth)
                 return;
             }
 
@@ -1603,6 +1700,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
 #if !defined(BL_BUILD_NO_JIT)
   test_context_pin_light_opaque();
   test_context_minus_spans();
+  test_context_minus_solid_alpha();
   test_context_comp_op_cpu_levels();
   test_context_a8_row_alignment();
   test_context_flat_edges();
