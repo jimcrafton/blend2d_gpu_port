@@ -503,8 +503,8 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
 
     c = BLPoint(0.5, 0.5) - transform.map_point(c);
 
-    BLPoint v = transform.map_vector(BLPoint(1.0, 0.0));
-    double matrix_angle = atan2(v.y, v.x);
+    double sign = transform.determinant() < 0.0 ? -1.0 : 1.0;
+    double matrix_angle = atan2(transform.m01 * sign, transform.m11 * sign);
 
     BLMatrix2D updated_transform(transform);
     updated_transform.rotate(-matrix_angle, c);

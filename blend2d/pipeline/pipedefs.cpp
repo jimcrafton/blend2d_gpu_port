@@ -730,8 +730,11 @@ static BL_INLINE Signature init_conic_gradient(FetchData::Gradient& fetch_data, 
   // Invert the origin and move it to the center of the pixel.
   c = BLPoint(0.5, 0.5) - transform.map_point(c);
 
-  BLPoint v = transform.map_vector(BLPoint(1.0, 0.0));
-  double matrix_angle = atan2(v.y, v.x);
+  // Fetchers expect that a step in X direction only changes X of the transformed point (`inv.m01` must be zero), so this
+  // is the angle of the inverted transform. It's only the angle of the transformed X axis if the scale is uniform. The sign
+  // makes `inv.m00` positive.
+  double sign = transform.determinant() < 0.0 ? -1.0 : 1.0;
+  double matrix_angle = atan2(transform.m01 * sign, transform.m11 * sign);
 
   BLMatrix2D updated_transform(transform);
   updated_transform.rotate(-matrix_angle, c);

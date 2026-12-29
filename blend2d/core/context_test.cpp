@@ -1875,6 +1875,90 @@ static void test_context_radial_gradient_transform() {
 #endif // !BL_BUILD_NO_JIT
 }
 
+// Compares transformed conic gradients with the exact gradient at the center of each pixel. The first and last stops have
+// the same color, so colors are continuous everywhere except the center, which is not at the center of any pixel.
+static void test_context_conic_gradient_transform_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id) {
+  static constexpr int kSize = 100;
+
+  BLMatrix2D inv;
+  EXPECT_SUCCESS(BLMatrix2D::invert(inv, transform));
+
+  for (double angle : { 0.0, 1.0, -2.5 }) {
+    for (double repeat : { 1.0, 2.0 }) {
+      BLGradient gradient(BLConicGradientValues(0.0, 0.0, angle, repeat));
+      EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFF000000u)));
+      EXPECT_SUCCESS(gradient.add_stop(0.5, BLRgba32(0xFFFFFFFFu)));
+      EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFF000000u)));
+      EXPECT_SUCCESS(gradient.set_transform(transform));
+
+      BLImage dst;
+      BLImageData data;
+      EXPECT_SUCCESS(dst.create(kSize, kSize, BL_FORMAT_PRGB32));
+
+      BLContext ctx;
+      EXPECT_SUCCESS(ctx.begin(dst, create_info));
+      EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
+      EXPECT_SUCCESS(ctx.fill_all(gradient));
+      EXPECT_SUCCESS(ctx.end());
+      EXPECT_SUCCESS(dst.get_data(&data));
+
+      double max_diff = 0.0;
+      for (int y = 0; y < kSize; y++) {
+        const uint32_t* line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+        for (int x = 0; x < kSize; x++) {
+          BLPoint p = inv.map_point(double(x) + 0.5, double(y) + 0.5);
+          double t = (Math::atan2(p.y, p.x) - angle) / Math::kPI_MUL_2;
+
+          t = (t - Math::floor(t)) * repeat;
+          t = t - Math::floor(t);
+
+          max_diff = bl_max(max_diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * (1.0 - bl_abs(2.0 * t - 1.0))));
+        }
+      }
+
+      // The gradient uses a table, which has a step of 2 levels.
+      EXPECT_LE(max_diff, 2.0)
+        .message("Conic gradient is wrong (flags=0x%08X, cpu_features=0x%08X, transform=%u, angle=%g, repeat=%g, max_diff=%g)",
+          create_info.flags, create_info.cpu_features, transform_id, angle, repeat, max_diff);
+    }
+  }
+}
+
+static void test_context_conic_gradient_transform() {
+  INFO("Testing conic gradients with various transformations");
+
+  auto run = [](const BLContextCreateInfo& create_info) {
+    for (uint32_t transform_id = 0; transform_id < 12; transform_id++) {
+      BLMatrix2D m = BLMatrix2D::make_translation(50.3, 49.6);
+
+      switch (transform_id) {
+        case  0: break;
+        case  1: EXPECT_SUCCESS(m.scale(2.0, 0.5)); break;
+        case  2: EXPECT_SUCCESS(m.rotate(0.5)); break;
+        case  3: EXPECT_SUCCESS(m.rotate(0.5)); EXPECT_SUCCESS(m.scale(1.2, 1.0)); break;
+        case  4: EXPECT_SUCCESS(m.rotate(0.5)); EXPECT_SUCCESS(m.scale(2.0, 0.5)); break;
+        case  5: EXPECT_SUCCESS(m.scale(2.0, 0.5)); EXPECT_SUCCESS(m.rotate(0.5)); break;
+        case  6: EXPECT_SUCCESS(m.rotate(Math::kPI / 2.0)); EXPECT_SUCCESS(m.scale(3.0, 1.0)); break;
+        case  7: EXPECT_SUCCESS(m.skew(0.5, 0.3)); break;
+        case  8: EXPECT_SUCCESS(m.scale(-1.0, 1.0)); break;
+        case  9: EXPECT_SUCCESS(m.scale(1.0, -1.0)); break;
+        case 10: EXPECT_SUCCESS(m.rotate(0.5)); EXPECT_SUCCESS(m.scale(-1.0, 1.0)); break;
+        case 11: EXPECT_SUCCESS(m.rotate(-2.2)); EXPECT_SUCCESS(m.scale(0.3, -4.0)); break;
+      }
+
+      test_context_conic_gradient_transform_with(create_info, m, transform_id);
+    }
+  };
+
+  BLContextCreateInfo no_jit_info {};
+  no_jit_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+  run(no_jit_info);
+
+#if !defined(BL_BUILD_NO_JIT)
+  for_each_jit_cpu_level(run);
+#endif // !BL_BUILD_NO_JIT
+}
+
 // The unused byte of XRGB32 pixels can have any value. Draws the same scene to several bands of a single image, the bands
 // only differ in the unused byte of the destination and source pixels, so they must have the same content.
 //
@@ -2065,6 +2149,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_prgb128f_refused();
   test_context_blit_fractional_clip();
   test_context_radial_gradient_transform();
+  test_context_conic_gradient_transform();
   test_context_xrgb32_unused_byte();
 #if !defined(BL_BUILD_NO_JIT)
   test_context_pin_light_opaque();

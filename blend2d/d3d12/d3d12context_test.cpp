@@ -1457,9 +1457,9 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
       "linear with gradient + user transform", "radial focal radius sheared",
       "gradient stroke with global alpha", "linear DITHER REFLECT", "radial DITHER", "conic DITHER",
       "SMOOTH quality", "solid + empty gradient", "radial focal near the border", "gradient SRC_COPY clipped",
-      "radial with large scale"
+      "radial with large scale", "conic rotated, stretched and mirrored"
     };
-    for (uint32_t which = 0; which < 19; which++) {
+    for (uint32_t which = 0; which < 20; which++) {
       const uint32_t allowed = which == 16 ? GRADIENT_SINGULAR_PIXELS : 0u;
       EXPECT_TRUE(compare_scene_allowing(names[which], 200, 150, BL_FORMAT_PRGB32, GRADIENT_TOLERANCE, allowed, [which](BLContext& ctx) noexcept -> BLResult {
         BLResult r = BL_SUCCESS;
@@ -1564,6 +1564,27 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
           keep_first(r, ctx.clip_to_rect(30, 20, 120, 100));
           keep_first(r, ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
           keep_first(r, ctx.fill_circle(100, 75, 60, g));
+        }
+        else if (which == 19) {
+          // The last stop has the color of the first one, so rounding at the start angle has no effect.
+          BLGradient a(BLConicGradientValues(0.0, 0.0, 0.7));
+          a.add_stop(0.0, BLRgba32(0xFFFF0000u));
+          a.add_stop(0.3, BLRgba32(0x8000FF00u));
+          a.add_stop(0.7, BLRgba32(0xFF0000FFu));
+          a.add_stop(1.0, BLRgba32(0xFFFF0000u));
+          BLGradient b(a);
+
+          BLMatrix2D m = BLMatrix2D::make_translation(55.3, 75.2);
+          m.rotate(0.5);
+          m.scale(2.0, 0.5);
+          a.set_transform(m);
+          keep_first(r, ctx.fill_rect(10, 10, 90, 130, a));
+
+          m = BLMatrix2D::make_translation(145.3, 75.2);
+          m.rotate(0.5);
+          m.scale(-1.5, 1.0);
+          b.set_transform(m);
+          keep_first(r, ctx.fill_rect(100, 10, 90, 130, b));
         }
         else {
           // The radius is less than 0.5 before the scale is applied. The first gradient is concentric.

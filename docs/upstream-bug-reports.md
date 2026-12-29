@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18, B19, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18, B19, B20, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -25,12 +25,13 @@ program is clean on our branch.
 | B16 | Rotated and skewed radial gradients are shifted | broken | **broken** | 12 |
 | B18 | The unused byte of XRGB32 is used as alpha | broken | **broken** | 13 |
 | B19 | `SRC_OUT` and `XOR` ignore global alpha on A8 images | broken | **broken** | 14 |
+| B20 | Rotated and stretched conic gradients have wrong angles | broken | **broken** | 15 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 to 14 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 15 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
@@ -990,5 +991,69 @@ if (!src_part()->is_solid() || is_alpha_inv()) {
 ```
 
 With this change the program prints 133 on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 15: conic gradients get wrong angles when rotated and stretched (B20)
+
+**Title:** Conic gradients have wrong angles if a rotation is combined with non-uniform scaling or mirroring
+
+If the transformation of a conic gradient combines a rotation with non-uniform scaling or with mirroring, its colors are
+drawn at wrong angles. It happens with and without JIT. Gradients that are only translated, scaled, rotated, skewed or
+mirrored are correct.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+#include <initializer_list>
+
+int main() {
+  BLImage image(64, 64, BL_FORMAT_PRGB32);
+  BLContext ctx(image);
+
+  // Black at the angle of 0 degrees, white at 180 degrees.
+  BLGradient gradient(BLConicGradientValues(0, 0, 0));
+  gradient.add_stop(0.0, BLRgba32(0xFF000000u));
+  gradient.add_stop(0.5, BLRgba32(0xFFFFFFFFu));
+  gradient.add_stop(1.0, BLRgba32(0xFF000000u));
+
+  BLMatrix2D m = BLMatrix2D::make_translation(32, 32);
+  m.rotate(0.5);
+  m.scale(2.0, 0.5);
+
+  ctx.apply_transform(m);
+  ctx.fill_all(gradient);
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+
+  // These points have angles of 0, 90, and 180 degrees before the transformation.
+  for (BLPoint pt : { BLPoint(12, 0), BLPoint(0, 48), BLPoint(-12, 0) }) {
+    BLPoint p = m.map_point(pt);
+    printf("%u ", static_cast<const uint8_t*>(data.pixel_data)[int(p.y) * data.stride + int(p.x) * 4]);
+  }
+
+  // Prints 64 119 208.
+  printf("(expected about 0 128 255)\n");
+}
+```
+
+**Cause:** `init_conic_gradient()` in `pipedefs.cpp` (on `dev` `pipe_defs.cpp`) rotates the transformation so that `inv.m01`
+is zero, because the fetchers don't use `inv.m01`. The angle is calculated from the transformed X axis, but it must be the
+angle of the inverted matrix. These angles are only the same if there is no non-uniform scaling or mirroring.
+
+**Suggested fix:** replace the calculation of `v` and `matrix_angle` with:
+
+```cpp
+double sign = transform.determinant() < 0.0 ? -1.0 : 1.0;
+double matrix_angle = atan2(transform.m01 * sign, transform.m11 * sign);
+```
+
+With this change the program prints 2 127 253 on both branches.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
