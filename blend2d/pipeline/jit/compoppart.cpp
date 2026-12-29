@@ -1451,7 +1451,9 @@ void CompOpPart::c_mask_init_a8(const Gp& sm_, const Vec& vm_) noexcept {
       }
     }
   }
-  else {
+
+  // The inversion has no optimized solid path, so it needs the vector mask even if the source is solid.
+  if (!src_part()->is_solid() || is_alpha_inv()) {
     if (sm.is_valid() && !vm.is_valid() && max_pixels() > 1) {
       vm = pc->new_vec("vm");
       if (coverage_format() == PixelCoverageFormat::kPacked) {

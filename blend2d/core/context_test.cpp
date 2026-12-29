@@ -1397,6 +1397,99 @@ static void test_context_a8_row_alignment() {
   });
 }
 
+// SRC_OUT and XOR invert the alpha of A8 images if the source is opaque. Compares the result with the exact formula for all
+// values of the destination, `global_alpha` is in [0, 255] range.
+static void test_context_a8_alpha_inv_with(const BLContextCreateInfo& create_info, BLCompOp comp_op, uint32_t style, uint32_t shape, int w, int global_alpha, const BLImage& src) {
+  // Fractional rectangles start and end in the middle of a row, which makes these rows covered by half.
+  static constexpr int kHeight = 257;
+
+  auto dst_pixel = [](int x, int y) noexcept { return (x * 37 + y) & 0xFF; };
+
+  BLImage dst;
+  BLImageData data;
+  EXPECT_SUCCESS(dst.create(w, kHeight, BL_FORMAT_A8));
+  EXPECT_SUCCESS(dst.make_mutable(&data));
+
+  for (int y = 0; y < kHeight; y++) {
+    for (int x = 0; x < w; x++) {
+      static_cast<uint8_t*>(data.pixel_data)[intptr_t(y) * data.stride + x] = uint8_t(dst_pixel(x, y));
+    }
+  }
+
+  BLContext ctx;
+  EXPECT_SUCCESS(ctx.begin(dst, create_info));
+  EXPECT_SUCCESS(ctx.set_comp_op(comp_op));
+  EXPECT_SUCCESS(ctx.set_global_alpha(double(global_alpha) / 255.0));
+
+  BLGradient gradient(BLLinearGradientValues(0.0, 0.0, 30.0, 10.0));
+  EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFF000000u)));
+  EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFFFFFFFFu)));
+
+  switch (style) {
+    case 0: EXPECT_SUCCESS(ctx.set_fill_style(BLRgba32(0xFF305020u))); break;
+    case 1: EXPECT_SUCCESS(ctx.set_fill_style(gradient)); break;
+    case 2: EXPECT_SUCCESS(ctx.set_fill_style(BLPattern(src))); break;
+  }
+
+  if (style == 3)
+    EXPECT_SUCCESS(ctx.blit_image(BLPointI(0, 0), src, BLRectI(0, 0, w, kHeight)));
+  else if (shape == 0)
+    EXPECT_SUCCESS(ctx.fill_rect(BLRectI(0, 0, w, kHeight)));
+  else
+    EXPECT_SUCCESS(ctx.fill_rect(BLRect(0.0, 0.5, w, kHeight - 1)));
+
+  EXPECT_SUCCESS(ctx.end());
+  EXPECT_SUCCESS(dst.get_data(&data));
+
+  double max_diff = 0.0;
+  for (int y = 0; y < kHeight; y++) {
+    double m = double(global_alpha) / 255.0;
+    if (shape == 1 && (y == 0 || y == kHeight - 1))
+      m *= 0.5;
+
+    for (int x = 0; x < w; x++) {
+      double da = dst_pixel(x, y);
+      double expected = da * (1.0 - m) + (255.0 - da) * m;
+      double value = static_cast<const uint8_t*>(data.pixel_data)[intptr_t(y) * data.stride + x];
+      max_diff = bl_max(max_diff, bl_abs(value - expected));
+    }
+  }
+
+  // Coverage is rounded to 8 bits before it's used.
+  EXPECT_LE(max_diff, 1.5)
+    .message("Inverted alpha is wrong (cpu_features=0x%08X, comp_op=%u, style=%u, shape=%u, width=%d, global_alpha=%d, max_diff=%g)",
+      create_info.cpu_features, uint32_t(comp_op), style, shape, w, global_alpha, max_diff);
+}
+
+// Constant coverage was ignored, so the alpha was always completely inverted.
+static void test_context_a8_alpha_inv() {
+  INFO("Testing SRC_OUT and XOR with opaque sources and A8 images with various CPU features");
+
+  static constexpr int widths[] = { 1, 3, 7, 16, 37, 64, 259 };
+
+  BLImage src(259, 257, BL_FORMAT_XRGB32);
+  {
+    BLContext ctx(src);
+    EXPECT_SUCCESS(ctx.fill_all(BLRgba32(0xFF305020u)));
+    EXPECT_SUCCESS(ctx.end());
+  }
+
+  for_each_jit_cpu_level([&](const BLContextCreateInfo& create_info) {
+    for (BLCompOp comp_op : { BL_COMP_OP_SRC_OUT, BL_COMP_OP_XOR }) {
+      for (uint32_t style = 0; style < 4; style++) {
+        // Images are only blitted to whole pixels.
+        for (uint32_t shape = 0; shape < (style == 3 ? 1u : 2u); shape++) {
+          for (int w : widths) {
+            for (int global_alpha : { 1, 77, 128, 153, 254, 255 }) {
+              test_context_a8_alpha_inv_with(create_info, comp_op, style, shape, w, global_alpha, src);
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
 // Draws shapes that have a nearly horizontal edge, which crosses the right edge of the image.
 static void draw_flat_edges(const BLContextCreateInfo& create_info, BLImage& dst, int w, int h, BLFormat format, uint32_t style, const BLImage& src) {
   EXPECT_SUCCESS(dst.create(w, h, format));
@@ -1979,6 +2072,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_minus_solid_alpha();
   test_context_comp_op_cpu_levels();
   test_context_a8_row_alignment();
+  test_context_a8_alpha_inv();
   test_context_flat_edges();
   test_context_blit_cpu_levels();
 #endif // !BL_BUILD_NO_JIT

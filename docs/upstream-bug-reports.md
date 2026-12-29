@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18, B19, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -24,12 +24,13 @@ program is clean on our branch.
 | B15 | `MINUS` with solid colors gets the wrong alpha | broken | **broken** | 11 |
 | B16 | Rotated and skewed radial gradients are shifted | broken | **broken** | 12 |
 | B18 | The unused byte of XRGB32 is used as alpha | broken | **broken** | 13 |
+| B19 | `SRC_OUT` and `XOR` ignore global alpha on A8 images | broken | **broken** | 14 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 to 13 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 14 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
@@ -936,5 +937,58 @@ The results should be the same for both values of the byte:
    ```
 
 With these changes the program prints the values of the first row twice on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 14: SRC_OUT and XOR ignore global alpha on A8 images (B19)
+
+**Title:** SRC_OUT and XOR ignore global alpha when an opaque source is drawn to an A8 image
+
+If the source is opaque (solid color, gradient or `XRGB32` image) and the target is `BL_FORMAT_A8`, `SRC_OUT` and `XOR`
+ignore the coverage of rectangles and image blits. This affects global alpha, and also the partly covered first and last row
+of rectangles at fractional positions. The result can be wrong by up to 254 levels. It happens with JIT at all CPU feature
+levels from SSE2 to AVX-512. Paths and `fill_mask()` are correct.
+
+Tested on `master` (58ca946, v0.21.3) and `dev` (f4ac0ed), with identical results.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+#include <string.h>
+
+int main() {
+  BLImage image(35, 1, BL_FORMAT_A8);
+  BLImageData data;
+  image.make_mutable(&data);
+  memset(data.pixel_data, 100, 35);
+
+  BLContext ctx(image);
+  ctx.set_comp_op(BL_COMP_OP_XOR);
+  ctx.set_global_alpha(0.6);
+  ctx.fill_all(BLRgba32(0xFFFFFFFFu));
+  ctx.end();
+
+  // Prints 155, expected is 133: 100 * (1 - 0.6) + (255 - 100) * 0.6.
+  image.get_data(&data);
+  for (int i = 0; i < 35; i++)
+    printf("%u ", static_cast<const uint8_t*>(data.pixel_data)[i]);
+  printf("\n");
+}
+```
+
+**Cause:** these operators are simplified to `CompOpExt::kAlphaInv`. `c_mask_init_a8()` in `compoppart.cpp` (on `dev`
+`comp_op_part.cpp`) only creates the vector mask `_mask->vm` if the source is not solid. `kAlphaInv` has no optimized path
+for solid sources, so `v_mask_proc_a8_vec()` is called without a mask and inverts the destination completely.
+
+**Suggested fix:** in `c_mask_init_a8()`, replace the `else` before `if (sm.is_valid() && !vm.is_valid() && max_pixels() > 1)`
+with:
+
+```cpp
+if (!src_part()->is_solid() || is_alpha_inv()) {
+```
+
+With this change the program prints 133 on both branches.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
