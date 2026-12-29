@@ -600,8 +600,19 @@ static BL_INLINE Signature init_radial_gradient(FetchData::Gradient& fetch_data,
 
   // Numerical stability falls apart when the focal point is very close to
   // the border. So shift it slightly away from it to improve stability.
+  //
+  // The limit is a half of a device pixel, which has to be converted to the
+  // coordinate system of the gradient, otherwise the result would depend on
+  // the scale. The limit is zero if the circles are concentric, because then
+  // there is no direction in which the focal point could be shifted.
   double dist_from_border = bl_abs(dx_plus_dy - dr);
-  constexpr double dist_limit = 0.5;
+  double dist_limit = 0.0;
+
+  BLPoint device_dp = transform.map_vector(dp);
+  double device_dist = Math::sqrt(Math::square(device_dp.x) + Math::square(device_dp.y));
+
+  if (device_dist > 0.0)
+    dist_limit = 0.5 * dx_plus_dy / device_dist;
 
   if (dist_from_border < dist_limit) {
     BLPoint dp0 = (dp * (dr - dist_limit)) / dx_plus_dy;

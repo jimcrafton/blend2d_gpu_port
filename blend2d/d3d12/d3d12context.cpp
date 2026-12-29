@@ -453,9 +453,16 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
     double sq_dx_plus_dy = Math::square(dp.x) + Math::square(dp.y);
     double dx_plus_dy = Math::sqrt(sq_dx_plus_dy);
 
-    // The CPU moves a focal point that is very close to the border slightly away from it (numerical stability).
+    // The CPU moves a focal point that is very close to the border slightly away from it (numerical stability). The
+    // limit is a half of a device pixel, converted to the coordinate system of the gradient.
     double dist_from_border = bl_abs(dx_plus_dy - dr);
-    constexpr double dist_limit = 0.5;
+    double dist_limit = 0.0;
+
+    BLPoint device_dp = transform.map_vector(dp);
+    double device_dist = Math::sqrt(Math::square(device_dp.x) + Math::square(device_dp.y));
+
+    if (device_dist > 0.0)
+      dist_limit = 0.5 * dx_plus_dy / device_dist;
 
     if (dist_from_border < dist_limit) {
       BLPoint dp0 = (dp * (dr - dist_limit)) / dx_plus_dy;

@@ -1456,9 +1456,10 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
       "conic", "conic repeat 2.5 rotated user transform",
       "linear with gradient + user transform", "radial focal radius sheared",
       "gradient stroke with global alpha", "linear DITHER REFLECT", "radial DITHER", "conic DITHER",
-      "SMOOTH quality", "solid + empty gradient", "radial focal near the border", "gradient SRC_COPY clipped"
+      "SMOOTH quality", "solid + empty gradient", "radial focal near the border", "gradient SRC_COPY clipped",
+      "radial with large scale"
     };
-    for (uint32_t which = 0; which < 18; which++) {
+    for (uint32_t which = 0; which < 19; which++) {
       const uint32_t allowed = which == 16 ? GRADIENT_SINGULAR_PIXELS : 0u;
       EXPECT_TRUE(compare_scene_allowing(names[which], 200, 150, BL_FORMAT_PRGB32, GRADIENT_TOLERANCE, allowed, [which](BLContext& ctx) noexcept -> BLResult {
         BLResult r = BL_SUCCESS;
@@ -1557,12 +1558,24 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
           add_stops(g);
           keep_first(r, ctx.fill_rect(10, 10, 180, 130, g));
         }
-        else {
+        else if (which == 17) {
           BLGradient g(BLLinearGradientValues(0.0, 150.0, 200.0, 0.0), BL_EXTEND_MODE_REPEAT);
           add_stops(g);
           keep_first(r, ctx.clip_to_rect(30, 20, 120, 100));
           keep_first(r, ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
           keep_first(r, ctx.fill_circle(100, 75, 60, g));
+        }
+        else {
+          // The radius is less than 0.5 before the scale is applied. The first gradient is concentric.
+          BLGradient a(BLRadialGradientValues(0.0, 0.0, 0.0, 0.0, 0.045), BL_EXTEND_MODE_PAD);
+          add_stops(a);
+          a.set_transform(BLMatrix2D(1000.0, 0.0, 0.0, 1000.0, 55.0, 75.0));
+          keep_first(r, ctx.fill_rect(10, 10, 90, 130, a));
+
+          BLGradient b(BLRadialGradientValues(0.0, 0.0, 0.03, 0.01, 0.045), BL_EXTEND_MODE_PAD);
+          add_stops(b);
+          b.set_transform(BLMatrix2D(1000.0, 0.0, 0.0, 1000.0, 145.0, 75.0));
+          keep_first(r, ctx.fill_rect(100, 10, 90, 130, b));
         }
         return r;
       }));

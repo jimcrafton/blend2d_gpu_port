@@ -42,6 +42,8 @@ program is clean on our branch.
   `SRC_COPY` for the two `A8` bugs. The one with global alpha (AVX2, AVX-512) also affects `SRC_OUT` and `DST_ATOP`, the one
   that uses blue instead of alpha (AVX-512 with VBMI) also affects `DST_ATOP` and `PLUS`. This could be added there as a
   comment.
+* We also fixed issue #238 (B17, radial gradients with a small radius and a large scale), which `dev` already fixes. No
+  report is needed.
 
 The text below each line "Title" is meant to be pasted as it is.
 

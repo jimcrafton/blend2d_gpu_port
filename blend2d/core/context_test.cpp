@@ -1687,19 +1687,29 @@ static void test_context_blit_fractional_clip() {
 
 // Compares transformed radial gradients with the exact gradient at the center of each pixel. REPEAT is not tested as its
 // colors are not continuous.
-static void test_context_radial_gradient_transform_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id) {
+//
+// The values of the gradient are divided by `scale`, which is then applied by the transformation, so it must have no effect.
+static void test_context_radial_gradient_transform_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id, double scale) {
   static constexpr int kSize = 100;
 
   BLMatrix2D inv;
   EXPECT_SUCCESS(BLMatrix2D::invert(inv, transform));
 
+  BLMatrix2D scaled_transform(transform);
+  EXPECT_SUCCESS(scaled_transform.scale(scale));
+
   for (BLExtendMode extend_mode : { BL_EXTEND_MODE_PAD, BL_EXTEND_MODE_REFLECT }) {
     for (double r : { 12.0, 40.0 }) {
-      for (BLPoint focal : { BLPoint(0.0, 0.0), BLPoint(r * 0.3, r * -0.2) }) {
-        BLGradient gradient(BLRadialGradientValues(0.0, 0.0, focal.x, focal.y, r), extend_mode);
+      // The last focal point is close to the border, but not that close that it would be shifted.
+      for (BLPoint focal : { BLPoint(0.0, 0.0), BLPoint(r * 0.3, r * -0.2), BLPoint(r * 0.72, r * 0.54) }) {
+        // The gradient is too steep at the other side of such a focal point if it's not clamped, or if it's small.
+        if (focal.y > 0.0 && (extend_mode != BL_EXTEND_MODE_PAD || r < 40.0))
+          continue;
+
+        BLGradient gradient(BLRadialGradientValues(0.0, 0.0, focal.x / scale, focal.y / scale, r / scale), extend_mode);
         EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu)));
         EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFF000000u)));
-        EXPECT_SUCCESS(gradient.set_transform(transform));
+        EXPECT_SUCCESS(gradient.set_transform(scaled_transform));
 
         BLImage dst;
         BLImageData data;
@@ -1733,8 +1743,8 @@ static void test_context_radial_gradient_transform_with(const BLContextCreateInf
 
         // The gradient uses a table, and intermediate results are rounded.
         EXPECT_LE(max_diff, 2.0)
-          .message("Radial gradient is wrong (flags=0x%08X, cpu_features=0x%08X, transform=%u, extend_mode=%u, r=%g, focal=[%g, %g], max_diff=%g)",
-            create_info.flags, create_info.cpu_features, transform_id, uint32_t(extend_mode), r, focal.x, focal.y, max_diff);
+          .message("Radial gradient is wrong (flags=0x%08X, cpu_features=0x%08X, transform=%u, scale=%g, extend_mode=%u, r=%g, focal=[%g, %g], max_diff=%g)",
+            create_info.flags, create_info.cpu_features, transform_id, scale, uint32_t(extend_mode), r, focal.x, focal.y, max_diff);
       }
     }
   }
@@ -1757,7 +1767,9 @@ static void test_context_radial_gradient_transform() {
         case 6: EXPECT_SUCCESS(m.rotate(-0.8)); EXPECT_SUCCESS(m.scale(2.0, 0.5)); break;
       }
 
-      test_context_radial_gradient_transform_with(create_info, m, transform_id);
+      for (double scale : { 1.0, 0.01, 20.0, 1000.0 }) {
+        test_context_radial_gradient_transform_with(create_info, m, transform_id, scale);
+      }
     }
   };
 
