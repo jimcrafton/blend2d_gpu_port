@@ -12,6 +12,7 @@ probes were throwaway programs in the scratchpad, linked against the Release bui
   **A8 images** (as blit / pattern source and as target) and **targets larger than 16384 pixels**.
   *(Update after Task 6.15: `fill_mask` is implemented within the CPU's scope and A8 images work as blit and pattern
   sources. Every entry of the function table now has an implementation; A8 targets and large targets remain refused.)*
+  *(Update after Task 6.19: A8 targets work too, only large targets remain refused.)*
 * The gap newui is most exposed to is **blend modes**: its style system passes any `CompositingFlag` to
   `set_comp_op()` (controls, shapes, overlay, underlay) and the sketch demo blends layers with all of them.
 * **Arcs are fine.** Pies, chords, `stroke_arc`, `arc_to` and SVG `elliptic_arc_to` all work: Blend2D's own arc
@@ -35,7 +36,7 @@ context. "Size" is a rough estimate of the work: S (a day or less), M (a few day
 | Explicit conic segments (`BLPath::conic_to()`) | `NOT_IMPLEMENTED` from the fill | `d3d12flatten.cpp:211` | drawn as the quad of its points, weight ignored (`EdgeBuilder::conic_to()`); the stroker returns `INVALID_GEOMETRY`; corrected 2026-12-13, the audit said "supported natively", see `docs/design-proposal-conics.md` | sketch demo only (`demos/sketch/sketchbin.cpp:359`) | S | do soon (small) |
 | `fill_mask` (all 6 entries) | `NOT_IMPLEMENTED` (**done in Task 6.15**, within the CPU's scope) | `d3d12context.cpp:1731-1737` (`not_implemented_impl`) | only A8 at a pixel-aligned origin under a translation, the rest `NOT_IMPLEMENTED` (measured in 6.15) | no | M | later, with A8 sources |
 | A8 image as blit or pattern source | `NOT_IMPLEMENTED` (**done in Task 6.15**) | `d3d12context.cpp:303`, `d3d12raster.cpp:59` | supported | no | S (once `fill_mask` reads A8) | later, with `fill_mask` |
-| A8 target | `INVALID_VALUE` at `begin()` (should be `NOT_IMPLEMENTED`; changed to `NOT_IMPLEMENTED` in Task 6.13) | `d3d12readback.cpp:70` | supported | no | M | leave out; fix the error code (XS) |
+| A8 target | `INVALID_VALUE` at `begin()` (should be `NOT_IMPLEMENTED`; changed to `NOT_IMPLEMENTED` in Task 6.13; implemented in Task 6.19) | `d3d12readback.cpp:70` | supported | no | M | leave out; fix the error code (XS) |
 | Target wider or taller than 16384 px | `INVALID_VALUE` at `begin()` | `d3d12readback.cpp:68` (`kMaxTextureSize`, the D3D12 texture limit) | supported | no | L (tiling the target) | leave out, document |
 | Device without Shader Model 6.0 or wave operations | `NOT_IMPLEMENTED` at device creation | `d3d12device.cpp:43, 48` | n/a | n/a | - | by design |
 
@@ -139,7 +140,8 @@ and blit_image (6.8) are done; what is left is in section 2.
 | 6.1 | Stays Deferred; notes get the stroker measurement and the stroke-cache option |
 | 5.1, 5.2, 5.3 | Close as measured (no window for UI frames); the tracker has no "won't do" status, so either Done with that note or Deferred with the note - your choice |
 
-Not proposed: A8 targets and targets over 16384 px (no consumer; large work).
+Not proposed: A8 targets and targets over 16384 px (no consumer; large work). *(A8 targets were requested later and
+turned out to be a small change, Task 6.19.)*
 
 ## 6. Method
 

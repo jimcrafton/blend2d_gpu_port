@@ -12,7 +12,7 @@ v0.21.3.
 | [float-vs-8bit-5-fixed-bugs.png](float-vs-8bit-5-fixed-bugs.png) | Bugs in old 8-bit, our 8-bit and float (B14, B10, B16). The last row is B17, which was fixed after this image was made. |
 | [float-vs-8bit-6-exr-graded.png](float-vs-8bit-6-exr-graded.png) | Half-float EXR export, graded afterwards, see below. |
 | [float-vs-8bit-7-exr-shadows.png](float-vs-8bit-7-exr-shadows.png) | Part of image 6 at full size: banding in the shadows at +4 stops. |
-| [float-vs-8bit-8-fixed-bugs-2.png](float-vs-8bit-8-fixed-bugs-2.png) | More bugs in old 8-bit, our 8-bit, D3D12 and float (B17 to B21). The last row is B22, which was only proposed when this image was made. |
+| [float-vs-8bit-8-fixed-bugs-2.png](float-vs-8bit-8-fixed-bugs-2.png) | More bugs in old 8-bit, our 8-bit, D3D12 and float (B17 to B22). A8 targets on D3D12 are Task 6.19. |
 
 ## Half-float EXR, then graded (2026-12-29)
 

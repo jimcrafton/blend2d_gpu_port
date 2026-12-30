@@ -69,10 +69,7 @@ BLResult bl_d3d12_render_target_init(BLD3D12RenderTarget* self, BLD3D12Device* d
     return bl_make_error(BL_ERROR_INVALID_VALUE);
   if (width == 0 || height == 0 || width > kMaxTextureSize || height > kMaxTextureSize)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
-  // A8 is a valid format the backend doesn't draw into (Task 6.13), anything else is not a format.
-  if (format == BL_FORMAT_A8)
-    return bl_make_error(BL_ERROR_NOT_IMPLEMENTED);
-  if (format != BL_FORMAT_PRGB32 && format != BL_FORMAT_XRGB32)
+  if (format != BL_FORMAT_PRGB32 && format != BL_FORMAT_XRGB32 && format != BL_FORMAT_A8)
     return bl_make_error(BL_ERROR_INVALID_VALUE);
 
   ID3D12Device* d3d = device->device.Get();
@@ -230,9 +227,18 @@ BLResult bl_d3d12_render_target_read_back_rect(BLD3D12RenderTarget* self, uint32
   const uint8_t* src_row = static_cast<const uint8_t*>(mapped);
   uint8_t* dst_row = static_cast<uint8_t*>(pixels);
   size_t row_bytes = size_t(w) * 4u;
+  bool is_a8 = self->format == BL_FORMAT_A8;
 
   for (uint32_t row = 0; row < h; row++) {
-    memcpy(dst_row, src_row, row_bytes);
+    if (is_a8) {
+      // Only the alpha of the 32-bit pixels is used (Task 6.19).
+      const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src_row);
+      for (uint32_t i = 0; i < w; i++)
+        dst_row[i] = uint8_t(src32[i] >> 24);
+    }
+    else {
+      memcpy(dst_row, src_row, row_bytes);
+    }
     src_row += pitch;
     dst_row += stride;
   }
@@ -261,9 +267,18 @@ BLResult bl_d3d12_render_target_upload_raw(BLD3D12RenderTarget* self, const void
   const uint8_t* src_row = static_cast<const uint8_t*>(pixels);
   uint8_t* dst_row = static_cast<uint8_t*>(mapped);
   size_t row_bytes = size_t(self->width) * 4u;
+  bool is_a8 = self->format == BL_FORMAT_A8;
 
   for (uint32_t y = 0; y < self->height; y++) {
-    memcpy(dst_row, src_row, row_bytes);
+    if (is_a8) {
+      // Premultiplied white, like an A8 source (Task 6.15).
+      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_row);
+      for (uint32_t i = 0; i < self->width; i++)
+        dst32[i] = uint32_t(src_row[i]) * 0x01010101u;
+    }
+    else {
+      memcpy(dst_row, src_row, row_bytes);
+    }
     src_row += stride;
     dst_row += self->row_pitch;
   }

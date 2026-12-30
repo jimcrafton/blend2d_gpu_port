@@ -825,9 +825,20 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Origin:** upstream code, still in `dev`. The draft is report 17 in `docs/upstream-bug-reports.md`; the fix was checked on both upstream branches.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
-* **Open item - A8 targets on D3D12 (user request 2026-12-29).** `begin()` returns `NOT_IMPLEMENTED` for A8 images (left out because nothing used them, see `docs/audit-missing-features.md`). First idea, not tested: the GPU target stays 32-bit, A8 bytes are expanded on upload and alpha is taken on readback. Needs a proposal first.
+* **Task 6.19 - A8 targets on D3D12 - WRITTEN 2026-12-29, waiting for the engineer's confirmation** (user request with the screenshot of image 8; design approved: "yes, write the A8 target support").
+  * **What:** `begin()` accepts A8 images. Before, it returned `NOT_IMPLEMENTED` (Task 6.13), because nothing used them.
+  * **How:** the GPU target stays 32-bit. A8 bytes are expanded when they are uploaded and only the alpha is copied back (`d3d12readback.cpp`, the only library code changed). No shader change: the CPU's table rewrites all blend modes of A8 targets to Porter-Duff operators, and the shader calculates their alpha independently of the colors.
+  * **Rejected:** an 8-bit GPU texture (a quarter of the memory, but a second version of the shaders). Public surfaces stay PRGB32.
+  * **Accuracy (scratch copy, 4698 drawings: 29 operators, 9 sources, 9 kinds of drawing, with and without global alpha):** at most 4 levels from the CPU, 0.08% of the pixels more than 1 level off. The alpha of a PRGB32 target gives the same numbers.
+  * **Speed (scratch copy, 200 large circles and a sync, ms, A8 on the CPU with 1 thread / A8 on D3D12 / PRGB32 on D3D12):** 512: 0.62 / 0.41 / 0.45; 2048: 3.08 / 2.72 / 3.14; 4096: 16.24 / 12.03 / 13.37. Creating a context takes 60 to 110 ms with both formats.
+  * **Tests:** new section "A8 targets" in `d3d12_context` (29 operators, 8 sources, 7 shapes, with and without global alpha; 3 levels, limit 4), exact upload and readback in `d3d12_readback`; the two checks that expected a refusal are changed. `bl_test_context_d3d12` runs its 18 cases on A8 too now (it skipped the format before): 36 of 36. Four planted defects are caught (wrong byte, no conversion on readback, no upload, wrong format in the operator table).
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units, same output as in B22). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
+  * `docs/images/float-vs-8bit-8-fixed-bugs-2.png` is updated: it shows A8 on D3D12 and B22 fixed.
 
-* **Open item - point gradients (user request 2026-12-29).** "Let's not forget point gradients". Not specified yet, the meaning has to be clarified with the user first.
+* **Open item - point gradients (user request 2026-12-29), no work planned.** Blend2D has none, neither our version nor upstream `dev` (only linear, radial and conic). The user means the ones in newui and curvy: free color points that blend into each other. Both draw them on the CPU into a small image and use it as a pattern:
+  * newui (`Gradient::rasterizePoints()`): weight 1 / distance^power, image at most 64 pixels long, made again at every paint.
+  * curvy (`SketchGradient::pointsImage()`, only in its old sources): each point has a radius, weight exp(-2 * (distance / radius)^2), image at most 160 pixels long.
+  * Because they are ordinary patterns, they already work on the CPU, the float backend and D3D12, but with 8-bit colors in the image.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

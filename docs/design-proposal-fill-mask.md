@@ -10,7 +10,7 @@ Results in section 10. Comes from the audit (`docs/audit-missing-features.md`, r
 * **A8 images as a source.** `blit_image` and patterns refuse A8 images with `NOT_IMPLEMENTED`
   (`make_image_source()`, `d3d12context.cpp:303`; `d3d12raster.cpp:59`).
 
-A8 targets stay out of scope; 6.13 made them return `NOT_IMPLEMENTED`.
+A8 targets stay out of scope; 6.13 made them return `NOT_IMPLEMENTED` (implemented later, in Task 6.19).
 
 newui uses neither feature (a search of `d:\code\newui` finds them only in its third-party copies of Blend2D). The
 task completes the API rather than serving a current consumer.

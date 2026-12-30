@@ -9,6 +9,8 @@
 #include <blend2d/d3d12/d3d12readback_p.h>
 #include <blend2d/d3d12/d3d12shaders_p.h>
 
+#include <string.h>
+
 namespace bl {
 namespace Tests {
 
@@ -131,13 +133,36 @@ UNIT(d3d12_readback, BL_TEST_GROUP_RENDERING_CONTEXT) {
     bl_image_destroy(&image);
   }
 
+  INFO("A8 is converted when it is uploaded and read back (Task 6.19)");
+  {
+    // Every alpha value goes through the 32-bit texture unchanged, the bytes around the pixels are not written.
+    static constexpr uint32_t kW = 301, kH = 7, kStride = 320;
+    static uint8_t in[kStride * kH], out[kStride * kH];
+    for (uint32_t i = 0; i < kStride * kH; i++)
+      in[i] = uint8_t(i * 7u + i / kStride);
+
+    BLD3D12RenderTarget target;
+    EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &device, kW, kH, BL_FORMAT_A8));
+    EXPECT_SUCCESS(bl_d3d12_render_target_upload_raw(&target, in, kStride));
+
+    memset(out, 0xCD, sizeof(out));
+    EXPECT_SUCCESS(bl_d3d12_render_target_read_back_raw(&target, out, kStride));
+    for (uint32_t y = 0; y < kH; y++)
+      for (uint32_t x = 0; x < kStride; x++)
+        EXPECT_EQ(out[y * kStride + x], x < kW ? in[y * kStride + x] : uint8_t(0xCD));
+
+    memset(out, 0xCD, sizeof(out));
+    EXPECT_SUCCESS(bl_d3d12_render_target_read_back_rect(&target, 13, 2, 70, 3, out, kStride));
+    for (uint32_t y = 0; y < kH; y++)
+      for (uint32_t x = 0; x < kStride; x++)
+        EXPECT_EQ(out[y * kStride + x], x < 70u && y < 3u ? in[(y + 2u) * kStride + x + 13u] : uint8_t(0xCD));
+  }
+
   INFO("Invalid arguments are rejected");
   {
     BLD3D12RenderTarget target;
     EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 0, 8, BL_FORMAT_PRGB32), bl_make_error(BL_ERROR_INVALID_VALUE));
     EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_NONE), bl_make_error(BL_ERROR_INVALID_VALUE));
-    // A8 is a valid format the backend doesn't draw into (Task 6.13).
-    EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_A8), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
     EXPECT_EQ(bl_d3d12_render_target_init(&target, &device, 16385, 8, BL_FORMAT_PRGB32), bl_make_error(BL_ERROR_INVALID_VALUE));
 
     EXPECT_SUCCESS(bl_d3d12_render_target_init(&target, &device, 8, 8, BL_FORMAT_PRGB32));

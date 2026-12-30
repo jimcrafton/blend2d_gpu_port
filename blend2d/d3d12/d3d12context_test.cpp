@@ -40,20 +40,23 @@ struct ContextDiff {
 static ContextDiff compare_context_images(const BLImage& a, const BLImage& b, uint32_t tolerance) noexcept {
   ContextDiff d {};
   BLImageData da, db;
-  if (a.get_data(&da) != BL_SUCCESS || b.get_data(&db) != BL_SUCCESS || da.size.w != db.size.w || da.size.h != db.size.h) {
+  if (a.get_data(&da) != BL_SUCCESS || b.get_data(&db) != BL_SUCCESS || da.size.w != db.size.w || da.size.h != db.size.h || da.format != db.format) {
     d.max_diff = 255;
     d.bad_pixels = 1;
     return d;
   }
 
+  const bool is_a8 = da.format == BL_FORMAT_A8;
   for (int y = 0; y < da.size.h; y++) {
-    const uint32_t* ra = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(da.pixel_data) + intptr_t(y) * da.stride);
-    const uint32_t* rb = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(db.pixel_data) + intptr_t(y) * db.stride);
+    const uint8_t* ra = static_cast<const uint8_t*>(da.pixel_data) + intptr_t(y) * da.stride;
+    const uint8_t* rb = static_cast<const uint8_t*>(db.pixel_data) + intptr_t(y) * db.stride;
     for (int x = 0; x < da.size.w; x++) {
+      const uint32_t pa = is_a8 ? uint32_t(ra[x]) : reinterpret_cast<const uint32_t*>(ra)[x];
+      const uint32_t pb = is_a8 ? uint32_t(rb[x]) : reinterpret_cast<const uint32_t*>(rb)[x];
       uint32_t worst = 0;
       for (uint32_t shift = 0; shift < 32; shift += 8) {
-        const int ca = int((ra[x] >> shift) & 255u);
-        const int cb = int((rb[x] >> shift) & 255u);
+        const int ca = int((pa >> shift) & 255u);
+        const int cb = int((pb >> shift) & 255u);
         const uint32_t diff = uint32_t(ca > cb ? ca - cb : cb - ca);
         if (diff > worst)
           worst = diff;
@@ -64,8 +67,8 @@ static ContextDiff compare_context_images(const BLImage& a, const BLImage& b, ui
         if (!d.bad_pixels) {
           d.first_x = uint32_t(x);
           d.first_y = uint32_t(y);
-          d.first_a = ra[x];
-          d.first_b = rb[x];
+          d.first_a = pa;
+          d.first_b = pb;
         }
         d.bad_pixels++;
       }
@@ -562,9 +565,10 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
     EXPECT_EQ(ctx.set_fill_rule(BLFillRule(9)), bl_make_error(BL_ERROR_INVALID_VALUE));
     EXPECT_SUCCESS(ctx.end());
 
-    // A8 targets: a valid format the backend doesn't draw into (Task 6.13).
+    // A8 targets are implemented since Task 6.19 (tested in "A8 targets").
     BLContext a8_ctx;
-    EXPECT_EQ(begin_d3d12(a8_ctx, a8), bl_make_error(BL_ERROR_NOT_IMPLEMENTED));
+    EXPECT_SUCCESS(begin_d3d12(a8_ctx, a8));
+    EXPECT_SUCCESS(a8_ctx.end());
   }
 
   INFO("accumulated_error_flags: refused draws are recorded (Task 6.16)");
@@ -1877,6 +1881,91 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
         return r;
       }));
     }
+  }
+
+  INFO("A8 targets (Task 6.19)");
+  {
+    // Every operator with every kind of source and geometry, over an image that already has content. One image per
+    // operator with a cell for each case, so there is one context per operator. The CPU rewrites the blend modes of A8
+    // targets to Porter-Duff operators, the D3D12 context uses the same table. Measured (plan.md, Task 6.19): 3 levels
+    // here, 4 in a wider comparison, the same as the alpha of a PRGB32 target.
+    static constexpr uint32_t kA8Tolerance = 4;
+    static constexpr int kCellW = 96, kCellH = 72;
+    static constexpr uint32_t kSources = 8, kShapes = 7;
+
+    BLImage base, prgb, xrgb, a8, mask;
+    EXPECT_SUCCESS(make_test_mask(base, kCellW * int(kShapes) * 2, kCellH * int(kSources), 4u));
+    EXPECT_SUCCESS(make_test_image(prgb, 24, 20, BL_FORMAT_PRGB32, 5u));
+    EXPECT_SUCCESS(make_test_image(xrgb, 24, 20, BL_FORMAT_XRGB32, 6u));
+    EXPECT_SUCCESS(make_test_mask(a8, 37, 29, 3u));
+    EXPECT_SUCCESS(make_test_mask(mask, 60, 50, 1u));
+
+    BLGradient opaque_gradient(BLLinearGradientValues(5, 5, 90, 60));
+    opaque_gradient.add_stop(0.0, BLRgba32(0xFFFF8020u));
+    opaque_gradient.add_stop(1.0, BLRgba32(0xFF2040FFu));
+    BLGradient alpha_gradient(BLLinearGradientValues(5, 5, 90, 60));
+    alpha_gradient.add_stop(0.0, BLRgba32(0x10FF8020u));
+    alpha_gradient.add_stop(1.0, BLRgba32(0xF02040FFu));
+
+    const BLVar sources[kSources] = {
+      BLVar(BLRgba32(0xFF40A0E0u)), BLVar(BLRgba32(0x9040A0E0u)), BLVar(BLRgba32(0u)),
+      BLVar(opaque_gradient), BLVar(alpha_gradient),
+      BLVar(BLPattern(prgb)), BLVar(BLPattern(xrgb)), BLVar(BLPattern(a8))
+    };
+
+    auto draw = [&](BLContext& ctx, uint32_t comp_op) -> BLResult {
+      BLResult r = BL_SUCCESS;
+      keep_first(r, ctx.set_flatten_tolerance(kContextTolerance));
+      for (uint32_t source = 0; source < kSources; source++) {
+        for (uint32_t cell = 0; cell < kShapes * 2u; cell++) {
+          keep_first(r, ctx.save());
+          keep_first(r, ctx.translate(double(int(cell) * kCellW), double(int(source) * kCellH)));
+          keep_first(r, ctx.clip_to_rect(BLRectI(0, 0, kCellW, kCellH)));
+          keep_first(r, ctx.set_comp_op(BLCompOp(comp_op)));
+          keep_first(r, ctx.set_global_alpha(cell >= kShapes ? 0.6 : 1.0));
+          keep_first(r, ctx.set_fill_style(sources[source]));
+          keep_first(r, ctx.set_stroke_style(sources[source]));
+
+          BLPath star;
+          make_context_star(star, 48, 36, 33, 5);
+          switch (cell % kShapes) {
+            case 0: keep_first(r, ctx.fill_rect(BLRectI(7, 6, 80, 58))); break;
+            case 1: keep_first(r, ctx.fill_rect(BLRect(7.3, 6.6, 80.5, 58.1))); break;
+            case 2: keep_first(r, ctx.fill_path(star)); break;
+            case 3: keep_first(r, ctx.set_stroke_width(6.5)); keep_first(r, ctx.stroke_circle(48, 36, 26)); break;
+            case 4: keep_first(r, ctx.fill_mask(BLPointI(9, 8), mask)); break;
+            case 5: keep_first(r, ctx.fill_all()); break;
+            case 6:
+              if (source >= 5u)
+                keep_first(r, ctx.blit_image(BLPointI(12, 9), source == 5u ? prgb : source == 6u ? xrgb : a8));
+              break;
+          }
+          keep_first(r, ctx.restore());
+        }
+      }
+      keep_first(r, ctx.end());
+      return r;
+    };
+
+    uint32_t worst = 0;
+    for (uint32_t comp_op = 0; comp_op <= BL_COMP_OP_MAX_VALUE; comp_op++) {
+      BLImage cpu_image, gpu_image;
+      EXPECT_SUCCESS(cpu_image.assign_deep(base));
+      EXPECT_SUCCESS(gpu_image.assign_deep(base));
+
+      BLContext cpu_ctx, gpu_ctx;
+      EXPECT_SUCCESS(cpu_ctx.begin(cpu_image));
+      EXPECT_SUCCESS(draw(cpu_ctx, comp_op));
+      EXPECT_SUCCESS(begin_d3d12(gpu_ctx, gpu_image));
+      EXPECT_SUCCESS(draw(gpu_ctx, comp_op));
+
+      const ContextDiff d = compare_context_images(gpu_image, cpu_image, kA8Tolerance);
+      if (d.bad_pixels)
+        INFO("  comp-op %u: max diff %u, %u pixels above %u, first at (%u,%u): gpu %02X, cpu %02X", comp_op, d.max_diff, d.bad_pixels, kA8Tolerance, d.first_x, d.first_y, d.first_a, d.first_b);
+      EXPECT_EQ(d.bad_pixels, 0u);
+      worst = d.max_diff > worst ? d.max_diff : worst;
+    }
+    INFO("    max diff %u (limit %u)", worst, kA8Tolerance);
   }
 
   INFO("Batching: more draws than fit in one batch, several batches in flight, flushes in between");

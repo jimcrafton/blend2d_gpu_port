@@ -19,8 +19,8 @@
 //! GPU render target and the CPU read-back path that copies it into a `BLImage`.
 //!
 //! The texture is an `R32_UINT` UAV holding packed pixels (`0xAARRGGBB`, the memory layout of `BL_FORMAT_PRGB32` and
-//! `BL_FORMAT_XRGB32`), so the read-back is a plain row copy with no channel swizzle. Shaders pack the pixel
-//! themselves. Everything is allocated up front, so reading back never allocates.
+//! `BL_FORMAT_XRGB32`), so the read-back is a plain row copy with no channel swizzle (`BL_FORMAT_A8` takes the alpha
+//! of each pixel). Shaders pack the pixel themselves. Everything is allocated up front, so reading back never allocates.
 struct BLD3D12RenderTarget {
   BLD3D12Device* device = nullptr;
   //! DEFAULT heap texture, always left in the `UNORDERED_ACCESS` state outside of a read-back.
@@ -48,25 +48,28 @@ struct BLD3D12RenderTarget {
   void reset() noexcept;
 };
 
-//! Creates a `width x height` target for `format` (`BL_FORMAT_PRGB32` or `BL_FORMAT_XRGB32`). The device must outlive
-//! `self`.
+//! Creates a `width x height` target for `format` (`BL_FORMAT_PRGB32`, `BL_FORMAT_XRGB32` or `BL_FORMAT_A8`). The
+//! device must outlive `self`.
+//!
+//! The texture always has 32-bit pixels. The pixels of an A8 target (Task 6.19) are converted when they are uploaded
+//! and read back, only the alpha of the texture is meaningful then.
 BL_HIDDEN BLResult bl_d3d12_render_target_init(BLD3D12RenderTarget* self, BLD3D12Device* device, uint32_t width, uint32_t height, BLFormat format) noexcept;
 
 //! Copies the target into `image` and blocks until done. The image must match the target's size and format. The image
 //! is made mutable first, so a shared image is detached (copy-on-write) like any other writer would do.
 BL_HIDDEN BLResult bl_d3d12_render_target_read_back(BLD3D12RenderTarget* self, BLImageCore* image) noexcept;
 
-//! Copies the target into the `width x height` 32-bit pixels at `pixels` (rows `stride` bytes apart) and blocks until
-//! done. Unlike `bl_d3d12_render_target_read_back()` it doesn't touch image objects, so a rendering context that holds
-//! the image as a writer can use it without triggering copy-on-write.
+//! Copies the target into the `width x height` pixels of the target's format at `pixels` (rows `stride` bytes apart)
+//! and blocks until done. Unlike `bl_d3d12_render_target_read_back()` it doesn't touch image objects, so a rendering
+//! context that holds the image as a writer can use it without triggering copy-on-write.
 BL_HIDDEN BLResult bl_d3d12_render_target_read_back_raw(BLD3D12RenderTarget* self, void* pixels, intptr_t stride) noexcept;
 
 //! Copies the `w x h` pixels at `x, y` of the target into `pixels` (rows `stride` bytes apart) and blocks until done.
 //! The rect must lie inside the target (`BL_ERROR_INVALID_VALUE`). Used by `bl_d3d12_surface_read_rect()` (Task 6.16).
 BL_HIDDEN BLResult bl_d3d12_render_target_read_back_rect(BLD3D12RenderTarget* self, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* pixels, intptr_t stride) noexcept;
 
-//! Copies `width x height` 32-bit pixels at `pixels` (rows `stride` bytes apart, same layout as the target) into the
-//! target and blocks until done.
+//! Copies `width x height` pixels of the target's format at `pixels` (rows `stride` bytes apart) into the target and
+//! blocks until done.
 BL_HIDDEN BLResult bl_d3d12_render_target_upload_raw(BLD3D12RenderTarget* self, const void* pixels, intptr_t stride) noexcept;
 
 //! \}

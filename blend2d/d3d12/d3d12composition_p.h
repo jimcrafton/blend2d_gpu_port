@@ -46,9 +46,9 @@ struct BLD3D12ResolvedCompOp {
   bool nop;
 };
 
-//! Resolves `comp_op` of a draw onto a `dst_format` target (`BL_FORMAT_PRGB32` or `BL_FORMAT_XRGB32`) from a source of
-//! `src_format` (`bl::FormatExt`: PRGB32, XRGB32, A8, FRGB32 for opaque, ZERO32 for transparent), as the CPU context
-//! does.
+//! Resolves `comp_op` of a draw onto a `dst_format` target (`BL_FORMAT_PRGB32`, `BL_FORMAT_XRGB32` or `BL_FORMAT_A8`)
+//! from a source of `src_format` (`bl::FormatExt`: PRGB32, XRGB32, A8, FRGB32 for opaque, ZERO32 for transparent), as
+//! the CPU context does. All blend modes of A8 targets are rewritten to Porter-Duff operators.
 //!
 //! The blend modes after `BL_COMP_OP_PLUS` go through Blend2D's simplification table, which may rewrite the operator,
 //! replace the source with a constant or turn the draw into a no-op, and decides which variant of the operator the CPU

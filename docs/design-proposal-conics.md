@@ -83,6 +83,8 @@ draws as its quad.
 
 ## 5. The A8 target error code
 
+*(Update: A8 targets are implemented since Task 6.19, `begin()` accepts them.)*
+
 `bl_d3d12_render_target_init()` would return `BL_ERROR_NOT_IMPLEMENTED` for `BL_FORMAT_A8` and keep
 `BL_ERROR_INVALID_VALUE` for `BL_FORMAT_NONE` and out-of-range values. This one check serves every caller:
 `begin(image)`, `begin(surface)` through `BLD3D12Surface`, and `resize`. The upload check in `d3d12surface.cpp:480`
