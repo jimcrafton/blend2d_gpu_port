@@ -825,7 +825,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Origin:** upstream code, still in `dev`. The draft is report 17 in `docs/upstream-bug-reports.md`; the fix was checked on both upstream branches.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
-* **Task 6.19 - A8 targets on D3D12 - WRITTEN 2026-12-29, waiting for the engineer's confirmation** (user request with the screenshot of image 8; design approved: "yes, write the A8 target support").
+* **Task 6.19 - A8 targets on D3D12 - DONE 2026-12-29 (confirmed by the engineer)** (user request with the screenshot of image 8; design approved: "yes, write the A8 target support").
   * **What:** `begin()` accepts A8 images. Before, it returned `NOT_IMPLEMENTED` (Task 6.13), because nothing used them.
   * **How:** the GPU target stays 32-bit. A8 bytes are expanded when they are uploaded and only the alpha is copied back (`d3d12readback.cpp`, the only library code changed). No shader change: the CPU's table rewrites all blend modes of A8 targets to Porter-Duff operators, and the shader calculates their alpha independently of the colors.
   * **Rejected:** an 8-bit GPU texture (a quarter of the memory, but a second version of the shaders). Public surfaces stay PRGB32.
@@ -835,10 +835,10 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units, same output as in B22). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
   * `docs/images/float-vs-8bit-8-fixed-bugs-2.png` is updated: it shows A8 on D3D12 and B22 fixed.
 
-* **Open item - point gradients (user request 2026-12-29), no work planned.** Blend2D has none, neither our version nor upstream `dev` (only linear, radial and conic). The user means the ones in newui and curvy: free color points that blend into each other. Both draw them on the CPU into a small image and use it as a pattern:
+* **Point gradients - CLOSED 2026-12-29, no work needed ("don't worry about point gradients").** Blend2D has none, neither our version nor upstream `dev` (only linear, radial and conic). The user means the ones in newui and curvy: free color points that blend into each other. Both draw them on the CPU into a small image and use it as a pattern:
   * newui (`Gradient::rasterizePoints()`): weight 1 / distance^power, image at most 64 pixels long, made again at every paint.
   * curvy (`SketchGradient::pointsImage()`, only in its old sources): each point has a radius, weight exp(-2 * (distance / radius)^2), image at most 160 pixels long.
-  * Because they are ordinary patterns, they already work on the CPU, the float backend and D3D12, but with 8-bit colors in the image.
+  * Because they are ordinary patterns, they should already work on the CPU, the float backend and D3D12 (not tested), but with 8-bit colors in the image.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
