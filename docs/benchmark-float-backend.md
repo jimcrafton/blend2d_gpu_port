@@ -51,6 +51,9 @@ Ratios are frame times, averaged over the 19 workloads (geometric mean). Above 1
   D3D12 don't.
 * **Variance:** single runs still differ, typically by 5-20% and in the worst case by up to 84%, which is why several runs
   are needed. Differences below about 10% mean nothing.
+* **Code position:** the same library can be repeatably 8 to 12% slower in another build, only because the linker placed
+  its code elsewhere (`large-paths` in float, measured 2026-12-30, see `plan.md`). Before looking for the cause of such a
+  slowdown, link the program again with 16 to 112 bytes of padding and compare.
 * **`diff` and `fdiff`** are the largest channel difference (0-255) of a GPU frame and of a float frame (rounded to 8 bits)
   from the 8-bit JIT frame. They show that everybody draws the same thing. The larger values at default settings come from
   different flattening; at tolerance 0.01 all of them are 5 or less.

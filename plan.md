@@ -840,6 +840,15 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * curvy (`SketchGradient::pointsImage()`, only in its old sources): each point has a radius, weight exp(-2 * (distance / radius)^2), image at most 160 pixels long.
   * Because they are ordinary patterns, they should already work on the CPU, the float backend and D3D12 (not tested), but with 8-bit colors in the image.
 
+* **Checks of `master` after B8 to B22 and 6.19 - RUN 2026-12-30 (code as of 26185e9, no code changed).** Compared with 69870f5, the code of the previous checks.
+  * **ThreadSanitizer (GCC, no JIT):** no warnings in the float and mt context tests and the units `context`, `analytic_rasterizer`, `image`, `image_scale`.
+  * **Rendering hashes (GCC):** 11600 combinations of format, operator, style and shape, without JIT and with JIT (0 and 4 threads). Float output is unchanged. Without JIT 375 and with JIT 1290 8-bit combinations differ, all in categories changed by B9, B10/B15, B14, B19, B21 and B22. The old JIT crashes in 37 of them (PIN_LIGHT on XRGB32, fixed by B9), the current one never. 0 and 4 threads give the same output. In the older hash program only gradients changed: conic with a stretching transform (B20), radial if rotated (B16), scaled (B17) or with a larger focal circle (B22); all others are identical. These programs don't check B11 to B13 and B18.
+  * **newui:** `newui_tests` (branch `macport`, 871b2c9, D3D12 OFF, scratch copy, `/permissive`): 1796 of 1796 pass in 4 of 5 runs. One run was aborted by a clipboard test because Windows refused `OpenClipboard()`, probably in use by another program (clipboard tests were unreliable before too).
+  * **19 benchmark workloads (5 default runs, 3 with tolerance 0.01, 3 with 8 threads), current / 69870f5 on average:** 8-bit JIT 1.01 / 1.01 / 0.96, no JIT 1.02 / 1.00 / 1.02, float 0.95 / 0.95 / 0.95, D3D12 1.00 / 1.02 / 1.05. Differences between the contexts are unchanged. Two results were checked again:
+    * `ui-frame-cleared` on D3D12 looked 10 to 20% slower. 20 alternating runs each: 0.60 and 0.61 ms, so it was noise.
+    * `large-paths` in float with 1 thread is 8 to 10% slower in this build, repeatably. The cause is the position of the code in the program, not a change: the same library takes 7.8 ms, or 8.6 to 8.8 ms if it's linked 48 bytes after a multiple of 64. Other small differences between builds can have the same cause.
+  * **Not run:** newui on the D3D12 context, any NVIDIA GPU since the float work started.
+
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
 * New dir `blend2d/d3d12/`:
