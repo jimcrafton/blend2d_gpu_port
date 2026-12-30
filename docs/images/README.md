@@ -1,6 +1,7 @@
 # Screenshots: 8-bit and float rendering
 
-All images were rendered on the CPU, not on D3D12. "Old" in images 1 to 5 is unmodified Blend2D v0.21.3.
+All images were rendered on the CPU, except the D3D12 column of image 8. "Old" in images 1 to 5 and 8 is unmodified Blend2D
+v0.21.3.
 
 | Image | What it shows |
 |---|---|
@@ -11,6 +12,7 @@ All images were rendered on the CPU, not on D3D12. "Old" in images 1 to 5 is unm
 | [float-vs-8bit-5-fixed-bugs.png](float-vs-8bit-5-fixed-bugs.png) | Bugs in old 8-bit, our 8-bit and float (B14, B10, B16). The last row is B17, which was fixed after this image was made. |
 | [float-vs-8bit-6-exr-graded.png](float-vs-8bit-6-exr-graded.png) | Half-float EXR export, graded afterwards, see below. |
 | [float-vs-8bit-7-exr-shadows.png](float-vs-8bit-7-exr-shadows.png) | Part of image 6 at full size: banding in the shadows at +4 stops. |
+| [float-vs-8bit-8-fixed-bugs-2.png](float-vs-8bit-8-fixed-bugs-2.png) | More bugs in old 8-bit, our 8-bit, D3D12 and float (B17 to B21). The last row is B22, which was only proposed when this image was made. |
 
 ## Half-float EXR, then graded (2026-12-29)
 

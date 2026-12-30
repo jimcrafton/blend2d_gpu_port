@@ -803,7 +803,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Not fixed:** conic gradients with a fractional repeat (such as 2.5) start at the wrong angle, see F5 (fixed in B21).
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
 
-* **Bug fix B21 - conic gradients with a fractional repeat start at the wrong angle - written and tested 2026-12-29, waiting for confirmation.**
+* **Bug fix B21 - conic gradients with a fractional repeat start at the wrong angle - DONE 2026-12-29 (confirmed by the engineer).**
   * **Bug:** found in F5. If the repeat isn't a whole number (such as 2.5), pixels between the angle 0 and the start angle got wrong colors, up to 129 to 231 levels off. All 8-bit pipelines, with and without JIT; D3D12 copied it. The float pipelines are not affected.
   * **Cause and fix:** the start angle is subtracted after the repeat is applied, so the table index is negative before the start angle. The repeat mask only wraps it properly if the gradient fits a whole number of times. The fetchers now add the whole turn (`table size * repeat`) to negative indexes first. The value is in the new field `conic.wrap`, zero for whole repeats, which replaces `conic.maxi` (always `INT32_MAX`, no effect). Changed: `pipedefs.cpp`, `pipedefs_p.h`, `jit/fetchgradientpart.cpp`, `jit/fetchgradientpart_p.h`, `reference/fetchgeneric_p.h`, `d3d12context.cpp`, `rastercommon.hlsl`. Rejected: separate pipelines for fractional repeats (two more fetch types), rotating the gradient to its start angle (more work per pixel), rounding the repeat.
   * **Visible change:** only conic gradients with a fractional repeat. Whole repeats (1, 2, 3 and 7) are identical on the CPU and D3D12 (checked in a scratch copy).
@@ -812,6 +812,9 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Origin:** upstream code, still in `dev`. The draft is report 16 in `docs/upstream-bug-reports.md`; the fix was checked on both upstream branches.
   * **Not fixed:** conic gradients with a negative repeat are wrong in all 8-bit pipelines and D3D12 (38% of pixels with -1). It's not documented whether they are allowed.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
+  * **Screenshots (user request):** `docs/images/float-vs-8bit-8-fixed-bugs-2.png` compares v0.21.3, our 8-bit, D3D12 and float for B17 to B21, and shows the bug that is proposed as B22.
+
+* **Open item - point gradients (user request 2026-12-29).** "Let's not forget point gradients". Not specified yet, the meaning has to be clarified with the user first.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.
