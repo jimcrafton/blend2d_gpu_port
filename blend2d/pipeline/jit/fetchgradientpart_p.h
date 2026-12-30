@@ -214,7 +214,7 @@ public:
     Vec q_coeff;
     Vec n_coeff;
 
-    Vec maxi;
+    Vec wrap;
     Vec rori;
   };
 

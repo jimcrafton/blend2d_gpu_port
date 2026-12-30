@@ -769,7 +769,9 @@ static BL_INLINE Signature init_conic_gradient(FetchData::Gradient& fetch_data, 
   fetch_data.conic.offset = float(off * repeated_lut_size - 0.5);
   fetch_data.conic.xx = float(inv.m00);
 
-  fetch_data.conic.maxi = INT32_MAX;
+  // Indexes of pixels before the start angle are negative. The repeat mask wraps them properly only if the gradient repeats
+  // an integral number of times, otherwise the fetcher has to add the whole turn first.
+  fetch_data.conic.wrap = Math::frac(repeat) != 0.0 ? float(repeated_lut_size) : 0.0f;
   fetch_data.conic.rori = lut_size - 1u;
 
   FetchType fetch_type =

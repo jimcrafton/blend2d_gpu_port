@@ -536,6 +536,7 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
     for (uint32_t i = 0; i < 4; i++)
       g.g[8 + i] = float(kConicQCoeff256[i] * q_scale);
     g.g[12] = float(off * repeated_lut_size - 0.5);
+    g.g[13] = Math::frac(repeat) != 0.0 ? float(repeated_lut_size) : 0.0f;
   }
 
   bl_gradient_assign_weak(&out->gradient, gradient);

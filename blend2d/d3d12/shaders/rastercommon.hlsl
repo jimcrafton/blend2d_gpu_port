@@ -260,7 +260,8 @@ uint fetch_gradient(uint2 xy)
     return gradient_color(gradient_index(cvt_trunc(v)), xy);
   }
 
-  // Conic. g0 = (tx, ty, xx, yx), g1 = (yy, n, n / 2, n / 4), g2 = atan polynomial, g3.x = angle offset.
+  // Conic. g0 = (tx, ty, xx, yx), g1 = (yy, n, n / 2, n / 4), g2 = atan polynomial, g3 = (angle offset,
+  // whole turn to add to negative indexes).
   precise float row_x = g_src.g0.x + g_src.g0.w * fy;
   precise float row_y = g_src.g0.y + g_src.g1.x * fy;
   float by = (asuint(row_y) >> 31) != 0u ? g_src.g1.y : 0.0;
@@ -280,6 +281,9 @@ uint fetch_gradient(uint2 xy)
   v = abs(v * p - s);
   v = abs(v - ((asuint(x) >> 31) != 0u ? g_src.g1.z : 0.0));
   v = abs(v - by) + g_src.g3.x;
+
+  if (cvt_round(v) < 0)
+    v = v + g_src.g3.y;
 
   return gradient_color(uint(cvt_round(v)) & g_src.rori, xy);
 }

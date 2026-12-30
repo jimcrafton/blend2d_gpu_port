@@ -1876,15 +1876,21 @@ static void test_context_radial_gradient_transform() {
 }
 
 // Compares transformed conic gradients with the exact gradient at the center of each pixel. The first and last stops have
-// the same color, so colors are continuous everywhere except the center, which is not at the center of any pixel.
-static void test_context_conic_gradient_transform_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id) {
-  static constexpr int kSize = 100;
+// the same color, so colors are continuous everywhere except the center, which is not at the center of any pixel, and the
+// start angle if the repeat is fractional. The width is odd to also fetch less pixels than the vector size.
+//
+// NOTE: The image is cleared first, so `comp_op` can be any operator that then returns the source.
+static void test_context_conic_gradient_transform_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id, BLCompOp comp_op) {
+  static constexpr int kSize = 103;
+
+  // Both sides of the start angle are accepted when the angle of the pixel is this close to it (in turns).
+  static constexpr double kAngleTolerance = 6e-5;
 
   BLMatrix2D inv;
   EXPECT_SUCCESS(BLMatrix2D::invert(inv, transform));
 
   for (double angle : { 0.0, 1.0, -2.5 }) {
-    for (double repeat : { 1.0, 2.0 }) {
+    for (double repeat : { 1.0, 2.0, 0.3, 2.5 }) {
       BLGradient gradient(BLConicGradientValues(0.0, 0.0, angle, repeat));
       EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFF000000u)));
       EXPECT_SUCCESS(gradient.add_stop(0.5, BLRgba32(0xFFFFFFFFu)));
@@ -1897,7 +1903,8 @@ static void test_context_conic_gradient_transform_with(const BLContextCreateInfo
 
       BLContext ctx;
       EXPECT_SUCCESS(ctx.begin(dst, create_info));
-      EXPECT_SUCCESS(ctx.set_comp_op(BL_COMP_OP_SRC_COPY));
+      EXPECT_SUCCESS(ctx.clear_all());
+      EXPECT_SUCCESS(ctx.set_comp_op(comp_op));
       EXPECT_SUCCESS(ctx.fill_all(gradient));
       EXPECT_SUCCESS(ctx.end());
       EXPECT_SUCCESS(dst.get_data(&data));
@@ -1907,19 +1914,26 @@ static void test_context_conic_gradient_transform_with(const BLContextCreateInfo
         const uint32_t* line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
         for (int x = 0; x < kSize; x++) {
           BLPoint p = inv.map_point(double(x) + 0.5, double(y) + 0.5);
-          double t = (Math::atan2(p.y, p.x) - angle) / Math::kPI_MUL_2;
+          double turn = (Math::atan2(p.y, p.x) - angle) / Math::kPI_MUL_2;
+          double diff = 255.0;
 
-          t = (t - Math::floor(t)) * repeat;
-          t = t - Math::floor(t);
+          for (double offset : { 0.0, -kAngleTolerance, kAngleTolerance }) {
+            double t = turn + offset;
 
-          max_diff = bl_max(max_diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * (1.0 - bl_abs(2.0 * t - 1.0))));
+            t = (t - Math::floor(t)) * repeat;
+            t = t - Math::floor(t);
+
+            diff = bl_min(diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * (1.0 - bl_abs(2.0 * t - 1.0))));
+          }
+
+          max_diff = bl_max(max_diff, diff);
         }
       }
 
       // The gradient uses a table, which has a step of 2 levels.
       EXPECT_LE(max_diff, 2.0)
-        .message("Conic gradient is wrong (flags=0x%08X, cpu_features=0x%08X, transform=%u, angle=%g, repeat=%g, max_diff=%g)",
-          create_info.flags, create_info.cpu_features, transform_id, angle, repeat, max_diff);
+        .message("Conic gradient is wrong (flags=0x%08X, cpu_features=0x%08X, comp_op=%u, transform=%u, angle=%g, repeat=%g, max_diff=%g)",
+          create_info.flags, create_info.cpu_features, uint32_t(comp_op), transform_id, angle, repeat, max_diff);
     }
   }
 }
@@ -1946,7 +1960,11 @@ static void test_context_conic_gradient_transform() {
         case 11: EXPECT_SUCCESS(m.rotate(-2.2)); EXPECT_SUCCESS(m.scale(0.3, -4.0)); break;
       }
 
-      test_context_conic_gradient_transform_with(create_info, m, transform_id);
+      test_context_conic_gradient_transform_with(create_info, m, transform_id, BL_COMP_OP_SRC_COPY);
+
+      // Pipelines that use COLOR_DODGE fetch pixels one by one, it's only implemented by JIT pipelines.
+      if (!(create_info.flags & BL_CONTEXT_CREATE_FLAG_DISABLE_JIT))
+        test_context_conic_gradient_transform_with(create_info, m, transform_id, BL_COMP_OP_COLOR_DODGE);
     }
   };
 

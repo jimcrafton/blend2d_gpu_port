@@ -1146,8 +1146,8 @@ struct alignas(16) FetchData {
       //! make it zero, which simplifies computation requirements per pixel.
       float xx;
 
-      //! Maximum index value - `lut.size - 1`.
-      uint32_t maxi;
+      //! Table size of the whole turn to add to negative indexes, zero if the gradient repeats an integral number of times.
+      float wrap;
       //! Repeat mask to apply to index.
       uint32_t rori;
     };

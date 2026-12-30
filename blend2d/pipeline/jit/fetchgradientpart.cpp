@@ -1187,7 +1187,7 @@ void FetchConicGradientPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) no
   f->q_coeff = pc->new_vec_with_width(vw, "f.q_coeff");// Reg/Mem.
   f->n_coeff = pc->new_vec_with_width(vw, "f.n_coeff");// Reg/Mem.
 
-  f->maxi = pc->new_vec_with_width(vw, "f.maxi");      // Reg/Mem.
+  f->wrap = pc->new_vec_with_width(vw, "f.wrap");      // Reg/Mem.
   f->rori = pc->new_vec_with_width(vw, "f.rori");      // Reg/Mem.
 
   // Part Initialization
@@ -1206,7 +1206,7 @@ void FetchConicGradientPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) no
   pc->v_broadcast_v128_f32(f->q_coeff, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.q_coeff)));
   pc->v_broadcast_v128_f32(f->n_coeff, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.n_div_1_2_4)));
   pc->v_broadcast_f32(f->xx, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.xx)));
-  pc->v_broadcast_u32(f->maxi, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.maxi)));
+  pc->v_broadcast_f32(f->wrap, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.wrap)));
   pc->v_broadcast_u32(f->rori, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.rori)));
 
   if (is_rect_fill()) {
@@ -1332,8 +1332,13 @@ void FetchConicGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
       pc->v_abs_f32(t1, t1);
       pc->s_add_f32(t1, t1, t4);
 
+      // Add the whole turn to negative indexes.
+      pc->v_cvt_round_f32_to_i32(t0, t1);
+      pc->v_srai_i32(t0, t0, 31);
+      pc->v_and_f32(t0, t0, f->wrap.clone_as(t0));
+      pc->s_add_f32(t1, t1, t0);
+
       pc->v_cvt_round_f32_to_i32(t1, t1);
-      pc->v_min_i32(t1, t1, f->maxi.clone_as(t1));
       pc->v_and_i32(t1, t1, f->rori.clone_as(t1));
       pc->s_extract_u16(idx, t1, 0);
 
@@ -1380,8 +1385,13 @@ void FetchConicGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
       pc->v_abs_f32(t1, t1);
       pc->v_add_f32(t1, t1, t4);
 
+      // Add the whole turn to negative indexes.
+      pc->v_cvt_round_f32_to_i32(t0, t1);
+      pc->v_srai_i32(t0, t0, 31);
+      pc->v_and_f32(t0, t0, f->wrap.clone_as(t0));
+      pc->v_add_f32(t1, t1, t0);
+
       pc->v_cvt_round_f32_to_i32(t1, t1);
-      pc->v_min_i32(t1, t1, f->maxi.clone_as(t1));
       pc->v_and_i32(t1, t1, f->rori.clone_as(t1));
 
       fetch_multiple_pixels(p, n, flags, t1, FetchUtils::IndexLayout::kUInt32Lo16, gather_mode);

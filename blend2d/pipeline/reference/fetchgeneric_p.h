@@ -1155,7 +1155,7 @@ struct FetchConicGradient : public FetchGradientBase<PixelType, kQuality> {
   float _angle_offset;
   float _xx;
 
-  int32_t _maxi;
+  float _wrap;
   int32_t _rori;
 
   float _x;
@@ -1183,7 +1183,7 @@ struct FetchConicGradient : public FetchGradientBase<PixelType, kQuality> {
     _angle_offset = conic.offset;
     _xx = conic.xx;
 
-    _maxi = int32_t(conic.maxi);
+    _wrap = conic.wrap;
     _rori = int32_t(conic.rori);
   }
 
@@ -1247,7 +1247,11 @@ struct FetchConicGradient : public FetchGradientBase<PixelType, kQuality> {
     v = bl_abs(v - Vec::and_(Vec::msb_mask(x), _n_div_2));
     v = bl_abs(v - _by) + _angle_offset;
 
-    uint32_t idx = uint32_t(bl_min<int32_t>(Math::nearby_to_int(v), _maxi)) & uint32_t(_rori);
+    // Add the whole turn to negative indexes.
+    if (Math::nearby_to_int(v) < 0)
+      v += _wrap;
+
+    uint32_t idx = uint32_t(Math::nearby_to_int(v)) & uint32_t(_rori);
     _x += 1.0f;
     return fetch_pixel(idx);
   }

@@ -1457,9 +1457,9 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
       "linear with gradient + user transform", "radial focal radius sheared",
       "gradient stroke with global alpha", "linear DITHER REFLECT", "radial DITHER", "conic DITHER",
       "SMOOTH quality", "solid + empty gradient", "radial focal near the border", "gradient SRC_COPY clipped",
-      "radial with large scale", "conic rotated, stretched and mirrored"
+      "radial with large scale", "conic rotated, stretched and mirrored", "conic with fractional repeats"
     };
-    for (uint32_t which = 0; which < 20; which++) {
+    for (uint32_t which = 0; which < 21; which++) {
       const uint32_t allowed = which == 16 ? GRADIENT_SINGULAR_PIXELS : 0u;
       EXPECT_TRUE(compare_scene_allowing(names[which], 200, 150, BL_FORMAT_PRGB32, GRADIENT_TOLERANCE, allowed, [which](BLContext& ctx) noexcept -> BLResult {
         BLResult r = BL_SUCCESS;
@@ -1585,6 +1585,17 @@ UNIT(d3d12_context, BL_TEST_GROUP_RENDERING_CONTEXT) {
           m.scale(-1.5, 1.0);
           b.set_transform(m);
           keep_first(r, ctx.fill_rect(100, 10, 90, 130, b));
+        }
+        else if (which == 20) {
+          // Colors are not continuous at the start angle.
+          static constexpr double repeats[] = { 0.3, 1.5, 3.75 };
+          static constexpr double angles[] = { 1.0, -2.5, 0.4 };
+
+          for (uint32_t i = 0; i < 3; i++) {
+            BLGradient g(BLConicGradientValues(40.3 + i * 60.0, 75.2, angles[i], repeats[i]));
+            add_stops(g);
+            keep_first(r, ctx.fill_rect(10 + i * 60.0, 10, 60, 130, g));
+          }
         }
         else {
           // The radius is less than 0.5 before the scale is applied. The first gradient is concentric.

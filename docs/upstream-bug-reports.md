@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18, B19, B20, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18 to B21, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -26,12 +26,13 @@ program is clean on our branch.
 | B18 | The unused byte of XRGB32 is used as alpha | broken | **broken** | 13 |
 | B19 | `SRC_OUT` and `XOR` ignore global alpha on A8 images | broken | **broken** | 14 |
 | B20 | Rotated and stretched conic gradients have wrong angles | broken | **broken** | 15 |
+| B21 | Conic gradients with a fractional repeat start at the wrong angle | broken | **broken** | 16 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 to 15 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 16 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
@@ -1055,5 +1056,80 @@ double matrix_angle = atan2(transform.m01 * sign, transform.m11 * sign);
 ```
 
 With this change the program prints 2 127 253 on both branches.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 16: conic gradients with a fractional repeat start at the wrong angle (B21)
+
+**Title:** Conic gradients with a fractional repeat have wrong colors before the start angle
+
+If the repeat of a conic gradient isn't a whole number, pixels between the angle of zero and the start angle of the
+gradient have wrong colors. It affects the JIT and the reference pipeline. A start angle of zero is right.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+#include <initializer_list>
+
+int main() {
+  BLImage image(64, 64, BL_FORMAT_PRGB32);
+  BLContext ctx(image);
+
+  // Goes from black to white 1.5 times, starts at the angle of 90 degrees.
+  BLGradient gradient(BLConicGradientValues(32, 32, 1.5707963267948966, 1.5));
+  gradient.add_stop(0.0, BLRgba32(0xFF000000u));
+  gradient.add_stop(1.0, BLRgba32(0xFFFFFFFFu));
+
+  ctx.fill_all(gradient);
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+
+  // These points are 45, 135, 225, and 315 degrees after the start angle.
+  for (BLPointI p : { BLPointI(12, 51), BLPointI(12, 12), BLPointI(51, 12), BLPointI(51, 51) }) {
+    printf("%u ", static_cast<const uint8_t*>(data.pixel_data)[p.y * data.stride + p.x * 4]);
+  }
+
+  // Prints 47 144 239 208.
+  printf("(expected about 48 143 239 80)\n");
+}
+```
+
+**Cause:** the fetchers calculate the table index as `angle * lut_size * repeat + offset`, which is negative for pixels
+before the start angle. Masking the index by `rori` only wraps it properly if `repeat` is a whole number.
+
+**Suggested fix:** add `lut_size * repeat` to negative indexes before masking. `conic.maxi` is always `INT32_MAX` and
+clamping by it has no effect, so it can be replaced by the value to add. In `init_conic_gradient()`:
+
+```cpp
+fetch_data.conic.wrap = Math::frac(repeat) != 0.0 ? float(repeated_lut_size) : 0.0f;
+```
+
+In the reference pipeline (`FetchConicGradient::fetch()`):
+
+```cpp
+if (Math::nearby_to_int(v) < 0)
+  v += _wrap;
+
+uint32_t idx = uint32_t(Math::nearby_to_int(v)) & uint32_t(_rori);
+```
+
+In the JIT pipeline (`FetchConicGradientPart::fetch()`, the same with `s_add_f32` for a single pixel):
+
+```cpp
+pc->v_cvt_round_f32_to_i32(t0, t1);
+pc->v_srai_i32(t0, t0, 31);
+pc->v_and_f32(t0, t0, f->wrap.clone_as(t0));
+pc->v_add_f32(t1, t1, t0);
+
+pc->v_cvt_round_f32_to_i32(t1, t1);
+pc->v_and_i32(t1, t1, f->rori.clone_as(t1));
+```
+
+With this change the program prints 47 144 239 80 on both branches. The output of gradients with a whole number of repeats
+didn't change in our tests on 0.21.x. Filling with conic gradients was up to 9% slower (AVX2, AVX-512).
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
