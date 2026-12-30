@@ -810,7 +810,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
   * **Speed (1000x1000 SRC_COPY fill, 1 thread, ms, before / after):** no JIT 5.04 / 5.46, SSE2 1.10 / 1.11, AVX2 0.57 / 0.62, AVX-512 0.53 / 0.58, also with whole repeats. The user accepted up to 9%. D3D12 speed not measured.
   * **Tests:** the conic test in the unit `context` also uses the repeats 0.3 and 2.5, an odd width, and COLOR_DODGE, which fetches single pixels (SRC_COPY never does); new scene "conic with fractional repeats" in `d3d12_context`. Planted defects are caught: without the fix in the JIT (single pixels, vectors), without JIT, in the shader and in the D3D12 setup. ASAN/UBSAN reported nothing on the unit `context` (GCC with JIT).
   * **Origin:** upstream code, still in `dev`. The draft is report 16 in `docs/upstream-bug-reports.md`; the fix was checked on both upstream branches.
-  * **Not fixed:** conic gradients with a negative repeat are wrong in all 8-bit pipelines and D3D12 (38% of pixels with -1). It's not documented whether they are allowed.
+  * **Not fixed (fixed later, B23):** conic gradients with a negative repeat are wrong in all 8-bit pipelines and D3D12 (38% of pixels with -1). It's not documented whether they are allowed.
   * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
   * **Screenshots (user request):** `docs/images/float-vs-8bit-8-fixed-bugs-2.png` compares v0.21.3, our 8-bit, D3D12 and float for B17 to B21, and shows the bug that is proposed as B22.
 
@@ -848,6 +848,16 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
     * `ui-frame-cleared` on D3D12 looked 10 to 20% slower. 20 alternating runs each: 0.60 and 0.61 ms, so it was noise.
     * `large-paths` in float with 1 thread is 8 to 10% slower in this build, repeatably. The cause is the position of the code in the program, not a change: the same library takes 7.8 ms, or 8.6 to 8.8 ms if it's linked 48 bytes after a multiple of 64. Other small differences between builds can have the same cause.
   * **Not run:** newui on the D3D12 context, any NVIDIA GPU since the float work started.
+
+* **Bug fix B23 - conic gradients with a negative repeat - WRITTEN 2026-12-30, waiting for the engineer's confirmation** (design approved: "yes, write the B23 fix, build, run the suites").
+  * **Bug:** 38 to 99% of the pixels were wrong in all 8-bit pipelines and D3D12. A negative repeat made the angle constants negative, but the fetchers use `abs()` steps that need positive ones. Float was right and defines the meaning: the stops run in the opposite direction from the start angle.
+  * **Fix:** the setup uses `bl_abs(repeat)` and the fetchers reverse the table index at the end (`conic.reverse`, `g[14]` in the shader). The repeat is now documented in `gradient.h`.
+  * **Result:** at most 2 levels from the exact gradient, like positive repeats, on all CPU levels, without JIT and on D3D12. Zero and positive repeats give identical output.
+  * **Speed:** all conic gradients are about 3% (SSE2), 1% (AVX2) and 1 to 2% (AVX-512) slower, no measurable change without JIT (accepted by the engineer). D3D12 speed not measured.
+  * **Rejected:** mirroring the geometry in the setup only (no cost, but only right for whole numbers), reversing the color table (shared cache), refusing negative repeats.
+  * **Tests:** `test_context_conic_gradient_transform()` has 4 negative repeats and colors that are not symmetric, new D3D12 scene "conic with negative repeats". 8 planted defects caught (5 CPU, 3 D3D12). ASAN/UBSAN: unit `context` clean.
+  * **Suites (Release):** MSVC flag OFF, MSVC no-JIT, GCC 15.2 no-JIT and flag ON: all pass, except the known `d3d12_raster` failure (77 of 78 units). ThreadSanitizer, newui suites, rendering hashes and the benchmark suite not run.
+  * Upstream report 18 drafted (`master` and `dev` have the bug, the fix works on both). `docs/images/float-vs-8bit-9-fixed-bugs-3.png` shows B9, B11, B12, B13, B15 and B23.
 
 ### Task 1.2 proposed design
 * `BLContextImpl`/`BLContextVirt` live in `blend2d/core/context.h` (~110 non-optional fn pointers, see null-context stubs in `core/context.cpp` and `init_virt()` at `raster/rastercontext.cpp:4506`). Context types are registered in `bl_context_rt_init` (`core/context.cpp:~1747`, calls `bl_raster_context_on_init`). Creation is `bl_context_begin` (`core/context.cpp:~316`), currently hard-wired to `bl_raster_context_init_impl`.

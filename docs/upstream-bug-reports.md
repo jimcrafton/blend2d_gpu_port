@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18 to B22, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18 to B23, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -28,16 +28,17 @@ program is clean on our branch.
 | B20 | Rotated and stretched conic gradients have wrong angles | broken | **broken** | 15 |
 | B21 | Conic gradients with a fractional repeat start at the wrong angle | broken | **broken** | 16 |
 | B22 | Radial gradients with a larger focal circle | broken | **broken** | 17 |
+| B23 | Conic gradients with a negative repeat | broken | **broken** | 18 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 to 17 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 18 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
-* Searches of the existing issues (open and closed) from 2026-12-27 to 2026-12-29 found no report of these bugs, except B11
+* Searches of the existing issues (open and closed) from 2026-12-27 to 2026-12-30 found no report of these bugs, except B11
   (issue #277). The searches can miss issues with other words: look through the titles of the newest issues before posting.
 * The suggested fixes were tested on `dev` only with the programs below, not with its test suite.
 * We also fixed issue #267 (B13, crash with nearly horizontal edges at some image widths), which `dev` already fixes. The
@@ -1203,5 +1204,75 @@ and without the JIT.
 **Also in `FetchRadialGradientPart::fetch()`:** the code that fetches 8 pixels with 128-bit vectors doesn't add
 `f->bd * x + f->b` to the second half (`vIdx1`). It's never used at the moment, because radial gradients are limited to 4
 pixels in this case.
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 18: conic gradients with a negative repeat (B23)
+
+**Title:** Conic gradients are wrong if the repeat is negative
+
+If the repeat of a conic gradient is negative, a large part of the circle has wrong colors (38% of the pixels with -1, almost
+all of them with some fractional values). It affects the JIT and the reference pipeline. The documentation doesn't say
+whether a negative repeat is allowed. We expected the stops to run in the opposite direction from the start angle.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(100, 100, BL_FORMAT_PRGB32);
+  BLContext ctx(image);
+
+  // Goes from white to black in the opposite direction than with a repeat of 1.
+  BLGradient gradient(BLConicGradientValues(50.0, 50.0, 0.0, -1.0));
+  gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu));
+  gradient.add_stop(1.0, BLRgba32(0xFF000000u));
+
+  ctx.fill_all(gradient);
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+
+  // Pixels at about 45, 135, 225, and 315 degrees.
+  static const int points[4][2] = { { 80, 80 }, { 19, 80 }, { 19, 19 }, { 80, 19 } };
+  for (const int* p : points) {
+    printf("%u ", static_cast<const uint8_t*>(data.pixel_data)[p[1] * data.stride + p[0] * 4]);
+  }
+
+  // Prints 223 95 95 223.
+  printf("(expected about 32 96 159 223)\n");
+}
+```
+
+**Cause:** `init_conic_gradient()` multiplies all angle constants (`q_coeff`, `n_div_1_2_4`, `offset`) by the repeat, so they
+are negative. The fetchers move the angle to the right quadrant by subtracting these constants and using `abs()`, which only
+works if they are positive.
+
+**Suggested fix:** use the absolute value of the repeat in `init_conic_gradient()`, and store a mask that reverses the index:
+
+```cpp
+double repeated_lut_size = lut_size_d * bl_abs(repeat);
+...
+fetch_data.conic.reverse = repeat < 0.0 ? 0xFFFFFFFFu : 0u;
+```
+
+In the reference pipeline (`FetchConicGradient::fetch()`):
+
+```cpp
+uint32_t idx = (uint32_t(bl_min<int32_t>(Math::nearby_to_int(v), _maxi)) ^ _reverse) & uint32_t(_rori);
+```
+
+In the JIT pipeline (`FetchConicGradientPart::fetch()`), before both places that apply `f->rori`:
+
+```cpp
+pc->v_xor_i32(t1, t1, f->reverse.clone_as(t1));
+```
+
+With this change the program prints 32 95 160 223 on both branches. The output of gradients with a positive repeat didn't
+change in our tests on 0.21.x. Filling with conic gradients was 1 to 3% slower with the JIT. If negative repeats are not
+meant to be supported, a note in the documentation would be enough.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.

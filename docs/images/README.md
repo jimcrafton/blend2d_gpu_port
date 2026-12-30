@@ -13,7 +13,7 @@ unmodified Blend2D v0.21.3.
 | [float-vs-8bit-6-exr-graded.png](float-vs-8bit-6-exr-graded.png) | Half-float EXR export, graded afterwards, see below. |
 | [float-vs-8bit-7-exr-shadows.png](float-vs-8bit-7-exr-shadows.png) | Part of image 6 at full size: banding in the shadows at +4 stops. |
 | [float-vs-8bit-8-fixed-bugs-2.png](float-vs-8bit-8-fixed-bugs-2.png) | More bugs in old 8-bit, our 8-bit, D3D12 and float (B17 to B22). A8 targets on D3D12 are Task 6.19. |
-| [float-vs-8bit-9-fixed-bugs-3.png](float-vs-8bit-9-fixed-bugs-3.png) | The fixes that images 5 and 8 don't show (B9, B11, B12, B13, B15). "Program crashes" was checked with v0.21.3. The last row is B23, which was only proposed when this image was made. |
+| [float-vs-8bit-9-fixed-bugs-3.png](float-vs-8bit-9-fixed-bugs-3.png) | The fixes that images 5 and 8 don't show (B9, B11, B12, B13, B15, B23). The MINUS row also shows B10. "Program crashes" was checked with v0.21.3. |
 
 ## Half-float EXR, then graded (2026-12-29)
 
