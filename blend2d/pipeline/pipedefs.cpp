@@ -761,8 +761,9 @@ static BL_INLINE Signature init_conic_gradient(FetchData::Gradient& fetch_data, 
   fetch_data.conic.yx = inv.m10;
   fetch_data.conic.yy = inv.m11;
 
+  // Fetchers only work with a positive repeat. If it's negative the index is reversed after it has been calculated.
   double lutSizeD = double(int(lut_size));
-  double repeated_lut_size = lutSizeD * repeat;
+  double repeated_lut_size = lutSizeD * bl_abs(repeat);
   double qScale = repeated_lut_size / 256.0;
 
   fetch_data.conic.q_coeff[0] = float(conic_gradient_q_coeff_256[0] * qScale);
@@ -780,6 +781,7 @@ static BL_INLINE Signature init_conic_gradient(FetchData::Gradient& fetch_data, 
   // an integral number of times, otherwise the fetcher has to add the whole turn first.
   fetch_data.conic.wrap = Math::frac(repeat) != 0.0 ? float(repeated_lut_size) : 0.0f;
   fetch_data.conic.rori = lut_size - 1u;
+  fetch_data.conic.reverse = repeat < 0.0 ? 0xFFFFFFFFu : 0u;
 
   FetchType fetch_type =
     quality < BL_GRADIENT_QUALITY_DITHER

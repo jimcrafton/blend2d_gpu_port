@@ -48,7 +48,7 @@ BL_DEFINE_ENUM(BLGradientValue) {
   BL_GRADIENT_VALUE_RADIAL_R1 = 5,
   //! Conic gradient angle.
   BL_GRADIENT_VALUE_CONIC_ANGLE = 2,
-  //! Conic gradient angle.
+  //! Conic gradient repeat - how many times the stops repeat in a full turn, a negative value reverses their direction.
   BL_GRADIENT_VALUE_CONIC_REPEAT = 3,
 
   //! Maximum value of `BLGradientValue`.

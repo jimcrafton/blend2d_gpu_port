@@ -1153,6 +1153,8 @@ struct alignas(16) FetchData {
       float wrap;
       //! Repeat mask to apply to index.
       uint32_t rori;
+      //! Value to XOR with index before the repeat mask is applied - all ones if the repeat is negative, zero otherwise.
+      uint32_t reverse;
     };
 
     //! Gradient data used by floating point targets, see \ref FetchUtils::init_gradient_f32().

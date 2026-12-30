@@ -217,6 +217,7 @@ public:
 
     Vec wrap;
     Vec rori;
+    Vec reverse;
   };
 
   Wrap<ConicRegs> f;

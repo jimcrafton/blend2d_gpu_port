@@ -522,7 +522,7 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
     if (BLMatrix2D::invert(inv, updated_transform) != BL_SUCCESS)
       return BL_SUCCESS;
 
-    double repeated_lut_size = double(int(lut_size)) * repeat;
+    double repeated_lut_size = double(int(lut_size)) * bl_abs(repeat);
     double q_scale = repeated_lut_size / 256.0;
 
     g.extend = 1u;             // Not used by the conic fetcher, its index is always masked.
@@ -541,6 +541,7 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
       g.g[8 + i] = float(kConicQCoeff256[i] * q_scale);
     g.g[12] = float(off * repeated_lut_size - 0.5);
     g.g[13] = Math::frac(repeat) != 0.0 ? float(repeated_lut_size) : 0.0f;
+    g.g[14] = repeat < 0.0 ? 1.0f : 0.0f; // The index is reversed if the repeat is negative, like on the CPU.
   }
 
   bl_gradient_assign_weak(&out->gradient, gradient);

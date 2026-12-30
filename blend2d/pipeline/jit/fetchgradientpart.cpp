@@ -1194,6 +1194,7 @@ void FetchConicGradientPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) no
 
   f->wrap = pc->new_vec_with_width(vw, "f.wrap");      // Reg/Mem.
   f->rori = pc->new_vec_with_width(vw, "f.rori");      // Reg/Mem.
+  f->reverse = pc->new_vec_with_width(vw, "f.reverse");// Reg/Mem.
 
   // Part Initialization
   // -------------------
@@ -1213,6 +1214,7 @@ void FetchConicGradientPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) no
   pc->v_broadcast_f32(f->xx, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.xx)));
   pc->v_broadcast_f32(f->wrap, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.wrap)));
   pc->v_broadcast_u32(f->rori, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.rori)));
+  pc->v_broadcast_u32(f->reverse, mem_ptr(fn.fetch_data(), REL_GRADIENT(conic.reverse)));
 
   if (is_rect_fill()) {
     f->vx_start = pc->new_similar_reg(f->vx, "f.vx_start");
@@ -1344,6 +1346,7 @@ void FetchConicGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
       pc->s_add_f32(t1, t1, t0);
 
       pc->v_cvt_round_f32_to_i32(t1, t1);
+      pc->v_xor_i32(t1, t1, f->reverse.clone_as(t1));
       pc->v_and_i32(t1, t1, f->rori.clone_as(t1));
       pc->s_extract_u16(idx, t1, 0);
 
@@ -1397,6 +1400,7 @@ void FetchConicGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pix
       pc->v_add_f32(t1, t1, t0);
 
       pc->v_cvt_round_f32_to_i32(t1, t1);
+      pc->v_xor_i32(t1, t1, f->reverse.clone_as(t1));
       pc->v_and_i32(t1, t1, f->rori.clone_as(t1));
 
       fetch_multiple_pixels(p, n, flags, t1, FetchUtils::IndexLayout::kUInt32Lo16, gather_mode);

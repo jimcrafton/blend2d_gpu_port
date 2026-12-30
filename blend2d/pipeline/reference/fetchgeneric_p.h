@@ -1159,6 +1159,7 @@ struct FetchConicGradient : public FetchGradientBase<PixelType, kQuality> {
 
   float _wrap;
   int32_t _rori;
+  uint32_t _reverse;
 
   float _x;
   float _tx;
@@ -1187,6 +1188,7 @@ struct FetchConicGradient : public FetchGradientBase<PixelType, kQuality> {
 
     _wrap = conic.wrap;
     _rori = int32_t(conic.rori);
+    _reverse = conic.reverse;
   }
 
   BL_INLINE void rect_init_fetch(ContextData* ctx_data, const void* fetch_data, uint32_t x_pos, uint32_t y_pos, uint32_t width) noexcept {
@@ -1253,7 +1255,7 @@ struct FetchConicGradient : public FetchGradientBase<PixelType, kQuality> {
     if (Math::nearby_to_int(v) < 0)
       v += _wrap;
 
-    uint32_t idx = uint32_t(Math::nearby_to_int(v)) & uint32_t(_rori);
+    uint32_t idx = (uint32_t(Math::nearby_to_int(v)) ^ _reverse) & uint32_t(_rori);
     _x += 1.0f;
     return fetch_pixel(idx);
   }

@@ -2001,10 +2001,11 @@ static void test_context_conic_gradient_transform_with(const BLContextCreateInfo
   EXPECT_SUCCESS(BLMatrix2D::invert(inv, transform));
 
   for (double angle : { 0.0, 1.0, -2.5 }) {
-    for (double repeat : { 1.0, 2.0, 0.3, 2.5 }) {
+    for (double repeat : { 1.0, 2.0, 0.3, 2.5, -1.0, -2.0, -0.3, -2.5 }) {
+      // The colors are not symmetric, otherwise some negative repeats would be the same as positive ones.
       BLGradient gradient(BLConicGradientValues(0.0, 0.0, angle, repeat));
       EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFF000000u)));
-      EXPECT_SUCCESS(gradient.add_stop(0.5, BLRgba32(0xFFFFFFFFu)));
+      EXPECT_SUCCESS(gradient.add_stop(0.75, BLRgba32(0xFFFFFFFFu)));
       EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFF000000u)));
       EXPECT_SUCCESS(gradient.set_transform(transform));
 
@@ -2034,7 +2035,7 @@ static void test_context_conic_gradient_transform_with(const BLContextCreateInfo
             t = (t - Math::floor(t)) * repeat;
             t = t - Math::floor(t);
 
-            diff = bl_min(diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * (1.0 - bl_abs(2.0 * t - 1.0))));
+            diff = bl_min(diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * bl_min(t / 0.75, (1.0 - t) / 0.25)));
           }
 
           max_diff = bl_max(max_diff, diff);

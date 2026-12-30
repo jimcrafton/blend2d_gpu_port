@@ -261,7 +261,7 @@ uint fetch_gradient(uint2 xy)
   }
 
   // Conic. g0 = (tx, ty, xx, yx), g1 = (yy, n, n / 2, n / 4), g2 = atan polynomial, g3 = (angle offset,
-  // whole turn to add to negative indexes).
+  // whole turn to add to negative indexes, not zero to reverse the index).
   precise float row_x = g_src.g0.x + g_src.g0.w * fy;
   precise float row_y = g_src.g0.y + g_src.g1.x * fy;
   float by = (asuint(row_y) >> 31) != 0u ? g_src.g1.y : 0.0;
@@ -285,7 +285,11 @@ uint fetch_gradient(uint2 xy)
   if (cvt_round(v) < 0)
     v = v + g_src.g3.y;
 
-  return gradient_color(uint(cvt_round(v)) & g_src.rori, xy);
+  uint idx = uint(cvt_round(v));
+  if (g_src.g3.z != 0.0)
+    idx = ~idx;
+
+  return gradient_color(idx & g_src.rori, xy);
 }
 
 // Premultiplied 0xAARRGGBB source pixel of the device pixel `xy`.
