@@ -249,14 +249,14 @@ uint fetch_gradient(uint2 xy)
   float fy = float(xy.y);
 
   if (g_src.kind == 3u) {
-    // g0 = (tx, ty, xx, xy), g1 = (yx, yy, dpx, dpy), g2 = (dr * fr, 4a, fr^2, scale / 2a). t is the inverse
-    // transformed pixel center relative to the focal point, B = 2 (dr fr + t.dp), D = B^2 + 4a (t.t - fr^2) and the
-    // table position is (sqrt(|D|) |1/2a| - B / 2a) * scale.
+    // g0 = (tx, ty, xx, xy), g1 = (yx, yy, dpx, dpy), g2 = (dr * fr, 4a, fr^2, scale / 2a), g3 = (sign |scale / 2a|).
+    // t is the inverse transformed pixel center relative to the focal point, B = 2 (dr fr + t.dp),
+    // D = B^2 + 4a (t.t - fr^2) and the table position is (sign sqrt(|D|) |1/2a| - B / 2a) * scale.
     precise float tx = g_src.g0.x + fx * g_src.g0.z + fy * g_src.g1.x;
     precise float ty = g_src.g0.y + fx * g_src.g0.w + fy * g_src.g1.y;
     precise float b = 2.0 * (g_src.g2.x + tx * g_src.g1.z + ty * g_src.g1.w);
     precise float d = b * b + g_src.g2.y * (tx * tx + ty * ty - g_src.g2.z);
-    precise float v = sqrt(abs(d)) * abs(g_src.g2.w) - b * g_src.g2.w;
+    precise float v = sqrt(abs(d)) * g_src.g3.x - b * g_src.g2.w;
     return gradient_color(gradient_index(cvt_trunc(v)), xy);
   }
 

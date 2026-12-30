@@ -1875,6 +1875,117 @@ static void test_context_radial_gradient_transform() {
 #endif // !BL_BUILD_NO_JIT
 }
 
+// Compares radial gradients having a focal circle that is greater than the outer circle with the exact gradient at the
+// center of each pixel. The width is odd to also fetch less pixels than the vector size.
+//
+// NOTE: The image is cleared first, so `comp_op` can be any operator that then returns the source.
+static void test_context_radial_gradient_focal_circle_with(const BLContextCreateInfo& create_info, const BLMatrix2D& transform, uint32_t transform_id, BLCompOp comp_op) {
+  static constexpr int kSize = 103;
+
+  // The last focal circle touches the outer circle.
+  struct Circles { double r0, r1; BLPoint focal; bool touching; };
+  static constexpr Circles circles[] = {
+    { 12.0, 40.0, BLPoint( 0.0,   0.0), false },
+    {  0.0, 40.0, BLPoint( 0.0,   0.0), false },
+    { 12.0, 40.0, BLPoint(12.0,  -9.0), false },
+    {  0.0, 45.0, BLPoint(-9.0,  12.0), false },
+    { 10.0, 40.0, BLPoint(24.0,  18.0), true  }
+  };
+
+  BLMatrix2D inv;
+  EXPECT_SUCCESS(BLMatrix2D::invert(inv, transform));
+
+  for (BLExtendMode extend_mode : { BL_EXTEND_MODE_PAD, BL_EXTEND_MODE_REFLECT }) {
+    for (const Circles& c : circles) {
+      BLPoint focal = c.focal;
+      BLGradient gradient(BLRadialGradientValues(0.0, 0.0, focal.x, focal.y, c.r0, c.r1), extend_mode);
+
+      double dr = c.r0 - c.r1;
+      if (c.touching) {
+        // The focal circle is moved by a half of a device pixel in this case, which is only the same distance if the
+        // gradient is not scaled. The gradient is too steep near the touching point if it's not clamped.
+        if (transform_id >= 2 || extend_mode != BL_EXTEND_MODE_PAD)
+          continue;
+        focal = focal * ((-dr - 0.5) / -dr);
+      }
+
+      EXPECT_SUCCESS(gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu)));
+      EXPECT_SUCCESS(gradient.add_stop(1.0, BLRgba32(0xFF000000u)));
+      EXPECT_SUCCESS(gradient.set_transform(transform));
+
+      BLImage dst;
+      BLImageData data;
+      EXPECT_SUCCESS(dst.create(kSize, kSize, BL_FORMAT_PRGB32));
+
+      BLContext ctx;
+      EXPECT_SUCCESS(ctx.begin(dst, create_info));
+      EXPECT_SUCCESS(ctx.clear_all());
+      EXPECT_SUCCESS(ctx.set_comp_op(comp_op));
+      EXPECT_SUCCESS(ctx.fill_all(gradient));
+      EXPECT_SUCCESS(ctx.end());
+      EXPECT_SUCCESS(dst.get_data(&data));
+
+      double a = dr * dr - focal.x * focal.x - focal.y * focal.y;
+      double max_diff = 0.0;
+
+      for (int y = 0; y < kSize; y++) {
+        const uint32_t* line = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data.pixel_data) + intptr_t(y) * data.stride);
+        for (int x = 0; x < kSize; x++) {
+          BLPoint q = inv.map_point(double(x) + 0.5, double(y) + 0.5) - focal;
+
+          // The other solution always has a negative radius.
+          double b = c.r1 * dr - (q.x * focal.x + q.y * focal.y);
+          double t = (-b - Math::sqrt(b * b + a * (q.x * q.x + q.y * q.y - c.r1 * c.r1))) / a;
+
+          if (extend_mode == BL_EXTEND_MODE_PAD)
+            t = bl_clamp(t, 0.0, 1.0);
+          else
+            t = 1.0 - bl_abs(t - 2.0 * Math::floor(t * 0.5) - 1.0);
+
+          max_diff = bl_max(max_diff, bl_abs(double(line[x] & 0xFFu) - 255.0 * (1.0 - t)));
+        }
+      }
+
+      // The gradient uses a table, and negative positions are rounded towards zero.
+      EXPECT_LE(max_diff, 3.0)
+        .message("Radial gradient with a greater focal circle is wrong (flags=0x%08X, cpu_features=0x%08X, comp_op=%u, transform=%u, extend_mode=%u, r0=%g, r1=%g, focal=[%g, %g], max_diff=%g)",
+          create_info.flags, create_info.cpu_features, uint32_t(comp_op), transform_id, uint32_t(extend_mode), c.r0, c.r1, c.focal.x, c.focal.y, max_diff);
+    }
+  }
+}
+
+static void test_context_radial_gradient_focal_circle() {
+  INFO("Testing radial gradients having a greater focal circle");
+
+  auto run = [](const BLContextCreateInfo& create_info) {
+    for (uint32_t transform_id = 0; transform_id < 5; transform_id++) {
+      BLMatrix2D m = BLMatrix2D::make_translation(50.3, 49.6);
+
+      switch (transform_id) {
+        case 0: break;
+        case 1: EXPECT_SUCCESS(m.rotate(0.5)); break;
+        case 2: EXPECT_SUCCESS(m.rotate(0.5)); EXPECT_SUCCESS(m.scale(1.5, 0.7)); break;
+        case 3: EXPECT_SUCCESS(m.scale(-1.0, 1.0)); break;
+        case 4: EXPECT_SUCCESS(m.skew(0.5, 0.0)); break;
+      }
+
+      test_context_radial_gradient_focal_circle_with(create_info, m, transform_id, BL_COMP_OP_SRC_COPY);
+
+      // Pipelines that use COLOR_DODGE fetch pixels one by one, it's only implemented by JIT pipelines.
+      if (!(create_info.flags & BL_CONTEXT_CREATE_FLAG_DISABLE_JIT))
+        test_context_radial_gradient_focal_circle_with(create_info, m, transform_id, BL_COMP_OP_COLOR_DODGE);
+    }
+  };
+
+  BLContextCreateInfo no_jit_info {};
+  no_jit_info.flags = BL_CONTEXT_CREATE_FLAG_DISABLE_JIT;
+  run(no_jit_info);
+
+#if !defined(BL_BUILD_NO_JIT)
+  for_each_jit_cpu_level(run);
+#endif // !BL_BUILD_NO_JIT
+}
+
 // Compares transformed conic gradients with the exact gradient at the center of each pixel. The first and last stops have
 // the same color, so colors are continuous everywhere except the center, which is not at the center of any pixel, and the
 // start angle if the repeat is fractional. The width is odd to also fetch less pixels than the vector size.
@@ -2167,6 +2278,7 @@ UNIT(context, BL_TEST_GROUP_RENDERING_CONTEXT) {
   test_context_prgb128f_refused();
   test_context_blit_fractional_clip();
   test_context_radial_gradient_transform();
+  test_context_radial_gradient_focal_circle();
   test_context_conic_gradient_transform();
   test_context_xrgb32_unused_byte();
 #if !defined(BL_BUILD_NO_JIT)

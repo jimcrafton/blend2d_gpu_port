@@ -605,7 +605,10 @@ static BL_INLINE Signature init_radial_gradient(FetchData::Gradient& fetch_data,
   // coordinate system of the gradient, otherwise the result would depend on
   // the scale. The limit is zero if the circles are concentric, because then
   // there is no direction in which the focal point could be shifted.
-  double dist_from_border = bl_abs(dx_plus_dy - dr);
+  //
+  // The focal circle can be greater than the outer circle (`dr` is negative).
+  double abs_dr = bl_abs(dr);
+  double dist_from_border = bl_abs(dx_plus_dy - abs_dr);
   double dist_limit = 0.0;
 
   BLPoint device_dp = transform.map_vector(dp);
@@ -615,8 +618,8 @@ static BL_INLINE Signature init_radial_gradient(FetchData::Gradient& fetch_data,
     dist_limit = 0.5 * dx_plus_dy / device_dist;
 
   if (dist_from_border < dist_limit) {
-    BLPoint dp0 = (dp * (dr - dist_limit)) / dx_plus_dy;
-    BLPoint dp1 = (dp * (dr + dist_limit)) / dx_plus_dy;
+    BLPoint dp0 = (dp * (abs_dr - dist_limit)) / dx_plus_dy;
+    BLPoint dp1 = (dp * (abs_dr + dist_limit)) / dx_plus_dy;
 
     double dp0_dist = bl_abs(Math::square(dp0.x) + Math::square(dp0.y) - sq_dx_plus_dy);
     double dp1_dist = bl_abs(Math::square(dp1.x) + Math::square(dp1.y) - sq_dx_plus_dy);
@@ -673,6 +676,10 @@ static BL_INLINE Signature init_radial_gradient(FetchData::Gradient& fetch_data,
   fetch_data.radial.ddy = ddy;
   fetch_data.radial.f32_bd = float(-bx * inv2a);
   fetch_data.radial.f32_ddd = float(ddd_half_inv);
+
+  // Two circles cross each point and the one that has a greater position is used. If the outer circle is inside of the
+  // focal circle, that one always has a negative radius, so the other one must be used.
+  fetch_data.radial.f32_sign = a > 0.0 && dr < 0.0 ? -1.0f : 1.0f;
 
   FetchType fetch_type_base =
     quality < BL_GRADIENT_QUALITY_DITHER

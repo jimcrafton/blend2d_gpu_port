@@ -1040,6 +1040,7 @@ struct FetchRadialGradient : public FetchGradientBase<PixelType, kQuality> {
 
   float _bd;
   float _ddd;
+  float _sign;
 
   uint32_t _maxi;
   uint32_t _rori;
@@ -1065,6 +1066,7 @@ struct FetchRadialGradient : public FetchGradientBase<PixelType, kQuality> {
 
     _bd = radial.f32_bd;
     _ddd = radial.f32_ddd;
+    _sign = radial.f32_sign;
 
     _maxi = radial.maxi;
     _rori = radial.rori;
@@ -1117,7 +1119,7 @@ struct FetchRadialGradient : public FetchGradientBase<PixelType, kQuality> {
     float sq_x = Math::square(_x);
 
     float a = Math::sqrt(bl_abs(Math::madd(sq_x, _ddd, Math::madd(_x, _dd, _d))));
-    float v = Math::madd(_x, _bd, _b) + a;
+    float v = Math::madd(a, _sign, Math::madd(_x, _bd, _b));
 
     uint32_t idx = uint32_t(Math::trunc_to_int(v));
 

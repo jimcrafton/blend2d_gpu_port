@@ -755,6 +755,7 @@ void FetchRadialGradientPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) n
 
   f->bd = pc->new_vec_with_width(vw, "f.bd");              // Reg/Mem.
   f->ddd = pc->new_vec_with_width(vw, "f.ddd");            // Reg/Mem.
+  f->sign = pc->new_vec_with_width(vw, "f.sign");          // Reg/Mem.
 
   f->vmaxi = pc->new_vec_with_width(vw, "f.vmaxi");        // Reg/Mem.
 
@@ -776,6 +777,7 @@ void FetchRadialGradientPart::_init_part(const PipeFunction& fn, Gp& x, Gp& y) n
   pc->v_loadu128_f64(f->ddy_by, mem_ptr(fn.fetch_data(), REL_GRADIENT(radial.by)));
   pc->v_broadcast_f32(f->bd, mem_ptr(fn.fetch_data(), REL_GRADIENT(radial.f32_bd)));
   pc->v_broadcast_f32(f->ddd, mem_ptr(fn.fetch_data(), REL_GRADIENT(radial.f32_ddd)));
+  pc->v_broadcast_f32(f->sign, mem_ptr(fn.fetch_data(), REL_GRADIENT(radial.f32_sign)));
 
   pc->s_cvt_int_to_f64(f->vy, y);
   pc->v_broadcast_f64(f->vy, f->vy);
@@ -912,7 +914,7 @@ void FetchRadialGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pi
       pc->s_madd_f32(v_idx, f->bd, f->vx, f->b);
       pc->v_add_f32(f->vx, f->vx, pc->simd_const(&ct.f32_1, Bcst::k32, f->vx));
 
-      pc->v_add_f32(v_idx, v_idx, v0);
+      pc->s_madd_f32(v_idx, v0, f->sign.v128(), v_idx);
 
       pc->v_cvt_trunc_f32_to_i32(v_idx, v_idx);
 
@@ -936,7 +938,7 @@ void FetchRadialGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pi
         pc->v_add_f32(f->vx, f->vx, pc->simd_const(&ct.f32_4, Bcst::k32, f->vx));
       }
 
-      pc->v_add_f32(v_idx, v_idx, v0.v128());
+      pc->v_madd_f32(v_idx, v0.v128(), f->sign.v128(), v_idx);
       pc->v_cvt_trunc_f32_to_i32(v_idx, v_idx);
 
       FetchUtils::IndexLayout index_layout = apply_extend(v_idx, v_idx, v0.v128());
@@ -987,7 +989,7 @@ void FetchRadialGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pi
           pc->v_add_f32(f->vx, f->vx, pc->simd_const(&ct.f32_8, Bcst::k32, f->vx));
         }
 
-        pc->v_add_f32(v_idx, v_idx, v0);
+        pc->v_madd_f32(v_idx, v0, f->sign, v_idx);
         pc->v_cvt_trunc_f32_to_i32(v_idx, v_idx);
 
         FetchUtils::IndexLayout index_layout = apply_extend(v_idx, v_idx, v0);
@@ -1035,10 +1037,12 @@ void FetchRadialGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pi
         Vec v_tmp = pc->new_vec128("v0");
         Vec vIdx0 = pc->new_vec128("vIdx0");
         Vec vIdx1 = pc->new_vec128("vIdx1");
+        Vec v_b1 = pc->new_vec128("v_b1");
 
         pc->v_add_f32(v_tmp, f->vx, pc->simd_const(&ct.f32_4, Bcst::k32, f->vx));
         pc->v_madd_f32(vIdx1, f->dd, v_tmp, f->d);
         pc->v_madd_f32(vIdx0, f->bd.v128(), f->vx.v128(), f->b.v128());
+        pc->v_madd_f32(v_b1, f->bd.v128(), v_tmp, f->b.v128());
 
         if (predicate.is_empty()) {
           pc->v_add_f32(f->vx, v_tmp, pc->simd_const(&ct.f32_4, Bcst::k32, f->vx));
@@ -1049,7 +1053,8 @@ void FetchRadialGradientPart::fetch(Pixel& p, PixelCount n, PixelFlags flags, Pi
         pc->v_abs_f32(vIdx1, vIdx1);
         pc->v_sqrt_f32(vIdx1, vIdx1);
 
-        pc->v_add_f32(vIdx0, vIdx0, v0.v128());
+        pc->v_madd_f32(vIdx0, v0.v128(), f->sign.v128(), vIdx0);
+        pc->v_madd_f32(vIdx1, vIdx1, f->sign.v128(), v_b1);
         pc->v_cvt_trunc_f32_to_i32(vIdx0, vIdx0);
         pc->v_cvt_trunc_f32_to_i32(vIdx1, vIdx1);
 

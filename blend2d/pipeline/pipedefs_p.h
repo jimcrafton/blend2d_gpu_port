@@ -1124,6 +1124,9 @@ struct alignas(16) FetchData {
       uint32_t maxi;
       //! Repeat/Reflect mask to apply to index (either `reflected_size - 1` or `zero`).
       uint32_t rori;
+
+      //! Sign of the square root - 1 to use the greater solution, -1 to use the smaller one.
+      float f32_sign;
     };
 
     //! Conic gradient data.

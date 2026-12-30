@@ -455,7 +455,8 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
 
     // The CPU moves a focal point that is very close to the border slightly away from it (numerical stability). The
     // limit is a half of a device pixel, converted to the coordinate system of the gradient.
-    double dist_from_border = bl_abs(dx_plus_dy - dr);
+    double abs_dr = bl_abs(dr);
+    double dist_from_border = bl_abs(dx_plus_dy - abs_dr);
     double dist_limit = 0.0;
 
     BLPoint device_dp = transform.map_vector(dp);
@@ -465,8 +466,8 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
       dist_limit = 0.5 * dx_plus_dy / device_dist;
 
     if (dist_from_border < dist_limit) {
-      BLPoint dp0 = (dp * (dr - dist_limit)) / dx_plus_dy;
-      BLPoint dp1 = (dp * (dr + dist_limit)) / dx_plus_dy;
+      BLPoint dp0 = (dp * (abs_dr - dist_limit)) / dx_plus_dy;
+      BLPoint dp1 = (dp * (abs_dr + dist_limit)) / dx_plus_dy;
 
       double dp0_dist = bl_abs(Math::square(dp0.x) + Math::square(dp0.y) - sq_dx_plus_dy);
       double dp1_dist = bl_abs(Math::square(dp1.x) + Math::square(dp1.y) - sq_dx_plus_dy);
@@ -494,6 +495,9 @@ static BLResult make_gradient_source(const BLD3D12ContextImpl* ci, Source* out, 
     g.g[9] = float(a * 4.0);
     g.g[10] = float(Math::square(fr));
     g.g[11] = float(inv2a);
+
+    // The smaller solution is used if the outer circle is inside of the focal circle, like on the CPU.
+    g.g[12] = float(a > 0.0 && dr < 0.0 ? -bl_abs(inv2a) : bl_abs(inv2a));
   }
   else {
     const BLConicGradientValues& values = impl->conic;

@@ -2,7 +2,7 @@
 
 Status: **drafts, nothing has been sent.** Written 2026-12-27 for https://github.com/blend2d/blend2d/issues.
 
-These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18 to B21, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
+These are bugs in upstream Blend2D that we fixed: B1 to B12, B15, B16, B18 to B22, and two `fill_mask()` bugs that were fixed earlier (`6b4f04a`
 and task F3). Each one was reproduced with a small program on unmodified upstream code, and the same
 program is clean on our branch.
 
@@ -27,12 +27,13 @@ program is clean on our branch.
 | B19 | `SRC_OUT` and `XOR` ignore global alpha on A8 images | broken | **broken** | 14 |
 | B20 | Rotated and stretched conic gradients have wrong angles | broken | **broken** | 15 |
 | B21 | Conic gradients with a fractional repeat start at the wrong angle | broken | **broken** | 16 |
+| B22 | Radial gradients with a larger focal circle | broken | **broken** | 17 |
 | - | `fill_mask()` ignores global alpha with threads | broken | **broken** | 5 |
 | - | `fill_mask()` leaks the mask with threads | broken | fixed | 4 (optional) |
 
 **Before posting**
 
-* Reports 1, 2, 3, 5, 6, 7 and 9 to 16 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
+* Reports 1, 2, 3, 5, 6, 7 and 9 to 17 matter most, as upstream's next version still has these bugs. Report 4 is only useful if
   there will be another 0.21.x release.
 * Report 8 is about the cause of report 7 in asmjit: post it at https://github.com/asmjit/asmjit/issues.
 * `dev` changes often: check that the bugs are still there.
@@ -1131,5 +1132,76 @@ pc->v_and_i32(t1, t1, f->rori.clone_as(t1));
 
 With this change the program prints 47 144 239 80 on both branches. The output of gradients with a whole number of repeats
 didn't change in our tests on 0.21.x. Filling with conic gradients was up to 9% slower (AVX2, AVX-512).
+
+Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.
+
+---
+
+## Report 17: radial gradients with a larger focal circle (B22)
+
+**Title:** Radial gradients are wrong if the focal radius is greater than the outer radius
+
+If the outer circle of a radial gradient is inside of its focal circle, most pixels have a wrong color, often all of them
+the same one. It affects the JIT and the reference pipeline.
+
+```cpp
+#include <blend2d/blend2d.h>
+#include <stdio.h>
+
+int main() {
+  BLImage image(100, 1, BL_FORMAT_PRGB32);
+  BLContext ctx(image);
+
+  // Goes from white at the radius of 50 to black at the radius of 10.
+  BLGradient gradient(BLRadialGradientValues(0.0, 0.5, 0.0, 0.5, 10.0, 50.0));
+  gradient.add_stop(0.0, BLRgba32(0xFFFFFFFFu));
+  gradient.add_stop(1.0, BLRgba32(0xFF000000u));
+
+  ctx.fill_all(gradient);
+  ctx.end();
+
+  BLImageData data;
+  image.get_data(&data);
+
+  for (int x = 5; x < 60; x += 10) {
+    printf("%u ", static_cast<const uint8_t*>(data.pixel_data)[x * 4]);
+  }
+
+  // Prints 0 0 0 0 0 0.
+  printf("(expected about 0 35 99 163 226 255)\n");
+}
+```
+
+**Cause:** two circles of the gradient cross each point, and the fetchers always use the one that has the greater position
+(`-b / 2a + sqrt(d) * |1 / 2a|`). If the outer circle is inside of the focal circle, that one has a negative radius, so the
+other one must be used. `init_radial_gradient()` also doesn't handle circles that touch each other in this case, because it
+compares the distance of their centers with `dr`, which is negative. `a` is then zero, or nearly zero.
+
+**Suggested fix:** store a sign and multiply the square root by it. In `init_radial_gradient()`, also use `bl_abs(dr)` to
+calculate `dist_from_border`, `dp0`, and `dp1`:
+
+```cpp
+fetch_data.radial.f32_sign = a > 0.0 && dr < 0.0 ? -1.0f : 1.0f;
+```
+
+In the reference pipeline (`FetchRadialGradient::fetch()`):
+
+```cpp
+float v = Math::madd(a, _sign, Math::madd(_x, _bd, _b));
+```
+
+In the JIT pipeline (`FetchRadialGradientPart::fetch()`), replace the addition of the square root, for example:
+
+```cpp
+pc->v_madd_f32(v_idx, v0, f->sign, v_idx);
+```
+
+With this change the program prints 0 35 99 163 227 255 on both branches. The output of other radial gradients didn't
+change in our tests on 0.21.x. Filling with radial gradients was up to 3% slower with AVX2 and AVX-512, and 4 to 6% with SSE2
+and without the JIT.
+
+**Also in `FetchRadialGradientPart::fetch()`:** the code that fetches 8 pixels with 128-bit vectors doesn't add
+`f->bd * x + f->b` to the second half (`vIdx1`). It's never used at the moment, because radial gradients are limited to 4
+pixels in this case.
 
 Environment: Linux x86-64, GCC 15.2, JIT enabled, asmjit c5e044a, AMD Zen 5 CPU.

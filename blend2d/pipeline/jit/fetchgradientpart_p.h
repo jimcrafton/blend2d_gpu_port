@@ -156,6 +156,7 @@ public:
 
     Vec bd;
     Vec ddd;
+    Vec sign;
 
     Vec vmaxi;
     Vec vrori;
