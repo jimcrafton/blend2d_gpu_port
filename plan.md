@@ -849,7 +849,7 @@ Proposal `docs/design-proposal-float-backend.md`; decisions D1-D7 accepted 2026-
     * `large-paths` in float with 1 thread is 8 to 10% slower in this build, repeatably. The cause is the position of the code in the program, not a change: the same library takes 7.8 ms, or 8.6 to 8.8 ms if it's linked 48 bytes after a multiple of 64. Other small differences between builds can have the same cause.
   * **Not run:** newui on the D3D12 context, any NVIDIA GPU since the float work started.
 
-* **Bug fix B23 - conic gradients with a negative repeat - WRITTEN 2026-12-30, waiting for the engineer's confirmation** (design approved: "yes, write the B23 fix, build, run the suites").
+* **Bug fix B23 - conic gradients with a negative repeat - DONE 2026-12-30 (confirmed by the engineer)** (design approved: "yes, write the B23 fix, build, run the suites").
   * **Bug:** 38 to 99% of the pixels were wrong in all 8-bit pipelines and D3D12. A negative repeat made the angle constants negative, but the fetchers use `abs()` steps that need positive ones. Float was right and defines the meaning: the stops run in the opposite direction from the start angle.
   * **Fix:** the setup uses `bl_abs(repeat)` and the fetchers reverse the table index at the end (`conic.reverse`, `g[14]` in the shader). The repeat is now documented in `gradient.h`.
   * **Result:** at most 2 levels from the exact gradient, like positive repeats, on all CPU levels, without JIT and on D3D12. Zero and positive repeats give identical output.
