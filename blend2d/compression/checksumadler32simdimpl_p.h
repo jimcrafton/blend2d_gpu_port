@@ -147,15 +147,16 @@ BL_INLINE uint32_t adler32_update_simd(uint32_t checksum, const uint8_t* data, s
   }
 
   if (size) {
-    // Indexed on purpose: MSVC 19.52 /O2 miscompiles the `do { *data++ } while (--size)` form.
-    for (size_t i = 0; i < size; i++) {
-      s1 += data[i];
+    do {
+      s1 += *data++;
       s2 += s1;
-    }
-
-    s1 %= kAdler32Divisor;
-    s2 %= kAdler32Divisor;
+    } while (--size);
   }
+
+  // After the loop above, not in its `if`: there MSVC 19.52 drops s2's modulo at /O2, as if the shift below made it needless, and
+  // most PNGs that were written had a wrong checksum (the same change as newui's db32554).
+  s1 %= kAdler32Divisor;
+  s2 %= kAdler32Divisor;
 
   return s1 | (s2 << 16);
 }
